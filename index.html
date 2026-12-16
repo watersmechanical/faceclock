@@ -37,6 +37,7 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:13px}
 .grow{flex:1}
 .muted{color:var(--muted)}.small{font-size:13px}
 .card{background:var(--card);border-radius:var(--r);padding:18px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.btn-link{display:block;text-align:center;text-decoration:none;font-weight:600;padding:13px;border-radius:12px;background:#1d4ed8;color:#fff}.btn-link.sec{background:#e2e8f0;color:#0f172a}
 .center-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
 .narrow{width:100%;max-width:520px}
 h1{font-size:24px;margin:0 0 6px}h2{font-size:20px;margin:0 0 12px}h3{font-size:16px;margin:16px 0 8px}
@@ -873,7 +874,7 @@ async function boot() {
   watchForUpdates();
   readSetupLink();
   S.cfg = LS.get('fc.cfg', null);
-  if (!S.cfg) return renderSetup();
+  if (!S.cfg) return sessionStorage.getItem('fc.mgrSetup') ? renderSetup() : renderLanding();
   if (!S.sb) S.sb = makeClient(S.cfg);
   let session = null;
   try { session = (await S.sb.auth.getSession()).data.session; } catch (e) { }
@@ -908,6 +909,21 @@ async function boot() {
 }
 
 /* ---------- setup / login / misc screens ---------- */
+function employeeLinksHTML() {
+  return `<div class="card narrow" style="margin-top:14px"><h3 style="margin-top:0">Employees</h3>
+    <div style="display:grid;gap:10px">
+      <a class="btn-link" href="timeoff.html">Request sick leave or time off</a>
+      <a class="btn-link sec" href="https://eaccess.foundationsoft.com/" target="_blank" rel="noopener">View my paystubs (eAccess)</a>
+      <a class="btn-link sec" href="faq.html">Questions? Read the FAQ</a>
+    </div></div>`;
+}
+function renderLanding() {
+  S.view = 'landing';
+  $('#app').innerHTML = `<div class="center-wrap" style="flex-direction:column"><div class="card narrow"><h1 style="margin-bottom:4px">Waters Mechanical</h1>
+    <p class="muted" style="margin:0">Employee time clock</p></div>${employeeLinksHTML()}
+    <p style="margin-top:18px"><button type="button" class="ghost sm" id="ld-mgr">Manager: set up this device</button></p></div>`;
+  $('#ld-mgr').onclick = () => { sessionStorage.setItem('fc.mgrSetup', '1'); renderSetup(); };
+}
 function renderSetup() {
   S.view = 'setup';
   $('#app').innerHTML = `<div class="center-wrap"><div class="card narrow" style="max-width:640px">
@@ -939,7 +955,7 @@ function atobSafe(s) { try { return atob(s.replace(/-/g, '+').replace(/_/g, '/')
 
 function renderLogin() {
   S.view = 'login';
-  $('#app').innerHTML = `<div class="center-wrap"><form class="card narrow" id="lg" autocomplete="on">
+  $('#app').innerHTML = `<div class="center-wrap" style="flex-direction:column"><form class="card narrow" id="lg" autocomplete="on">
     <h1>Sign in</h1>
     <p class="muted">Use your admin login, or this iPad's site login.</p>
     <label>Email</label><input id="lg-email" type="email" autocapitalize="off" autocorrect="off" autocomplete="username" required>
@@ -947,7 +963,7 @@ function renderLogin() {
     <div class="err" id="lg-err"></div>
     <div class="row" style="margin-top:14px"><button type="submit" id="lg-go">Sign in</button><span class="grow"></span>
     <button type="button" class="ghost" id="lg-reset">Change database</button></div>
-  </form></div>`;
+  </form>${employeeLinksHTML()}</div>`;
   $('#lg').onsubmit = async e => {
     e.preventDefault(); $('#lg-go').disabled = true; $('#lg-err').textContent = '';
     const { error } = await S.sb.auth.signInWithPassword({ email: $('#lg-email').value.trim(), password: $('#lg-pw').value });
