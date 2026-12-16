@@ -47,6 +47,8 @@
         <div><label for="end">Last day off</label><input id="end" type="date" required></div>
       </div>
       <label for="hours">Hours per day</label><input id="hours" type="number" min="1" max="24" step="0.5" value="8" required>
+      <div id="docbox"><label for="doc">Doctor's note (optional, photo or PDF)</label><input id="doc" type="file" accept="image/*,application/pdf">
+      <div class="muted small">You can also add it later from "Just check my requests". Only the office can see it.</div></div>
       <label for="note">Reason or note (optional)</label><textarea id="note" maxlength="300" placeholder="e.g. Doctor appointment in the morning"></textarea>
       <div class="err" id="err"></div>
       <button type="submit" id="go">Send request</button>
@@ -76,6 +78,23 @@ const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&a
 const today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
 $('start').value = today; $('end').value = today;
 $('start').addEventListener('change', () => { if ($('end').value < $('start').value) $('end').value = $('start').value; });
+$('kind').addEventListener('change', () => { $('docbox').hidden = $('kind').value !== 'sick'; });
+async function readDoc(file) {
+  if (file.type === 'application/pdf') {
+    if (file.size > 5e6) throw new Error('That PDF is too big (5 MB max). Take a photo of it instead.');
+    return { mime: 'application/pdf', data: await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(file); }) };
+  }
+  if (!/^image\//.test(file.type)) throw new Error('Send a photo or a PDF.');
+  const img = await createImageBitmap(file).catch(() => { throw new Error("Couldn't read that photo. Try a screenshot or a PDF."); });
+  const sc = Math.min(1, 1800 / Math.max(img.width, img.height));
+  const cv = document.createElement('canvas'); cv.width = Math.round(img.width * sc); cv.height = Math.round(img.height * sc);
+  cv.getContext('2d').drawImage(img, 0, 0, cv.width, cv.height);
+  return { mime: 'image/jpeg', data: cv.toDataURL('image/jpeg', 0.82) };
+}
+async function uploadDoc(c, id, file) {
+  const d = await readDoc(file);
+  await rpc('web_add_doc', { ...c, p_request: id, p_mime: d.mime, p_data: d.data });
+}
 const fmt = d => new Date(d + 'T12:00:00').toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
 
 async function rpc(fn, args) {
@@ -99,8 +118,17 @@ async function showMine(c) {
   $('mine').hidden = false;
   $('mine').innerHTML = `<h2>${esc(r.name)}'s recent requests</h2>` + (list.length ? `<table><tr><th>Dates</th><th>Type</th><th>Status</th></tr>${list.map(x =>
     `<tr><td>${fmt(x.start_date)}${x.end_date !== x.start_date ? ' to ' + fmt(x.end_date) : ''}<div class="muted small">${Number(x.hours_per_day)} hrs/day</div></td><td>${KIND[x.kind] || esc(x.kind)}</td>
-     <td><span class="pill ${esc(x.status)}">${STATUS[x.status] || esc(x.status)}</span>${x.decision_note ? `<div class="muted small">${esc(x.decision_note)}</div>` : ''}</td></tr>`).join('')}</table>`
+     <td><span class="pill ${esc(x.status)}">${STATUS[x.status] || esc(x.status)}</span>${x.decision_note ? `<div class="muted small">${esc(x.decision_note)}</div>` : ''}
+       ${x.has_doc ? `<div class="muted small">Doctor's note sent</div>` : ''}${x.kind === 'sick' ? `<label class="small" style="font-weight:600;color:var(--brand);cursor:pointer;margin:4px 0 0">${x.has_doc ? '+ Add another' : "+ Add doctor's note"}<input type="file" accept="image/*,application/pdf" data-req="${esc(x.id)}" hidden></label>` : ''}</td></tr>`).join('')}</table>`
     : '<p class="muted">No requests in the last 60 days.</p>');
+  wireDocInputs(c);
+}
+function wireDocInputs(c) {
+  document.querySelectorAll('[data-req]').forEach(inp => inp.onchange = async () => {
+    if (!inp.files[0]) return; $('err').textContent = '';
+    try { await uploadDoc(c, inp.dataset.req, inp.files[0]); await showMine(c); }
+    catch (e) { $('err').textContent = e.message; $('err').scrollIntoView({ behavior: 'smooth' }); }
+  });
 }
 async function busy(btn, fn) {
   $('err').textContent = ''; btn.disabled = true;
@@ -109,10 +137,14 @@ async function busy(btn, fn) {
 $('f').addEventListener('submit', ev => { ev.preventDefault(); busy($('go'), async () => {
   const c = creds();
   if ($('end').value < $('start').value) throw new Error('The last day must be on or after the first day.');
+  const file = $('kind').value === 'sick' && $('doc').files[0];
+  if (file) await readDoc(file);   // check the file before sending the request
   const r = await rpc('web_request_leave', { ...c, p_kind: $('kind').value, p_start: $('start').value, p_end: $('end').value, p_hours: Number($('hours').value), p_note: $('note').value });
+  let docMsg = '';
+  if (file) { try { await uploadDoc(c, r.id, file); docMsg = " Your doctor's note was attached."; } catch (e) { docMsg = " But the doctor's note didn't upload (" + e.message + '). Add it from "Just check my requests".'; } }
   $('ok').hidden = false;
-  $('ok').innerHTML = `<h2>Request sent</h2><p style="margin:0">Thanks, ${esc(r.name)}. Your ${KIND[$('kind').value].toLowerCase()} request for ${fmt($('start').value)}${$('end').value !== $('start').value ? ' to ' + fmt($('end').value) : ''} is waiting for approval.</p>`;
-  $('note').value = '';
+  $('ok').innerHTML = `<h2>Request sent</h2><p style="margin:0">Thanks, ${esc(r.name)}. Your ${KIND[$('kind').value].toLowerCase()} request for ${fmt($('start').value)}${$('end').value !== $('start').value ? ' to ' + fmt($('end').value) : ''} is waiting for approval.${esc(docMsg)}</p>`;
+  $('note').value = ''; $('doc').value = '';
   await showMine(c);
   $('ok').scrollIntoView({ behavior: 'smooth' });
 }); });

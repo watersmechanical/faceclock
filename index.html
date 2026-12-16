@@ -596,6 +596,22 @@ create policy fc_mobile_insert on public.leave_requests for insert to authentica
   with check (public.fc_role() = 'mobile' and employee_id = public.fc_employee() and status = 'pending'
               and decided_by is null and decided_at is null and created_by = auth.uid() and start_date >= current_date - 30);
 
+-- Doctor's notes for time-off requests (added in version 2.10). Only admins can read them.
+create table if not exists public.leave_docs (
+  id           uuid primary key default gen_random_uuid(),
+  request_id   uuid not null references public.leave_requests(id) on delete cascade,
+  mime         text not null,
+  data         text not null,
+  uploaded_at  timestamptz not null default now()
+);
+alter table public.leave_docs enable row level security;
+revoke all on public.leave_docs from anon, authenticated;
+grant select, delete on public.leave_docs to authenticated;
+drop policy if exists fc_admin_read on public.leave_docs;
+create policy fc_admin_read on public.leave_docs for select to authenticated using (public.fc_is_admin());
+drop policy if exists fc_admin_delete on public.leave_docs;
+create policy fc_admin_delete on public.leave_docs for delete to authenticated using (public.fc_is_admin());
+
 -- ---------- Time-off requests from the website (added in version 2.6) ----------
 -- Employees enter their employee # and PIN. 5 wrong tries locks that employee # for an hour.
 
@@ -634,7 +650,7 @@ revoke all on function public.web_check_employee(text, text) from public, anon, 
 create or replace function public.web_request_leave(p_emp_code text, p_pin text, p_kind text, p_start date,
                                                     p_end date, p_hours numeric, p_note text)
 returns jsonb language plpgsql security definer set search_path = public as $$
-declare c record; v_name text;
+declare c record; v_name text; v_id uuid;
 begin
   select * into c from public.web_check_employee(p_emp_code, p_pin);
   if c.err is not null then return jsonb_build_object('error', c.err); end if;
@@ -644,9 +660,9 @@ begin
   if p_end > p_start + 31 then return jsonb_build_object('error', 'Requests can cover up to 31 days.'); end if;
   if p_hours is null or p_hours <= 0 or p_hours > 24 then return jsonb_build_object('error', 'Hours per day must be between 1 and 24.'); end if;
   insert into public.leave_requests (employee_id, kind, start_date, end_date, hours_per_day, note, created_by)
-  values (c.emp, p_kind, p_start, p_end, p_hours, nullif(left(trim(coalesce(p_note, '')), 300), ''), null);
+  values (c.emp, p_kind, p_start, p_end, p_hours, nullif(left(trim(coalesce(p_note, '')), 300), ''), null) returning id into v_id;
   select name into v_name from public.employees where id = c.emp;
-  return jsonb_build_object('name', v_name);
+  return jsonb_build_object('name', v_name, 'id', v_id);
 end $$;
 
 create or replace function public.web_my_requests(p_emp_code text, p_pin text)
@@ -657,7 +673,8 @@ begin
   if c.err is not null then return jsonb_build_object('error', c.err); end if;
   select name into v_name from public.employees where id = c.emp;
   select coalesce(jsonb_agg(x order by x.start_date desc), '[]'::jsonb) into v_list from (
-    select r.kind, r.start_date, r.end_date, r.hours_per_day, r.status, r.decision_note
+    select r.id, r.kind, r.start_date, r.end_date, r.hours_per_day, r.status, r.decision_note,
+           exists (select 1 from public.leave_docs d where d.request_id = r.id) as has_doc
     from public.leave_requests r where r.employee_id = c.emp and r.end_date >= current_date - 60
     order by r.start_date desc limit 10) x;
   return jsonb_build_object('name', v_name, 'requests', v_list);
@@ -717,6 +734,29 @@ begin
 end $$;
 revoke all on function public.web_check_employee(text, text) from public, anon, authenticated;
 
+-- ---------- Doctor's note upload from the website (added in version 2.10) ----------
+create or replace function public.web_add_doc(p_emp_code text, p_pin text, p_request uuid, p_mime text, p_data text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare c record;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  if not exists (select 1 from public.leave_requests where id = p_request and employee_id = c.emp) then
+    return jsonb_build_object('error', 'Request not found.');
+  end if;
+  if p_mime not in ('image/jpeg', 'image/png', 'application/pdf') or left(coalesce(p_data, ''), length('data:' || p_mime || ';base64,')) <> 'data:' || p_mime || ';base64,' then
+    return jsonb_build_object('error', 'Send a photo or a PDF.');
+  end if;
+  if length(p_data) > 7000000 then return jsonb_build_object('error', 'That file is too big (5 MB max). Try a photo instead.'); end if;
+  if (select count(*) from public.leave_docs where request_id = p_request) >= 3 then
+    return jsonb_build_object('error', 'This request already has 3 files. Ask the office if you need to replace one.');
+  end if;
+  insert into public.leave_docs (request_id, mime, data) values (p_request, p_mime, p_data);
+  return jsonb_build_object('ok', true);
+end $$;
+revoke all on function public.web_add_doc(text, text, uuid, text, text) from public;
+grant execute on function public.web_add_doc(text, text, uuid, text, text) to anon, authenticated;
+
 -- ---------- Employees pick their own PIN on the website (added in version 2.9) ----------
 -- Needs last 4 of SSN + current PIN. New PIN: 6 digits, not an easy pattern, not their SSN digits, not used by
 -- anyone else. Up to 10 changes or rejected picks per person per day.
@@ -749,7 +789,7 @@ revoke all on function public.web_change_pin(text, text, text) from public;
 grant execute on function public.web_change_pin(text, text, text) to anon, authenticated;
 
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 8 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 9 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -758,7 +798,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.9.1';
+const APP_VERSION = '2.10';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -1886,7 +1926,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -1956,8 +1996,10 @@ async function tabLeave() {
   };
   const r = await db().from('leave_requests').select('*').gte('end_date', ymd(addDays(new Date(), -120))).order('created_at', { ascending: false }).limit(300);
   if (r.error) { $('#lv-list').innerHTML = `<div class="err">${esc(errMsg(r.error))}</div>`; return; }
+  const dq = await db().from('leave_docs').select('id,request_id,mime');
+  const docs = {}; for (const d of (dq.data || [])) (docs[d.request_id] = docs[d.request_id] || []).push(d);
   const pending = r.data.filter(x => x.status === 'pending'), done = r.data.filter(x => x.status !== 'pending');
-  const row = (x, act) => `<tr><td><b>${esc((empById(x.employee_id) || {}).name || '?')}</b></td><td>${LEAVE_KIND[x.kind]}</td><td>${esc(leaveDates(x))}</td><td class="num">${Number(x.hours_per_day)} h/day</td><td class="small">${esc(x.note || '')}</td><td class="small muted">${esc(fmtDT(x.created_at))}</td>
+  const row = (x, act) => `<tr><td><b>${esc((empById(x.employee_id) || {}).name || '?')}</b></td><td>${LEAVE_KIND[x.kind]}</td><td>${esc(leaveDates(x))}</td><td class="num">${Number(x.hours_per_day)} h/day</td><td class="small">${esc(x.note || '')}${(docs[x.id] || []).map((d, i) => ` <button type="button" class="sm sec" data-doc="${d.id}">Doctor's note${(docs[x.id].length > 1) ? ' ' + (i + 1) : ''}</button>`).join('')}</td><td class="small muted">${esc(fmtDT(x.created_at))}</td>
     <td style="white-space:nowrap">${act ? `<button type="button" class="sm ok" data-ap="${x.id}">Approve</button> <button type="button" class="sm danger" data-dn="${x.id}">Deny</button>` : `${x.status === 'approved' ? '<span class="pill ok">Approved</span>' : '<span class="pill bad">Denied</span>'} <span class="small muted">${esc(x.decision_note || '')}</span> <button type="button" class="ghost sm" data-undo="${x.id}">Change</button>`}</td></tr>`;
   $('#lv-list').classList.remove('muted');
   $('#lv-list').innerHTML = `<h3>Waiting for you (${pending.length})</h3>${pending.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th>Type</th><th>Dates</th><th class="num">Hours</th><th>Reason</th><th>Sent</th><th></th></tr>${pending.map(x => row(x, true)).join('')}</table></div>` : '<p class="muted">Nothing waiting.</p>'}
@@ -1970,6 +2012,14 @@ async function tabLeave() {
     if (u.error) return toast(errMsg(u.error), 'bad');
     toast(status === 'approved' ? 'Approved' : 'Denied', 'ok'); tabLeave(); refreshLeaveBadge();
   };
+  $$('[data-doc]').forEach(b => b.onclick = async () => {
+    const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to view the note', 'bad');
+    w.document.write('<p style="font-family:sans-serif">Loading…</p>');
+    const q = await db().from('leave_docs').select('mime,data').eq('id', b.dataset.doc).single();
+    if (q.error) { w.close(); return toast(errMsg(q.error), 'bad'); }
+    const bin = atob(q.data.data.split(',')[1]); const arr = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    w.location.href = URL.createObjectURL(new Blob([arr], { type: q.data.mime }));
+  });
   $$('[data-ap]').forEach(b => b.onclick = () => decide(b.dataset.ap, 'approved'));
   $$('[data-dn]').forEach(b => b.onclick = () => decide(b.dataset.dn, 'denied'));
   $$('[data-undo]').forEach(b => b.onclick = async () => {

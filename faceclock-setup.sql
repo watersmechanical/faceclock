@@ -490,6 +490,22 @@ create policy fc_mobile_insert on public.leave_requests for insert to authentica
   with check (public.fc_role() = 'mobile' and employee_id = public.fc_employee() and status = 'pending'
               and decided_by is null and decided_at is null and created_by = auth.uid() and start_date >= current_date - 30);
 
+-- Doctor's notes for time-off requests (added in version 2.10). Only admins can read them.
+create table if not exists public.leave_docs (
+  id           uuid primary key default gen_random_uuid(),
+  request_id   uuid not null references public.leave_requests(id) on delete cascade,
+  mime         text not null,
+  data         text not null,
+  uploaded_at  timestamptz not null default now()
+);
+alter table public.leave_docs enable row level security;
+revoke all on public.leave_docs from anon, authenticated;
+grant select, delete on public.leave_docs to authenticated;
+drop policy if exists fc_admin_read on public.leave_docs;
+create policy fc_admin_read on public.leave_docs for select to authenticated using (public.fc_is_admin());
+drop policy if exists fc_admin_delete on public.leave_docs;
+create policy fc_admin_delete on public.leave_docs for delete to authenticated using (public.fc_is_admin());
+
 -- ---------- Time-off requests from the website (added in version 2.6) ----------
 -- Employees enter their employee # and PIN. 5 wrong tries locks that employee # for an hour.
 
@@ -528,7 +544,7 @@ revoke all on function public.web_check_employee(text, text) from public, anon, 
 create or replace function public.web_request_leave(p_emp_code text, p_pin text, p_kind text, p_start date,
                                                     p_end date, p_hours numeric, p_note text)
 returns jsonb language plpgsql security definer set search_path = public as $$
-declare c record; v_name text;
+declare c record; v_name text; v_id uuid;
 begin
   select * into c from public.web_check_employee(p_emp_code, p_pin);
   if c.err is not null then return jsonb_build_object('error', c.err); end if;
@@ -538,9 +554,9 @@ begin
   if p_end > p_start + 31 then return jsonb_build_object('error', 'Requests can cover up to 31 days.'); end if;
   if p_hours is null or p_hours <= 0 or p_hours > 24 then return jsonb_build_object('error', 'Hours per day must be between 1 and 24.'); end if;
   insert into public.leave_requests (employee_id, kind, start_date, end_date, hours_per_day, note, created_by)
-  values (c.emp, p_kind, p_start, p_end, p_hours, nullif(left(trim(coalesce(p_note, '')), 300), ''), null);
+  values (c.emp, p_kind, p_start, p_end, p_hours, nullif(left(trim(coalesce(p_note, '')), 300), ''), null) returning id into v_id;
   select name into v_name from public.employees where id = c.emp;
-  return jsonb_build_object('name', v_name);
+  return jsonb_build_object('name', v_name, 'id', v_id);
 end $$;
 
 create or replace function public.web_my_requests(p_emp_code text, p_pin text)
@@ -551,7 +567,8 @@ begin
   if c.err is not null then return jsonb_build_object('error', c.err); end if;
   select name into v_name from public.employees where id = c.emp;
   select coalesce(jsonb_agg(x order by x.start_date desc), '[]'::jsonb) into v_list from (
-    select r.kind, r.start_date, r.end_date, r.hours_per_day, r.status, r.decision_note
+    select r.id, r.kind, r.start_date, r.end_date, r.hours_per_day, r.status, r.decision_note,
+           exists (select 1 from public.leave_docs d where d.request_id = r.id) as has_doc
     from public.leave_requests r where r.employee_id = c.emp and r.end_date >= current_date - 60
     order by r.start_date desc limit 10) x;
   return jsonb_build_object('name', v_name, 'requests', v_list);
@@ -611,6 +628,29 @@ begin
 end $$;
 revoke all on function public.web_check_employee(text, text) from public, anon, authenticated;
 
+-- ---------- Doctor's note upload from the website (added in version 2.10) ----------
+create or replace function public.web_add_doc(p_emp_code text, p_pin text, p_request uuid, p_mime text, p_data text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare c record;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  if not exists (select 1 from public.leave_requests where id = p_request and employee_id = c.emp) then
+    return jsonb_build_object('error', 'Request not found.');
+  end if;
+  if p_mime not in ('image/jpeg', 'image/png', 'application/pdf') or left(coalesce(p_data, ''), length('data:' || p_mime || ';base64,')) <> 'data:' || p_mime || ';base64,' then
+    return jsonb_build_object('error', 'Send a photo or a PDF.');
+  end if;
+  if length(p_data) > 7000000 then return jsonb_build_object('error', 'That file is too big (5 MB max). Try a photo instead.'); end if;
+  if (select count(*) from public.leave_docs where request_id = p_request) >= 3 then
+    return jsonb_build_object('error', 'This request already has 3 files. Ask the office if you need to replace one.');
+  end if;
+  insert into public.leave_docs (request_id, mime, data) values (p_request, p_mime, p_data);
+  return jsonb_build_object('ok', true);
+end $$;
+revoke all on function public.web_add_doc(text, text, uuid, text, text) from public;
+grant execute on function public.web_add_doc(text, text, uuid, text, text) to anon, authenticated;
+
 -- ---------- Employees pick their own PIN on the website (added in version 2.9) ----------
 -- Needs last 4 of SSN + current PIN. New PIN: 6 digits, not an easy pattern, not their SSN digits, not used by
 -- anyone else. Up to 10 changes or rejected picks per person per day.
@@ -643,7 +683,7 @@ revoke all on function public.web_change_pin(text, text, text) from public;
 grant execute on function public.web_change_pin(text, text, text) to anon, authenticated;
 
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 8 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 9 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
