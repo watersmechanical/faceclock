@@ -351,6 +351,9 @@ grant execute on function public.self_enroll(text, jsonb, text, text, text, uuid
 
 -- ---------- Phone clock-in for service techs (added in version 2.3) ----------
 
+-- Employees who don't use the time clock (owners, salaried office staff). They can still request time off.
+alter table public.employees add column if not exists clocks_in boolean not null default true;
+
 alter table public.app_users add column if not exists employee_id uuid references public.employees(id) on delete cascade;
 alter table public.app_users drop constraint if exists app_users_role_check;
 alter table public.app_users add constraint app_users_role_check check (role in ('admin','site','mobile'));
@@ -440,7 +443,7 @@ create policy fc_mobile_insert on public.punches for insert to authenticated
     and created_by = auth.uid()
     and lat is not null and lng is not null
     and ts between now() - interval '7 days' and now() + interval '5 minutes'
-    and exists (select 1 from public.employees e where e.id = employee_id and e.active)
+    and exists (select 1 from public.employees e where e.id = employee_id and e.active and e.clocks_in)
   );
 
 -- ---------- Time-off requests (added in version 2.5) ----------
@@ -487,8 +490,79 @@ create policy fc_mobile_insert on public.leave_requests for insert to authentica
   with check (public.fc_role() = 'mobile' and employee_id = public.fc_employee() and status = 'pending'
               and decided_by is null and decided_at is null and created_by = auth.uid() and start_date >= current_date - 30);
 
+-- ---------- Time-off requests from the website (added in version 2.6) ----------
+-- Employees enter their employee # and PIN. 5 wrong tries locks that employee # for an hour.
+
+create table if not exists public.web_attempts (
+  id          bigserial primary key,
+  emp_code    text,
+  ok          boolean not null,
+  at          timestamptz not null default now()
+);
+alter table public.web_attempts enable row level security;   -- no policies: nobody reads it directly
+revoke all on public.web_attempts from anon, authenticated;
+
+-- A failed check must not raise an error, or the logged attempt would be rolled back and the lockout would never trigger.
+drop function if exists public.web_check_employee(text, text);
+drop function if exists public.web_request_leave(text, text, text, date, date, numeric, text);
+drop function if exists public.web_my_requests(text, text);
+
+create or replace function public.web_check_employee(p_emp_code text, p_pin text, out emp uuid, out err text)
+language plpgsql security definer set search_path = public, extensions as $$
+declare v_code text := upper(trim(coalesce(p_emp_code, '')));
+begin
+  delete from public.web_attempts where at < now() - interval '1 day';
+  if (select count(*) from public.web_attempts where not ok and at > now() - interval '1 minute') > 30 then
+    err := 'The system is busy. Try again in a minute.'; return;
+  end if;
+  if (select count(*) from public.web_attempts where emp_code = v_code and not ok and at > now() - interval '1 hour') >= 5 then
+    err := 'Too many wrong tries. Wait an hour, or ask the office.'; return;
+  end if;
+  select e.id into emp from public.employees e join public.employee_pins p on p.employee_id = e.id
+  where e.active and upper(trim(e.emp_code)) = v_code and p_pin ~ '^[0-9]{4,6}$' and p.pin_hash = crypt(p_pin, p.pin_hash);
+  insert into public.web_attempts (emp_code, ok) values (v_code, emp is not null);
+  if emp is null then err := 'Employee # or PIN is wrong.'; end if;
+end $$;
+revoke all on function public.web_check_employee(text, text) from public, anon, authenticated;
+
+create or replace function public.web_request_leave(p_emp_code text, p_pin text, p_kind text, p_start date,
+                                                    p_end date, p_hours numeric, p_note text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare c record; v_name text;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  if p_kind is null or p_kind not in ('sick','vacation','personal','other') then return jsonb_build_object('error', 'Pick a type of time off.'); end if;
+  if p_start is null or p_end is null or p_end < p_start then return jsonb_build_object('error', 'Check the dates.'); end if;
+  if p_start < current_date - 30 then return jsonb_build_object('error', 'The first day is too far in the past. Ask the office.'); end if;
+  if p_end > p_start + 31 then return jsonb_build_object('error', 'Requests can cover up to 31 days.'); end if;
+  if p_hours is null or p_hours <= 0 or p_hours > 24 then return jsonb_build_object('error', 'Hours per day must be between 1 and 24.'); end if;
+  insert into public.leave_requests (employee_id, kind, start_date, end_date, hours_per_day, note, created_by)
+  values (c.emp, p_kind, p_start, p_end, p_hours, nullif(left(trim(coalesce(p_note, '')), 300), ''), null);
+  select name into v_name from public.employees where id = c.emp;
+  return jsonb_build_object('name', v_name);
+end $$;
+
+create or replace function public.web_my_requests(p_emp_code text, p_pin text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare c record; v_name text; v_list jsonb;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  select name into v_name from public.employees where id = c.emp;
+  select coalesce(jsonb_agg(x order by x.start_date desc), '[]'::jsonb) into v_list from (
+    select r.kind, r.start_date, r.end_date, r.hours_per_day, r.status, r.decision_note
+    from public.leave_requests r where r.employee_id = c.emp and r.end_date >= current_date - 60
+    order by r.start_date desc limit 10) x;
+  return jsonb_build_object('name', v_name, 'requests', v_list);
+end $$;
+revoke all on function public.web_request_leave(text, text, text, date, date, numeric, text) from public;
+revoke all on function public.web_my_requests(text, text) from public;
+grant execute on function public.web_request_leave(text, text, text, date, date, numeric, text) to anon, authenticated;
+grant execute on function public.web_my_requests(text, text) to anon, authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 5 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 6 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

@@ -456,6 +456,9 @@ grant execute on function public.self_enroll(text, jsonb, text, text, text, uuid
 
 -- ---------- Phone clock-in for service techs (added in version 2.3) ----------
 
+-- Employees who don't use the time clock (owners, salaried office staff). They can still request time off.
+alter table public.employees add column if not exists clocks_in boolean not null default true;
+
 alter table public.app_users add column if not exists employee_id uuid references public.employees(id) on delete cascade;
 alter table public.app_users drop constraint if exists app_users_role_check;
 alter table public.app_users add constraint app_users_role_check check (role in ('admin','site','mobile'));
@@ -545,7 +548,7 @@ create policy fc_mobile_insert on public.punches for insert to authenticated
     and created_by = auth.uid()
     and lat is not null and lng is not null
     and ts between now() - interval '7 days' and now() + interval '5 minutes'
-    and exists (select 1 from public.employees e where e.id = employee_id and e.active)
+    and exists (select 1 from public.employees e where e.id = employee_id and e.active and e.clocks_in)
   );
 
 -- ---------- Time-off requests (added in version 2.5) ----------
@@ -592,8 +595,79 @@ create policy fc_mobile_insert on public.leave_requests for insert to authentica
   with check (public.fc_role() = 'mobile' and employee_id = public.fc_employee() and status = 'pending'
               and decided_by is null and decided_at is null and created_by = auth.uid() and start_date >= current_date - 30);
 
+-- ---------- Time-off requests from the website (added in version 2.6) ----------
+-- Employees enter their employee # and PIN. 5 wrong tries locks that employee # for an hour.
+
+create table if not exists public.web_attempts (
+  id          bigserial primary key,
+  emp_code    text,
+  ok          boolean not null,
+  at          timestamptz not null default now()
+);
+alter table public.web_attempts enable row level security;   -- no policies: nobody reads it directly
+revoke all on public.web_attempts from anon, authenticated;
+
+-- A failed check must not raise an error, or the logged attempt would be rolled back and the lockout would never trigger.
+drop function if exists public.web_check_employee(text, text);
+drop function if exists public.web_request_leave(text, text, text, date, date, numeric, text);
+drop function if exists public.web_my_requests(text, text);
+
+create or replace function public.web_check_employee(p_emp_code text, p_pin text, out emp uuid, out err text)
+language plpgsql security definer set search_path = public, extensions as $$
+declare v_code text := upper(trim(coalesce(p_emp_code, '')));
+begin
+  delete from public.web_attempts where at < now() - interval '1 day';
+  if (select count(*) from public.web_attempts where not ok and at > now() - interval '1 minute') > 30 then
+    err := 'The system is busy. Try again in a minute.'; return;
+  end if;
+  if (select count(*) from public.web_attempts where emp_code = v_code and not ok and at > now() - interval '1 hour') >= 5 then
+    err := 'Too many wrong tries. Wait an hour, or ask the office.'; return;
+  end if;
+  select e.id into emp from public.employees e join public.employee_pins p on p.employee_id = e.id
+  where e.active and upper(trim(e.emp_code)) = v_code and p_pin ~ '^[0-9]{4,6}$' and p.pin_hash = crypt(p_pin, p.pin_hash);
+  insert into public.web_attempts (emp_code, ok) values (v_code, emp is not null);
+  if emp is null then err := 'Employee # or PIN is wrong.'; end if;
+end $$;
+revoke all on function public.web_check_employee(text, text) from public, anon, authenticated;
+
+create or replace function public.web_request_leave(p_emp_code text, p_pin text, p_kind text, p_start date,
+                                                    p_end date, p_hours numeric, p_note text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare c record; v_name text;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  if p_kind is null or p_kind not in ('sick','vacation','personal','other') then return jsonb_build_object('error', 'Pick a type of time off.'); end if;
+  if p_start is null or p_end is null or p_end < p_start then return jsonb_build_object('error', 'Check the dates.'); end if;
+  if p_start < current_date - 30 then return jsonb_build_object('error', 'The first day is too far in the past. Ask the office.'); end if;
+  if p_end > p_start + 31 then return jsonb_build_object('error', 'Requests can cover up to 31 days.'); end if;
+  if p_hours is null or p_hours <= 0 or p_hours > 24 then return jsonb_build_object('error', 'Hours per day must be between 1 and 24.'); end if;
+  insert into public.leave_requests (employee_id, kind, start_date, end_date, hours_per_day, note, created_by)
+  values (c.emp, p_kind, p_start, p_end, p_hours, nullif(left(trim(coalesce(p_note, '')), 300), ''), null);
+  select name into v_name from public.employees where id = c.emp;
+  return jsonb_build_object('name', v_name);
+end $$;
+
+create or replace function public.web_my_requests(p_emp_code text, p_pin text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare c record; v_name text; v_list jsonb;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  select name into v_name from public.employees where id = c.emp;
+  select coalesce(jsonb_agg(x order by x.start_date desc), '[]'::jsonb) into v_list from (
+    select r.kind, r.start_date, r.end_date, r.hours_per_day, r.status, r.decision_note
+    from public.leave_requests r where r.employee_id = c.emp and r.end_date >= current_date - 60
+    order by r.start_date desc limit 10) x;
+  return jsonb_build_object('name', v_name, 'requests', v_list);
+end $$;
+revoke all on function public.web_request_leave(text, text, text, date, date, numeric, text) from public;
+revoke all on function public.web_my_requests(text, text) from public;
+grant execute on function public.web_request_leave(text, text, text, date, date, numeric, text) to anon, authenticated;
+grant execute on function public.web_my_requests(text, text) to anon, authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 5 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 6 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -602,7 +676,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.5';
+const APP_VERSION = '2.6';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -719,7 +793,7 @@ function makeClient(cfg, opts = {}) {
 async function loadData(db) {
   const [sites, emps, jobs, st] = await Promise.all([
     db.from('sites').select('*').order('name'),
-    db.from('employees').select('id,name,emp_code,pay_rate,active,face_descriptors,face_consent_at,has_pin,created_at').order('name'),
+    db.from('employees').select('id,name,emp_code,pay_rate,active,face_descriptors,face_consent_at,has_pin,clocks_in,created_at').order('name'),
     db.from('jobs').select('*').order('code'),
     db.from('settings').select('data').eq('id', 1).maybeSingle()
   ]);
@@ -1074,6 +1148,7 @@ async function startKiosk(siteId) {
       <div class="k-side">
         <div class="k-box" style="flex:1;display:flex;flex-direction:column"><h3>On the clock now</h3><div class="k-list" id="k-list"></div></div>
         <button type="button" class="k-big k-pin" id="k-pinbtn">Use PIN instead</button>
+        <div class="small" style="color:#94a3b8;text-align:center;margin-top:8px">Time off &amp; questions from your phone:<br><b style="color:#cbd5e1">${esc(location.host + '/timeoff')}</b></div>
       </div>
     </div></div>`;
   K.video = $('#k-video');
@@ -1221,6 +1296,7 @@ function openActionPanel(emp, method, photo) {
   else if (s.state === 'working') btns = `<button type="button" class="warn" data-k="break_start">Start break</button><button type="button" class="danger" data-k="out">Clock out</button>`;
   else btns = `<button type="button" class="ok" data-k="break_end">End break</button><button type="button" class="danger" data-k="out">Clock out</button>`;
   let status = 'Not clocked in';
+  if (emp.clocks_in === false) { btns = ''; status = "You don't need to clock in. You can still request time off here."; }
   if (s.state === 'working') status = `Clocked in since ${fmtTime(s.since || s.last.ts)}${s.site ? ' at ' + siteName(s.site) : ''}`;
   if (s.state === 'break') status = `On break since ${fmtTime(s.last.ts)}`;
   const warnStale = s.stale && s.last.kind !== 'out' ? `<p class="pill warn" style="display:block;margin-top:8px">Your last shift (${fmtDT(s.last.ts)}) has no clock-out. A manager will fix it.</p>` : '';
@@ -1229,7 +1305,7 @@ function openActionPanel(emp, method, photo) {
   const jobSel = s.state === 'off' && jobs.length ? `<label>Job</label><select id="ap-job"><option value="">— No job —</option>${jobs.map(j => `<option value="${j.id}" ${j.id === lastJob ? 'selected' : ''}>${esc(j.code)}${j.name ? ' · ' + esc(j.name) : ''}</option>`).join('')}</select>` : '';
   K.panel = openModal(`<div class="row"><div class="grow"><div class="muted small">${method === 'pin' ? 'PIN' : 'Face'} match</div><div class="act-name">${esc(emp.name)}</div><div class="muted">${esc(status)}</div></div>
     ${photo && st.savePhotos ? `<img src="${photo}" style="width:96px;border-radius:12px;transform:scaleX(-1)">` : ''}</div>
-    ${warnStale}${recentWarn}${jobSel}
+    ${emp.clocks_in === false ? '' : warnStale + recentWarn + jobSel}
     <div id="ap-leave"></div>
     <div class="act-btns">${btns}<button type="button" class="sec" id="ap-to">Request time off</button><button type="button" class="sec" data-close>Not me · Cancel <span id="ap-cd"></span></button></div>`,
     { sticky: true, onClose: () => { clearInterval(K.panelT); K.panel = null; K.cand = null; } });
@@ -1620,14 +1696,16 @@ function renderMobile() {
   if (s.state === 'off') btns = `<button type="button" class="ok k-big" data-mk="in">Clock in</button>`;
   else if (s.state === 'working') btns = `<button type="button" class="warn k-big" data-mk="break_start">Start break</button><button type="button" class="danger k-big" data-mk="out">Clock out</button>`;
   else btns = `<button type="button" class="ok k-big" data-mk="break_end">End break</button><button type="button" class="danger k-big" data-mk="out">Clock out</button>`;
+  const noClock = emp.clocks_in === false;
+  if (noClock) status = "You don't need to clock in";
   $('#app').innerHTML = `<div style="min-height:100vh;background:var(--soft)">
     <div class="topbar"><span class="brand">FaceClock</span><span style="color:#94a3b8">${esc(st.company || '')}</span><span class="grow"></span>
       <span class="pill ${n ? 'warn' : 'ok'}">${n ? n + ' waiting to send' : navigator.onLine ? 'Synced' : 'Offline'}</span><button type="button" class="sec sm" id="mb-out">Sign out</button></div>
     <div class="page" style="max-width:520px">
       <div class="card"><div class="muted small">Phone clock-in</div><div class="act-name">${esc(emp.name)}</div>
         <div style="font-weight:600;color:${color}">${esc(status)}</div></div>
-      ${enrolled ? '' : `<div class="card" style="margin-top:12px;border-left:4px solid var(--warn)"><b>Your face isn't set up yet.</b><div class="muted small">Phone clock-in checks your face. Use your PIN at any site iPad once to set it up, or ask a manager to enroll you.</div></div>`}
-      <div class="card" style="margin-top:12px">
+      ${enrolled || noClock ? '' : `<div class="card" style="margin-top:12px;border-left:4px solid var(--warn)"><b>Your face isn't set up yet.</b><div class="muted small">Phone clock-in checks your face. Use your PIN at any site iPad once to set it up, or ask a manager to enroll you.</div></div>`}
+      <div class="card" style="margin-top:12px${noClock ? ';display:none' : ''}">
         ${s.state === 'off' ? `<label>Job</label><select id="mb-job"><option value="">— Choose job —</option>
           <optgroup label="Open jobs">${jobs.filter(j => j.active).map(j => `<option value="${j.id}" ${j.id === lastJob ? 'selected' : ''}>${esc(j.code)} · ${esc(j.name)}</option>`).join('')}</optgroup>
           <optgroup label="Closed jobs (service / warranty)">${jobs.filter(j => !j.active).map(j => `<option value="${j.id}" ${j.id === lastJob ? 'selected' : ''}>${esc(j.code)} · ${esc(j.name)}</option>`).join('')}</optgroup></select>
@@ -1699,7 +1777,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -1980,6 +2058,7 @@ function sheet() {
     for (const s of shifts) { r.regMin += s.regMin; r.otMin += s.otMin; r.workMin += s.workMin; r.issues += s.issues.filter(i => i !== 'Still clocked in').length; r.sites[A.site] = (r.sites[A.site] || 0) + s.workMin; }
     const rate = Number(t.emp.pay_rate) || 0; r.gross = rate * r.regMin / 60 + rate * st.otMultiplier * r.otMin / 60; return r;
   }).filter(t => t.shifts.length || t.emp.active);
+  ts = ts.filter(t => t.emp.clocks_in !== false || t.shifts.length || (A.leave || {})[t.emp.id]);
   return ts;
 }
 function exportSummary(ts, siteCols) {
@@ -2058,7 +2137,7 @@ function tabEmployees() {
     ${list.map(e => `<tr><td><b>${esc(e.name)}</b></td><td class="hide-sm">${esc(e.emp_code || '')}</td>
       <td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Enrolled</span>' : '<span class="pill">Not enrolled</span>'}${e.face_consent_at ? ` <button type="button" class="ghost sm" data-consent="${e.id}">Consent</button>` : ''}</td>
       <td>${e.has_pin ? '<span class="pill blue">Set</span>' : '<span class="muted small">none</span>'}</td>
-      <td>${e.active ? 'Active' : '<span class="muted">Inactive</span>'}</td>
+      <td>${e.active ? (e.clocks_in === false ? '<span class="pill">Doesn\'t clock in</span>' : 'Active') : '<span class="muted">Inactive</span>'}</td>
       <td style="white-space:nowrap"><button type="button" class="sm" data-enroll="${e.id}">${e.face_descriptors && e.face_descriptors.length ? 'Re-enroll' : 'Enroll face'}</button> <button type="button" class="sm sec" data-edit="${e.id}">Edit</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted">No employees yet.</td></tr>'}
     </table></div></div>`;
   $('#e-add').onclick = () => empForm(null);
@@ -2076,7 +2155,9 @@ function empForm(e) {
 </div>
     <label>PIN for clocking in without face (4–6 digits${e && e.has_pin ? ', leave empty to keep the current one' : ', optional'})</label><input id="ef-p" inputmode="numeric" maxlength="6" autocomplete="off">
     ${e && e.has_pin ? '<label class="chk"><input type="checkbox" id="ef-pclear"> Remove PIN</label>' : ''}
-    ${e ? `<label class="chk"><input type="checkbox" id="ef-a" ${e.active ? 'checked' : ''}> Active (can clock in)</label>` : ''}
+    ${e ? `<label class="chk"><input type="checkbox" id="ef-a" ${e.active ? 'checked' : ''}> Active (still works here)</label>` : ''}
+    <label class="chk"><input type="checkbox" id="ef-ci" ${!e || e.clocks_in !== false ? 'checked' : ''}> Uses the time clock</label>
+    <div class="muted small">Untick for owners or salaried staff. They won't show on timesheets unless they have time off, and they can still request time off.</div>
     <div class="err" id="ef-err"></div>
     <div class="row" style="margin-top:14px">${e ? `<button type="button" class="ghost" style="color:var(--bad)" id="ef-del">Delete…</button>${e.face_descriptors && e.face_descriptors.length ? '<button type="button" class="ghost" id="ef-face">Erase face data</button>' : ''}` : ''}<span class="grow"></span><button type="button" class="sec" data-close>Cancel</button><button type="button" id="ef-go">Save</button></div>`);
   const err = t => $('#ef-err', m.el).textContent = t;
@@ -2086,6 +2167,7 @@ function empForm(e) {
     if (pin && !/^\d{4,6}$/.test(pin)) return err('PIN must be 4 to 6 digits.');
     const row = { name, emp_code: $('#ef-c', m.el).value.trim() || null };
     if (e) row.active = $('#ef-a', m.el).checked;
+    row.clocks_in = $('#ef-ci', m.el).checked;
     const erasing = e && e.active && !row.active && e.face_descriptors && e.face_descriptors.length;
     if (erasing) { row.face_descriptors = []; row.face_consent_at = null; }
     const r = isNew ? await db().from('employees').insert(row).select('id').single() : await db().from('employees').update(row).eq('id', e.id).select('id').single();
