@@ -60,10 +60,11 @@
   <!-- Step 2: pick a form -->
   <div class="card" id="choose" hidden>
     <h2>Hi, <span id="who"></span>. Which form?</h2>
-    <p class="muted small" style="margin:0">New employees: please do all four.</p>
+    <p class="muted small" style="margin:0">New employees: please do all five.</p>
     <div class="pick">
       <button type="button" data-kind="w4"><b>Federal tax (W-4)</b><span>How much federal income tax to withhold</span></button>
       <button type="button" data-kind="g4"><b>Georgia tax (G-4)</b><span>How much Georgia income tax to withhold</span></button>
+      <button type="button" data-kind="i9"><b>I-9, Section 1</b><span>Proof you can work in the U.S. (new hires)</span></button>
       <button type="button" data-kind="direct_deposit"><b>Direct deposit</b><span>Where your paycheck goes</span></button>
       <button type="button" data-kind="info_change"><b>Address &amp; contact</b><span>Address, phone, emergency contact</span></button>
     </div>
@@ -146,6 +147,33 @@
         <div class="legal" data-jurat>I certify under penalty of perjury that I am entitled to the number of withholding allowances or the exemption from withholding status claimed on this Form G-4. Also, I authorize my employer to deduct per pay period the additional amount listed above.</div>
       </div>
 
+      <!-- I-9 Section 1 -->
+      <div data-form="i9">
+        <h2>Form I-9, Section 1: Employee information and attestation</h2>
+        <p class="muted small" style="margin:0">Complete this no later than your first day of work. Within 3 business days of starting, bring the office your original, unexpired documents from the <a href="https://www.uscis.gov/i-9-central/form-i-9-acceptable-documents" target="_blank" rel="noopener">Lists of Acceptable Documents</a>. You choose which documents to show.</p>
+        <div class="row wrap"><div><label>Last name (family name)</label><input name="last" required maxlength="40"></div><div><label>First name (given name)</label><input name="first" required maxlength="40"></div></div>
+        <div class="row"><div><label>Middle initial</label><input name="mi" maxlength="1"></div><div style="flex:2"><label>Other last names used</label><input name="other_last" maxlength="60" placeholder="if any"></div></div>
+        <div class="row wrap"><div style="flex:3"><label>Address (street number and name)</label><input name="street" required maxlength="80"></div><div><label>Apt. number</label><input name="apt" maxlength="12"></div></div>
+        <div class="row"><div style="flex:2"><label>City or town</label><input name="city" required maxlength="40"></div><div><label>State</label><input name="state" required maxlength="2" value="GA"></div><div><label>ZIP code</label><input name="zip" required inputmode="numeric" maxlength="10"></div></div>
+        <div class="row wrap"><div><label>Date of birth</label><input name="dob" type="date" required></div><div><label>U.S. Social Security number</label><input name="ssn" data-ssn required inputmode="numeric" maxlength="11" placeholder="123-45-6789"></div></div>
+        <div class="row wrap"><div><label>Email address (optional)</label><input name="email" type="email" maxlength="80"></div><div><label>Telephone number (optional)</label><input name="phone" type="tel" maxlength="20"></div></div>
+        <h3>I attest, under penalty of perjury, that I am (check one):</h3>
+        <label class="inline"><input type="radio" name="status" value="1"> 1. A citizen of the United States</label>
+        <label class="inline"><input type="radio" name="status" value="2"> 2. A noncitizen national of the United States</label>
+        <label class="inline"><input type="radio" name="status" value="3"> 3. A lawful permanent resident</label>
+        <div data-show="3" hidden><label>USCIS number or A-Number</label><input name="lpr_num" maxlength="12"></div>
+        <label class="inline"><input type="radio" name="status" value="4"> 4. An alien authorized to work (a noncitizen other than 2 and 3 above)</label>
+        <div data-show="4" hidden>
+          <label>Authorized to work until (leave blank if no expiration date)</label><input name="exp" type="date">
+          <p class="small muted" style="margin:10px 0 0">Enter one of these:</p>
+          <label>USCIS A-Number</label><input name="a_num" maxlength="12">
+          <label>Or Form I-94 admission number</label><input name="i94" maxlength="11">
+          <div class="row wrap"><div><label>Or foreign passport number</label><input name="passport" maxlength="20"></div><div><label>Country of issuance</label><input name="country" maxlength="40"></div></div>
+        </div>
+        <label class="inline"><input type="checkbox" name="no_preparer"> I filled out this section myself. No preparer or translator helped me.</label>
+        <div class="legal" data-jurat>I am aware that federal law provides for imprisonment and/or fines for false statements, or the use of false documents, in connection with the completion of this form. I attest, under penalty of perjury, that this information, including my selection of the box attesting to my citizenship or immigration status, is true and correct.</div>
+      </div>
+
       <!-- Direct deposit -->
       <div data-form="direct_deposit">
         <h2>Direct deposit</h2>
@@ -202,7 +230,7 @@
 <script>
 const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
-const TITLES = { w4: 'Form W-4', g4: 'Form G-4', direct_deposit: 'direct deposit form', info_change: 'address and contact form' };
+const TITLES = { w4: 'Form W-4', g4: 'Form G-4', i9: 'Form I-9 Section 1', direct_deposit: 'direct deposit form', info_change: 'address and contact form' };
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 let creds = null, kind = null, photo = null;
@@ -269,6 +297,8 @@ function g4Worksheet() {
   return { A, B, C, D, E, F, G, H, used: A > 0 || D > 0 };
 }
 $('ff').addEventListener('input', recalc);
+panel('i9').querySelectorAll('[name="status"]').forEach(r => r.addEventListener('change', () =>
+  panel('i9').querySelectorAll('[data-show]').forEach(d => d.hidden = d.dataset.show !== r.value)));
 panel('g4').querySelector('[name="letter"]').addEventListener('change', e => { panel('g4').querySelector('[name="wsB"]').value = e.target.value === 'C' ? '30000' : '15000'; recalc(); });
 
 // SSN formatting
@@ -321,6 +351,23 @@ function collect() {
     const ws = g4Worksheet();
     return { rev: '06/03/26', name: val(k, 'name'), ssn, address: val(k, 'address'), citystatezip: val(k, 'citystatezip'),
       letter: val(k, 'letter'), deps: num(k, 'deps'), extra: num(k, 'extra'), ws, ex8a, ex8b, st_me: val(k, 'st_me'), st_sp: val(k, 'st_sp') };
+  }
+  if (k === 'i9') {
+    const ssn = val(k, 'ssn').replace(/\D/g, '');
+    if (!val(k, 'last') || !val(k, 'first')) throw new Error('Enter your first and last name.');
+    if (!val(k, 'street') || !val(k, 'city') || !val(k, 'state') || !val(k, 'zip')) throw new Error('Enter your full address.');
+    if (!val(k, 'dob')) throw new Error('Enter your date of birth.');
+    if (ssn.length !== 9) throw new Error('Enter your full 9-digit Social Security number. It is required because we use E-Verify.');
+    const st = panel(k).querySelector('[name="status"]:checked'); if (!st) throw new Error('Check one box for your citizenship or immigration status.');
+    if (st.value === '3' && !val(k, 'lpr_num')) throw new Error('Enter your USCIS number or A-Number.');
+    if (st.value === '4' && !val(k, 'a_num') && !val(k, 'i94') && !(val(k, 'passport') && val(k, 'country'))) throw new Error('Enter an A-Number, an I-94 number, or a foreign passport number and country.');
+    if (!val(k, 'no_preparer')) throw new Error('If someone helped you fill this out, please do the I-9 at the office instead. Otherwise check the box saying you filled it out yourself.');
+    const d = { edition: '01/20/25', ssn, status: st.value };
+    ['last', 'first', 'mi', 'other_last', 'street', 'apt', 'city', 'state', 'zip', 'dob', 'email', 'phone'].forEach(n => d[n] = val(k, n));
+    if (st.value === '3') d.lpr_num = val(k, 'lpr_num');
+    if (st.value === '4') ['exp', 'a_num', 'i94', 'passport', 'country'].forEach(n => d[n] = val(k, n));
+    d.state = d.state.toUpperCase();
+    return d;
   }
   if (k === 'direct_deposit') {
     const d = { bank1: val(k, 'bank1'), type1: val(k, 'type1'), routing1: val(k, 'routing1'), account1: val(k, 'account1').replace(/\s/g, ''), amount1: 'ALL' };

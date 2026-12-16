@@ -100,7 +100,7 @@ const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
 // Separate storage key and per-tab storage, so this page never signs an iPad out and the session ends when the tab closes.
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { storageKey: 'fc-forms-auth', storage: window.sessionStorage, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false } });
-const KIND = { w4: 'W-4 (federal tax)', g4: 'G-4 (Georgia tax)', direct_deposit: 'Direct deposit', info_change: 'Address & contact' };
+const KIND = { w4: 'W-4 (federal tax)', g4: 'G-4 (Georgia tax)', i9: 'I-9 Section 1', direct_deposit: 'Direct deposit', info_change: 'Address & contact' };
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const show = id => ['login', 'enroll', 'mfa', 'app', 'setup'].forEach(x => $(x).hidden = x !== id);
@@ -195,7 +195,7 @@ async function openPdf(id) {
 }
 async function buildPdf(r) {
   const { PDFDocument, StandardFonts, rgb } = PDFLib;
-  const tpl = { w4: 'forms/fw4-2026.pdf', g4: 'forms/g4.pdf', direct_deposit: 'forms/direct-deposit.pdf', info_change: 'forms/employee-info-change.pdf' }[r.kind];
+  const tpl = { w4: 'forms/fw4-2026.pdf', g4: 'forms/g4.pdf', i9: 'forms/i9.pdf', direct_deposit: 'forms/direct-deposit.pdf', info_change: 'forms/employee-info-change.pdf' }[r.kind];
   const pdf = await PDFDocument.load(await (await fetch(tpl)).arrayBuffer());
   const form = pdf.getForm(), d = r.data || {};
   const font = await pdf.embedFont(StandardFonts.Helvetica), bold = await pdf.embedFont(StandardFonts.HelveticaBold);
@@ -252,6 +252,31 @@ async function buildPdf(r) {
     form.flatten();
     drawSig(135, 121, 260, 22);
     for (let i = pdf.getPageCount() - 1; i >= 1; i--) pdf.removePage(i);
+  } else if (r.kind === 'i9') {
+    // Section 1 is filled and locked. Section 2 stays fillable for the office.
+    const mdy = iso => iso ? iso.replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$2/$3/$1') : '';
+    const s1 = {
+      'Last Name (Family Name)': d.last, 'First Name Given Name': d.first, 'Employee Middle Initial (if any)': d.mi,
+      'Employee Other Last Names Used (if any)': d.other_last || 'N/A', 'Address Street Number and Name': d.street, 'Apt Number (if any)': d.apt,
+      'City or Town': d.city, 'ZIP Code': d.zip, 'Date of Birth mmddyyyy': mdy(d.dob), 'US Social Security Number': d.ssn,
+      'Employees E-mail Address': d.email, 'Telephone Number': d.phone,
+      '3 A lawful permanent resident Enter USCIS or ANumber': d.lpr_num, 'Exp Date mmddyyyy': d.status === '4' ? (mdy(d.exp) || 'N/A') : '',
+      'USCIS ANumber': d.a_num, 'Form I94 Admission Number': d.i94,
+      'Foreign Passport Number and Country of IssuanceRow1': d.passport ? `${d.passport} ${d.country}` : '',
+      "Today's Date mmddyyy": signedDate(r).replace(/^(\d)\//, '0$1/').replace(/\/(\d)\//, '/0$1/')
+    };
+    for (const [k, v] of Object.entries(s1)) set(k, v);
+    try { form.getDropdown('State').select(d.state); } catch (e) { }
+    form.getCheckBox('CB_' + d.status).check();
+    const lock = Object.keys(s1).concat(['State', 'CB_1', 'CB_2', 'CB_3', 'CB_4']);
+    lock.forEach(n => { try { form.getField(n).enableReadOnly(); } catch (e) { } });
+    const sf = form.getTextField('Signature of Employee'), box = sf.acroField.getWidgets()[0].getRectangle();
+    form.removeField(sf);
+    drawSig(box.x + 2, box.y - 2, box.width - 120, box.height + 6);
+    page1.drawText(`Electronically signed by ${r.signed_name}`, { x: box.x + 120, y: box.y + 3, size: 6.5, font });
+    set('Employers Business or Org Name', erName.split('\n')[0]);
+    set('Employers Business or Org Address', erName.split('\n').slice(1).join(', '));
+    form.updateFieldAppearances(font);
   } else {
     const name = r.employees ? r.employees.name : r.signed_name;
     set('name', name); set('date', signedDate(r)); set('signed_date', signedDate(r));
@@ -274,7 +299,8 @@ async function buildPdf(r) {
     y -= o.gap || 18;
   };
   line('Electronic signature record', { size: 16, bold: true, gap: 28 });
-  line(`Form: ${KIND[r.kind]}${d.year ? ' (' + d.year + ')' : ''}${d.rev ? ' (Rev. ' + d.rev + ')' : ''}`);
+  line(`Form: ${KIND[r.kind]}${d.year ? ' (' + d.year + ')' : ''}${d.rev ? ' (Rev. ' + d.rev + ')' : ''}${d.edition ? ' (Edition ' + d.edition + ')' : ''}`);
+  if (r.kind === 'i9') line('The employee confirmed no preparer or translator helped complete Section 1. Section 2 is left for the employer to complete after examining documents.');
   line(`Employee: ${r.employees ? r.employees.name : ''}`);
   line(`Typed signature: ${r.signed_name}`);
   line(`Signed: ${new Date(r.signed_at).toLocaleString('en-US')} (${new Date(r.signed_at).toISOString()} UTC)`);
