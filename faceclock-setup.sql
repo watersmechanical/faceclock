@@ -561,8 +561,58 @@ revoke all on function public.web_my_requests(text, text) from public;
 grant execute on function public.web_request_leave(text, text, text, date, date, numeric, text) to anon, authenticated;
 grant execute on function public.web_my_requests(text, text) to anon, authenticated;
 
+-- ---------- Last 4 of SSN, for the time-off website (added in version 2.7) ----------
+-- Stored hashed like PINs, in a table no app user can read. Only the last 4 digits, never the full number.
+create table if not exists public.employee_ssn4 (
+  employee_id  uuid primary key references public.employees(id) on delete cascade,
+  ssn4_hash    text not null
+);
+alter table public.employee_ssn4 enable row level security;
+revoke all on public.employee_ssn4 from anon, authenticated;
+alter table public.employees add column if not exists has_ssn4 boolean not null default false;
+
+create or replace function public.set_ssn4(p_employee uuid, p_ssn4 text) returns void
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_ssn4 is null or p_ssn4 = '' then
+    delete from public.employee_ssn4 where employee_id = p_employee;
+    update public.employees set has_ssn4 = false where id = p_employee;
+    return;
+  end if;
+  if p_ssn4 !~ '^[0-9]{4}$' then raise exception 'Last 4 of SSN must be 4 digits.'; end if;
+  insert into public.employee_ssn4 (employee_id, ssn4_hash) values (p_employee, crypt(p_ssn4, gen_salt('bf', 8)))
+  on conflict (employee_id) do update set ssn4_hash = excluded.ssn4_hash;
+  update public.employees set has_ssn4 = true where id = p_employee;
+end $$;
+revoke all on function public.set_ssn4(uuid, text) from public, anon;
+grant execute on function public.set_ssn4(uuid, text) to authenticated;
+
+-- Website check: last 4 of SSN + PIN. PINs are unique, so the PIN finds the person and the SSN digits confirm it.
+create or replace function public.web_check_employee(p_emp_code text, p_pin text, out emp uuid, out err text)
+language plpgsql security definer set search_path = public, extensions as $$
+declare v_code text := regexp_replace(coalesce(p_emp_code, ''), '[^0-9]', '', 'g');
+begin
+  delete from public.web_attempts where at < now() - interval '1 day';
+  if (select count(*) from public.web_attempts where not ok and at > now() - interval '1 minute') > 30 then
+    err := 'The system is busy. Try again in a minute.'; return;
+  end if;
+  if (select count(*) from public.web_attempts where emp_code = v_code and not ok and at > now() - interval '1 hour') >= 5 then
+    err := 'Too many wrong tries. Wait an hour, or ask the office.'; return;
+  end if;
+  if v_code ~ '^[0-9]{4}$' and p_pin ~ '^[0-9]{4,6}$' then
+    select e.id into emp from public.employees e
+      join public.employee_pins p on p.employee_id = e.id
+      join public.employee_ssn4 s on s.employee_id = e.id
+    where e.active and p.pin_hash = crypt(p_pin, p.pin_hash) and s.ssn4_hash = crypt(v_code, s.ssn4_hash);
+  end if;
+  insert into public.web_attempts (emp_code, ok) values (v_code, emp is not null);
+  if emp is null then err := 'Last 4 of SSN or PIN is wrong.'; end if;
+end $$;
+revoke all on function public.web_check_employee(text, text) from public, anon, authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 6 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 7 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

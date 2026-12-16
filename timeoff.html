@@ -34,10 +34,10 @@
 <main>
   <div class="card">
     <h1>Request time off</h1>
-    <p class="muted small" style="margin:0">Use the same employee # and PIN you use on the time clock. Your request goes to the office to approve. Check back here to see if it was approved.</p>
+    <p class="muted small" style="margin:0">Enter the last 4 digits of your Social Security number and the PIN you use on the time clock. Your request goes to the office to approve. Check back here to see if it was approved.</p>
     <form id="f" autocomplete="off">
       <div class="row">
-        <div><label for="code">Employee #</label><input id="code" inputmode="numeric" required></div>
+        <div><label for="code">Last 4 of SSN</label><input id="code" type="password" inputmode="numeric" maxlength="4" required></div>
         <div><label for="pin">PIN</label><input id="pin" type="password" inputmode="numeric" maxlength="6" required></div>
       </div>
       <label for="kind">Type</label>
@@ -79,7 +79,7 @@ async function rpc(fn, args) {
 }
 function creds() {
   const code = $('code').value.trim(), pin = $('pin').value.trim();
-  if (!code) throw new Error('Enter your employee #.');
+  if (!/^\d{4}$/.test(code)) throw new Error('Enter the last 4 digits of your SSN.');
   if (!/^\d{4,6}$/.test(pin)) throw new Error('Your PIN is 4 to 6 digits.');
   return { p_emp_code: code, p_pin: pin };
 }
