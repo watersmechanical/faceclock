@@ -37,7 +37,7 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:13px}
 .grow{flex:1}
 .muted{color:var(--muted)}.small{font-size:13px}
 .card{background:var(--card);border-radius:var(--r);padding:18px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
-.btn-link{display:block;text-align:center;text-decoration:none;font-weight:600;padding:13px;border-radius:12px;background:#1d4ed8;color:#fff}.btn-link.sec{background:#e2e8f0;color:#0f172a}
+.btn-link{display:block;text-align:center;text-decoration:none;font-weight:600;padding:13px;border-radius:12px;background:#1d4ed8;color:#fff}.btn-link.sec{background:#e2e8f0;color:#0f172a}.btn-link[hidden]{display:none}
 .center-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
 .narrow{width:100%;max-width:520px}
 h1{font-size:24px;margin:0 0 6px}h2{font-size:20px;margin:0 0 12px}h3{font-size:16px;margin:16px 0 8px}
@@ -798,7 +798,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.10';
+const APP_VERSION = '2.10.1';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -985,14 +985,21 @@ function employeeLinksHTML() {
     <div style="display:grid;gap:10px">
       <a class="btn-link" href="timeoff.html">Request sick leave or time off</a>
       <a class="btn-link sec" href="https://eaccess.foundationsoft.com/" target="_blank" rel="noopener">View my paystubs (eAccess)</a>
+      <a class="btn-link sec" href="https://watersmechanical.net/employees/onboarding/" target="_blank" rel="noopener">New hire onboarding</a>
+      <a class="btn-link sec" href="forms.html" id="el-forms" hidden>Tax forms, direct deposit &amp; address</a>
       <a class="btn-link sec" href="faq.html">Questions? Read the FAQ</a>
     </div></div>`;
+}
+// The forms page is added separately; only show its link once it exists.
+function showFormsLink() {
+  fetch('forms.html', { method: 'HEAD', cache: 'no-store' }).then(r => { const a = $('#el-forms'); if (a && r.ok) a.hidden = false; }).catch(() => { });
 }
 function renderLanding() {
   S.view = 'landing';
   $('#app').innerHTML = `<div class="center-wrap" style="flex-direction:column"><div class="card narrow"><h1 style="margin-bottom:4px">Waters Mechanical</h1>
     <p class="muted" style="margin:0">Employee time clock</p></div>${employeeLinksHTML()}
     <p style="margin-top:18px"><button type="button" class="ghost sm" id="ld-mgr">Manager: set up this device</button></p></div>`;
+  showFormsLink();
   $('#ld-mgr').onclick = () => { sessionStorage.setItem('fc.mgrSetup', '1'); renderSetup(); };
 }
 function renderSetup() {
@@ -1042,6 +1049,7 @@ function renderLogin() {
     if (error) { $('#lg-err').textContent = errMsg(error); return; }
     boot();
   };
+  showFormsLink();
   $('#lg-reset').onclick = async () => { if (await confirmBox('Change database', 'Disconnect this device from the current database? Your data stays in the database.', 'Disconnect')) { LS.del('fc.cfg'); LS.del('fc.me'); LS.del('fc.cache'); S.sb = null; boot(); } };
 }
 
