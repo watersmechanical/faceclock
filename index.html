@@ -727,7 +727,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.7';
+const APP_VERSION = '2.8';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -2209,7 +2209,7 @@ function punchForm(p, emp, done) {
 /* ---------- employees ---------- */
 function tabEmployees() {
   const list = S.data.employees;
-  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Employees</h2><button type="button" class="sec" id="e-imp">Import from file</button><button type="button" id="e-add">+ Add employee</button></div>
+  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Employees</h2><button type="button" class="sec" id="e-pins">Random PINs…</button><button type="button" class="sec" id="e-imp">Import from file</button><button type="button" id="e-add">+ Add employee</button></div>
     <p class="muted small">Employees with a PIN can set up their own face at any site iPad. The first time they use their PIN, the iPad asks them to sign the consent and scans their face.</p>
     <div class="tablewrap"><table style="margin-top:10px"><tr><th>Name</th><th class="hide-sm">Employee #</th><th>Face</th><th>PIN</th><th>Status</th><th></th></tr>
     ${list.map(e => `<tr><td><b>${esc(e.name)}</b></td><td class="hide-sm">${esc(e.emp_code || '')}</td>
@@ -2220,9 +2220,74 @@ function tabEmployees() {
     </table></div></div>`;
   $('#e-add').onclick = () => empForm(null);
   $('#e-imp').onclick = importEmployees;
+  $('#e-pins').onclick = randomPins;
   $$('[data-consent]').forEach(b => b.onclick = () => showConsents(empById(b.dataset.consent)));
   $$('[data-edit]').forEach(b => b.onclick = () => empForm(empById(b.dataset.edit)));
   $$('[data-enroll]').forEach(b => b.onclick = () => enrollFace(empById(b.dataset.enroll)));
+}
+/* ---------- random PINs + printable slips ---------- */
+function randomPinValue() {
+  for (;;) {
+    const a = new Uint32Array(1); crypto.getRandomValues(a);
+    const p = String(a[0] % 100000).padStart(5, '0');
+    const d = p.split('').map(Number);
+    if (new Set(d).size < 3) continue;                                   // 11112, 12121...
+    if (d.every((x, i) => !i || x - d[i - 1] === 1) || d.every((x, i) => !i || d[i - 1] - x === 1)) continue; // 12345, 54321
+    return p;
+  }
+}
+function randomPins() {
+  const act = S.data.employees.filter(e => e.active);
+  const noPin = act.filter(e => !e.has_pin);
+  const m = openModal(`${modalHead('Give employees a random PIN')}
+    <p>Makes a 5-digit PIN for each person and opens slips you can print, cut and hand out. Each person gets a different PIN.</p>
+    <label class="chk"><input type="radio" name="rp" value="new" checked> Only people without a PIN (${noPin.length})</label>
+    <label class="chk"><input type="radio" name="rp" value="all"> Everyone active (${act.length}). <b>Replaces PINs people already use.</b></label>
+    <p class="muted small">PINs are stored scrambled, so this is the only time you'll see them. Print the slips before closing.</p>
+    <div class="err" id="rp-err"></div><div id="rp-out"></div>
+    <div class="row" style="margin-top:14px"><span class="grow"></span><button type="button" class="sec" data-close>Close</button><button type="button" id="rp-go">Make PINs and print slips</button></div>`);
+  const err = t => $('#rp-err', m.el).textContent = t;
+  $('#rp-go', m.el).onclick = async () => {
+    const all = $('[name=rp]:checked', m.el).value === 'all';
+    const list = (all ? act : noPin).slice().sort((a, b) => a.name.localeCompare(b.name));
+    if (!list.length) return err('Everyone active already has a PIN.');
+    if (all && !confirmBox()) return;
+    const w = window.open('', '_blank');
+    if (w) w.document.write('<p style="font-family:sans-serif">Making PINs…</p>');
+    $('#rp-go', m.el).disabled = true; err('');
+    const made = [], used = new Set(), failed = [];
+    for (const e of list) {
+      let ok = false;
+      for (let tries = 0; tries < 6 && !ok; tries++) {
+        let pin; do { pin = randomPinValue(); } while (used.has(pin));
+        const r = await db().rpc('set_pin', { p_employee: e.id, p_pin: pin });
+        if (!r.error) { used.add(pin); made.push({ e, pin }); ok = true; }
+        else if (!/already uses/i.test(r.error.message || '')) { failed.push(e.name + ': ' + errMsg(r.error)); break; }
+      }
+      if (!ok && !failed.some(f => f.startsWith(e.name))) failed.push(e.name);
+      $('#rp-out', m.el).innerHTML = `<p class="muted">${made.length} of ${list.length} done…</p>`;
+    }
+    await refreshData(); tabEmployees();
+    $('#rp-out', m.el).innerHTML = `<p><span class="pill ok">${made.length} PINs made</span></p>${failed.length ? `<p class="err">Not set: ${esc(failed.join('; '))}</p>` : ''}
+      <div class="tablewrap" style="max-height:240px;overflow:auto"><table><tr><th>Employee</th><th>PIN</th></tr>${made.map(x => `<tr><td>${esc(x.e.name)}</td><td><b>${x.pin}</b></td></tr>`).join('')}</table></div>
+      <button type="button" class="sec" id="rp-print" style="margin-top:10px">Print slips again</button>`;
+    $('#rp-go', m.el).style.display = 'none';
+    const print = win => {
+      const host = location.host, co = esc(settings().company || '');
+      win.document.open();
+      win.document.write(`<!DOCTYPE html><html><head><title>PIN slips</title><style>
+        body{font-family:Arial,sans-serif;margin:20px;color:#000} .slip{border:1px dashed #555;padding:14px 16px;margin:0 0 10px;page-break-inside:avoid}
+        .n{font-size:18px;font-weight:bold} .p{font-size:30px;font-weight:bold;letter-spacing:6px;margin:6px 0} .s{font-size:12px;line-height:1.4}</style></head><body>
+        ${made.map(x => `<div class="slip"><div class="n">${esc(x.e.name)}${x.e.emp_code ? ' (#' + esc(x.e.emp_code) + ')' : ''}</div>
+          <div class="s">${co} time clock PIN. Keep it private.</div><div class="p">${x.pin}</div>
+          <div class="s">Use it on the job site iPad ("Use PIN instead"), and with the last 4 of your SSN at <b>${esc(host)}/timeoff</b> to request time off. Questions: <b>${esc(host)}/faq</b></div></div>`).join('')}
+        <script>setTimeout(()=>print(),300)<\/script></body></html>`);
+      win.document.close();
+    };
+    if (w && !w.closed) print(w); else toast('Allow pop-ups to print the slips', 'bad', 5000);
+    $('#rp-print', m.el).onclick = () => { const w2 = window.open('', '_blank'); if (w2) print(w2); else toast('Allow pop-ups to print the slips', 'bad', 5000); };
+  };
+  function confirmBox() { return window.confirm('Replace the PIN for every active employee? Their old PINs stop working right away.'); }
 }
 async function refreshData() { await loadData(db()); }
 function empForm(e) {
