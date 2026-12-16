@@ -611,8 +611,39 @@ begin
 end $$;
 revoke all on function public.web_check_employee(text, text) from public, anon, authenticated;
 
+-- ---------- Employees pick their own PIN on the website (added in version 2.9) ----------
+-- Needs last 4 of SSN + current PIN. New PIN: 6 digits, not an easy pattern, not their SSN digits, not used by
+-- anyone else. Up to 10 changes or rejected picks per person per day.
+create or replace function public.web_change_pin(p_emp_code text, p_pin text, p_new_pin text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare c record; v_key text; d text[]; v_seq boolean;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  v_key := 'chg:' || c.emp::text;
+  if (select count(*) from public.web_attempts where emp_code = v_key and at > now() - interval '1 day') >= 10 then
+    return jsonb_build_object('error', 'Too many PIN changes today. Try again tomorrow, or ask the office.');
+  end if;
+  if coalesce(p_new_pin, '') !~ '^[0-9]{6}$' then return jsonb_build_object('error', 'Your new PIN must be exactly 6 digits.'); end if;
+  insert into public.web_attempts (emp_code, ok) values (v_key, true);
+  d := regexp_split_to_array(p_new_pin, '');
+  v_seq := (select bool_and(d[i]::int - d[i-1]::int = 1) from generate_series(2, 6) i)
+        or (select bool_and(d[i-1]::int - d[i]::int = 1) from generate_series(2, 6) i);
+  if (select count(distinct x) from unnest(d) x) < 3 or v_seq
+     or p_new_pin in ('123123', '121212', '112233', '102030', '696969', '147258', '159753', '852456')
+     or exists (select 1 from public.employee_ssn4 s where s.employee_id = c.emp
+                and (s.ssn4_hash = crypt(left(p_new_pin, 4), s.ssn4_hash) or s.ssn4_hash = crypt(right(p_new_pin, 4), s.ssn4_hash)))
+     or exists (select 1 from public.employee_pins where employee_id <> c.emp and pin_hash = crypt(p_new_pin, pin_hash)) then
+    return jsonb_build_object('error', 'That PIN is too easy to guess or can''t be used. Pick a different 6 digits.');
+  end if;
+  update public.employee_pins set pin_hash = crypt(p_new_pin, gen_salt('bf', 8)) where employee_id = c.emp;
+  return jsonb_build_object('ok', true);
+end $$;
+revoke all on function public.web_change_pin(text, text, text) from public;
+grant execute on function public.web_change_pin(text, text, text) to anon, authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 7 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 8 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
