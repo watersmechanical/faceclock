@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Employee forms · Waters Mechanical</title>
+<style>
+  :root { --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --soft:#f1f5f9; --brand:#1d4ed8; --ok:#15803d; --bad:#b91c1c; --warn:#b45309; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--soft); }
+  header { background:#0f172a; color:#fff; padding:14px 20px; display:flex; gap:12px; align-items:center; }
+  header b { font-size:18px; } header a { color:#cbd5e1; margin-left:auto; font-size:15px; }
+  main { max-width:620px; margin:24px auto; padding:0 16px 40px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:16px; }
+  h1 { font-size:24px; margin:0 0 4px; } h2 { font-size:19px; margin:0 0 6px; } h3 { font-size:16px; margin:18px 0 2px; color:var(--brand); }
+  label { display:block; font-weight:600; margin:14px 0 4px; font-size:15px; }
+  label.inline { display:flex; gap:10px; align-items:flex-start; font-weight:500; margin:10px 0; }
+  label.inline input { width:auto; margin-top:4px; flex:none; transform:scale(1.25); }
+  input, select, textarea { width:100%; font:inherit; padding:10px 12px; border:1px solid #cbd5e1; border-radius:10px; background:#fff; }
+  .row { display:flex; gap:12px; } .row > div { flex:1; min-width:0; }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:12px 18px; background:var(--brand); color:#fff; cursor:pointer; width:100%; margin-top:18px; }
+  button.sec { background:#e2e8f0; color:var(--ink); }
+  button:disabled { opacity:.6; cursor:default; }
+  .muted { color:var(--muted); } .small { font-size:14px; }
+  .err { color:var(--bad); font-weight:600; margin-top:10px; min-height:1em; }
+  .done { border-left:5px solid var(--ok); }
+  .pick { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-top:14px; }
+  .pick button { margin:0; background:#fff; color:var(--ink); border:1px solid var(--line); text-align:left; padding:16px; }
+  .pick button b { display:block; color:var(--brand); }
+  .pick button span { font-weight:400; font-size:14px; color:var(--muted); }
+  .total { background:var(--soft); border-radius:10px; padding:10px 12px; margin-top:10px; font-weight:600; }
+  .legal { background:var(--soft); border-radius:10px; padding:12px 14px; font-size:14px; margin-top:14px; }
+  details { margin-top:12px; } summary { cursor:pointer; font-weight:600; color:var(--brand); }
+  canvas { width:100%; height:150px; border:2px dashed #94a3b8; border-radius:12px; background:#fff; touch-action:none; display:block; }
+  .back { background:none; color:var(--brand); width:auto; padding:0; margin:0 0 10px; }
+  img.preview { max-width:100%; max-height:200px; border-radius:8px; margin-top:8px; border:1px solid var(--line); }
+  [hidden] { display:none !important; }
+  @media (max-width:480px) { .pick { grid-template-columns:1fr; } .row.wrap { flex-direction:column; gap:0; } }
+</style>
+</head>
+<body>
+<header><b>Waters Mechanical</b><span class="muted">Employee forms</span><a href="faq.html">FAQ</a></header>
+<main>
+
+  <!-- Step 1: sign in -->
+  <div class="card" id="login">
+    <h1>Employee forms</h1>
+    <p class="muted small" style="margin:0">Update your tax withholding, direct deposit or address, and sign with your finger. Enter the last 4 digits of your Social Security number and the PIN you use on the time clock.</p>
+    <form id="lf" autocomplete="off">
+      <div class="row">
+        <div><label for="code">Last 4 of SSN</label><input id="code" type="password" inputmode="numeric" maxlength="4" required></div>
+        <div><label for="pin">PIN</label><input id="pin" type="password" inputmode="numeric" maxlength="6" required></div>
+      </div>
+      <div class="err" id="lerr"></div>
+      <button type="submit" id="lgo">Continue</button>
+    </form>
+  </div>
+
+  <!-- Step 2: pick a form -->
+  <div class="card" id="choose" hidden>
+    <h2>Hi, <span id="who"></span>. Which form?</h2>
+    <p class="muted small" style="margin:0">New employees: please do all four.</p>
+    <div class="pick">
+      <button type="button" data-kind="w4"><b>Federal tax (W-4)</b><span>How much federal income tax to withhold</span></button>
+      <button type="button" data-kind="g4"><b>Georgia tax (G-4)</b><span>How much Georgia income tax to withhold</span></button>
+      <button type="button" data-kind="direct_deposit"><b>Direct deposit</b><span>Where your paycheck goes</span></button>
+      <button type="button" data-kind="info_change"><b>Address &amp; contact</b><span>Address, phone, emergency contact</span></button>
+    </div>
+    <button type="button" class="sec" id="signout">Sign out</button>
+  </div>
+
+  <!-- Step 3: the forms -->
+  <form id="ff" autocomplete="off" hidden>
+    <div class="card">
+      <button type="button" class="back" id="back">&larr; Pick a different form</button>
+
+      <!-- W-4 -->
+      <div data-form="w4">
+        <h2>Form W-4 (2026): Federal withholding</h2>
+        <p class="muted small" style="margin:0">This creates the official IRS Form W-4 with your signature. For the most accurate withholding, you can use the <a href="https://www.irs.gov/W4App" target="_blank" rel="noopener">IRS Tax Withholding Estimator</a> first.</p>
+        <h3>Step 1: Personal information</h3>
+        <div class="row wrap"><div><label>First name and middle initial</label><input name="first" required maxlength="40"></div><div><label>Last name</label><input name="last" required maxlength="40"></div></div>
+        <label>Social Security number</label><input name="ssn" data-ssn required inputmode="numeric" maxlength="11" placeholder="123-45-6789">
+        <label>Address</label><input name="address" required maxlength="80">
+        <label>City or town, state, and ZIP code</label><input name="citystatezip" required maxlength="80" placeholder="Glennville, GA 30427">
+        <label>Filing status</label>
+        <label class="inline"><input type="radio" name="status" value="1" required> Single or Married filing separately</label>
+        <label class="inline"><input type="radio" name="status" value="2"> Married filing jointly or Qualifying surviving spouse</label>
+        <label class="inline"><input type="radio" name="status" value="3"> Head of household (only if you're unmarried and pay more than half the costs of keeping up a home for yourself and a qualifying individual)</label>
+
+        <h3>Step 2: Multiple jobs or spouse works</h3>
+        <p class="small muted" style="margin:0">Only if you hold more than one job at a time, or you're married filing jointly and your spouse also works.</p>
+        <label class="inline"><input type="checkbox" name="twojobs"> There are only two jobs total (Step 2(c)). Do the same on the W-4 for the other job.</label>
+
+        <h3>Step 3: Dependents and other credits</h3>
+        <p class="small muted" style="margin:0">Only if your total income will be $200,000 or less ($400,000 or less if married filing jointly).</p>
+        <div class="row"><div><label>Children under 17</label><input name="kids" type="number" min="0" max="20" step="1" value="0"></div><div><label>Other dependents</label><input name="others" type="number" min="0" max="20" step="1" value="0"></div></div>
+        <label>Other credits ($, optional)</label><input name="othercredits" type="number" min="0" step="1" value="0">
+        <div class="total" id="w4total"></div>
+
+        <h3>Step 4: Other adjustments (optional)</h3>
+        <label>(a) Other income not from jobs, for the year ($)</label><input name="s4a" type="number" min="0" step="1" placeholder="0">
+        <label>(b) Deductions from the Deductions Worksheet ($)</label><input name="s4b" type="number" min="0" step="1" placeholder="0">
+        <label>(c) Extra withholding each pay period ($)</label><input name="s4c" type="number" min="0" step="0.01" placeholder="0">
+        <details><summary>Exempt from withholding?</summary>
+          <label class="inline"><input type="checkbox" name="exempt"> I claim exemption from withholding for 2026, and I certify that I meet both of the conditions for exemption for 2026. I understand I will need to submit a new Form W-4 for 2027.</label>
+        </details>
+        <div class="legal" data-jurat>Under penalties of perjury, I declare that this certificate, to the best of my knowledge and belief, is true, correct, and complete.</div>
+      </div>
+
+      <!-- G-4 -->
+      <div data-form="g4">
+        <h2>Form G-4: Georgia withholding</h2>
+        <p class="muted small" style="margin:0">This creates the official Georgia Form G-4 with your signature.</p>
+        <label>Full name</label><input name="name" required maxlength="80">
+        <label>Social Security number</label><input name="ssn" data-ssn required inputmode="numeric" maxlength="11" placeholder="123-45-6789">
+        <label>Home address (number, street, or rural route)</label><input name="address" required maxlength="80">
+        <label>City, state and ZIP code</label><input name="citystatezip" required maxlength="80">
+        <label>Marital status</label>
+        <select name="letter">
+          <option value="">Choose one</option>
+          <option value="A">A. Single</option>
+          <option value="B">B. Married filing separate, or married filing joint with both spouses working</option>
+          <option value="C">C. Married filing joint, one spouse working</option>
+          <option value="D">D. Head of household</option>
+        </select>
+        <label>Dependent allowances (line 4)</label><input name="deps" type="number" min="0" max="30" step="1" value="0">
+        <label>Additional withholding each pay period ($, line 6)</label><input name="extra" type="number" min="0" step="0.01" placeholder="0">
+        <details id="g4ws"><summary>Georgia adjustments allowance (line 5, optional)</summary>
+          <p class="small muted">Only if you itemize deductions or have Georgia adjustments. You must fill out this worksheet to claim it.</p>
+          <label>A. Federal estimated itemized deductions ($)</label><input name="wsA" type="number" min="0" step="1" value="0">
+          <label>B. Georgia standard deduction</label>
+          <select name="wsB"><option value="15000">$15,000 (single, head of household, or married filing separate)</option><option value="30000">$30,000 (married filing joint)</option></select>
+          <label>D. Allowable Georgia adjustments to federal adjusted gross income ($)</label><input name="wsD" type="number" min="0" step="1" value="0">
+          <label>F. Estimate of taxable income not subject to withholding ($)</label><input name="wsF" type="number" min="0" step="1" value="0">
+          <div class="total" id="g4ws_out"></div>
+        </details>
+        <div class="total" id="g4total"></div>
+        <details><summary>Exempt from Georgia withholding? (line 8)</summary>
+          <p class="small muted">If you claim exempt, lines 4 to 7 are left blank.</p>
+          <label class="inline"><input type="checkbox" name="ex8a"> (a) I claim exemption from withholding because I incurred no Georgia income tax liability last year and I do not expect to have a Georgia income tax liability this year.</label>
+          <label class="inline"><input type="checkbox" name="ex8b"> (b) I am not subject to Georgia withholding because I meet the conditions of the Servicemembers Civil Relief Act. My state of residence and my spouse's (servicemember) state of residence are the same.</label>
+          <div class="row"><div><label>My state of residence</label><input name="st_me" maxlength="20"></div><div><label>Spouse's state of residence</label><input name="st_sp" maxlength="20"></div></div>
+        </details>
+        <div class="legal" data-jurat>I certify under penalty of perjury that I am entitled to the number of withholding allowances or the exemption from withholding status claimed on this Form G-4. Also, I authorize my employer to deduct per pay period the additional amount listed above.</div>
+      </div>
+
+      <!-- Direct deposit -->
+      <div data-form="direct_deposit">
+        <h2>Direct deposit</h2>
+        <h3>Account 1</h3>
+        <label>Bank name</label><input name="bank1" required maxlength="60">
+        <label>Account type</label><select name="type1" required><option value="Checking">Checking</option><option value="Savings">Savings</option></select>
+        <label>Routing number (9 digits)</label><input name="routing1" data-routing required inputmode="numeric" maxlength="9">
+        <div class="row wrap"><div><label>Account number</label><input name="account1" data-acct required inputmode="numeric" maxlength="17"></div><div><label>Type it again</label><input name="account1b" required inputmode="numeric" maxlength="17"></div></div>
+        <details id="acct2"><summary>Split my pay into a second account</summary>
+          <label>How much goes to account 1 each payday?</label><input name="amount1" maxlength="20" placeholder="e.g. $200 or 25%">
+          <h3>Account 2 (gets the rest)</h3>
+          <label>Bank name</label><input name="bank2" maxlength="60">
+          <label>Account type</label><select name="type2"><option value="Checking">Checking</option><option value="Savings">Savings</option></select>
+          <label>Routing number (9 digits)</label><input name="routing2" data-routing inputmode="numeric" maxlength="9">
+          <div class="row wrap"><div><label>Account number</label><input name="account2" data-acct inputmode="numeric" maxlength="17"></div><div><label>Type it again</label><input name="account2b" inputmode="numeric" maxlength="17"></div></div>
+        </details>
+        <label>Photo of a voided check or bank letter</label>
+        <input type="file" id="photo" accept="image/*">
+        <img class="preview" id="photoPrev" hidden alt="">
+        <div class="legal" data-jurat>I authorize Waters Mechanical, Inc. to deposit my pay into the account(s) above, and to correct any deposit made in error. This stays in effect until I give the office a new form.</div>
+      </div>
+
+      <!-- Info change -->
+      <div data-form="info_change">
+        <h2>Address &amp; contact information</h2>
+        <p class="muted small" style="margin:0">Fill in only what's changing. If you moved, also update your W-4 and G-4.</p>
+        <h3>Mailing address</h3>
+        <div class="row wrap"><div style="flex:3"><label>Street address</label><input name="street" maxlength="80"></div><div><label>Apt / unit</label><input name="apt" maxlength="20"></div></div>
+        <div class="row"><div style="flex:2"><label>City</label><input name="city" maxlength="40"></div><div><label>State</label><input name="state" maxlength="2" value="GA"></div><div><label>ZIP</label><input name="zip" inputmode="numeric" maxlength="10"></div></div>
+        <h3>Phone and email</h3>
+        <div class="row wrap"><div><label>Phone number</label><input name="phone" type="tel" maxlength="20"></div><div><label>Personal email</label><input name="email" type="email" maxlength="80"></div></div>
+        <h3>Emergency contact</h3>
+        <label>Name</label><input name="ec_name" maxlength="60">
+        <div class="row wrap"><div><label>Relationship</label><input name="ec_rel" maxlength="30"></div><div><label>Phone</label><input name="ec_phone" type="tel" maxlength="20"></div></div>
+        <div class="legal" data-jurat>I certify that the information above is correct.</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Sign</h2>
+      <label for="signed">Type your full legal name</label><input id="signed" required maxlength="120">
+      <label>Sign with your finger or mouse</label>
+      <canvas id="sig"></canvas>
+      <button type="button" class="sec" id="clear" style="width:auto;margin-top:8px;padding:6px 14px">Clear signature</button>
+      <label class="inline"><input type="checkbox" id="agree" required> I agree to sign this form electronically. My electronic signature means the same as signing it by hand.</label>
+      <div class="err" id="ferr"></div>
+      <button type="submit" id="fgo">Sign and send to the office</button>
+    </div>
+  </form>
+
+  <div class="card done" id="ok" hidden></div>
+  <p class="muted small" style="text-align:center">Your forms go straight to the office and can't be viewed from this page. Questions? Call (912) 789-4127.</p>
+</main>
+<script>
+const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
+const TITLES = { w4: 'Form W-4', g4: 'Form G-4', direct_deposit: 'direct deposit form', info_change: 'address and contact form' };
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+let creds = null, kind = null, photo = null;
+
+async function rpc(fn, args) {
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
+    method: 'POST', headers: { apikey: SUPABASE_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify(args)
+  });
+  const j = await r.json().catch(() => null);
+  if (!r.ok) throw new Error('The system could not be reached. Try again later or call the office.');
+  if (j && j.error) throw new Error(j.error);
+  return j;
+}
+async function busy(btn, errEl, fn) {
+  errEl.textContent = ''; btn.disabled = true;
+  try { await fn(); } catch (e) { errEl.textContent = e.message; } finally { btn.disabled = false; }
+}
+function show(id) { ['login', 'choose', 'ff', 'ok'].forEach(x => $(x).hidden = x !== id); window.scrollTo(0, 0); }
+
+// ---------- sign in ----------
+$('lf').addEventListener('submit', ev => { ev.preventDefault(); busy($('lgo'), $('lerr'), async () => {
+  const code = $('code').value.trim(), pin = $('pin').value.trim();
+  if (!/^\d{4}$/.test(code)) throw new Error('Enter the last 4 digits of your SSN.');
+  if (!/^\d{4,6}$/.test(pin)) throw new Error('Your PIN is 4 to 6 digits.');
+  const r = await rpc('web_forms_login', { p_emp_code: code, p_pin: pin });
+  creds = { p_emp_code: code, p_pin: pin };
+  $('who').textContent = r.name; show('choose');
+}); });
+$('signout').onclick = () => { creds = null; $('code').value = ''; $('pin').value = ''; show('login'); };
+document.querySelectorAll('[data-kind]').forEach(b => b.onclick = () => openForm(b.dataset.kind));
+$('back').onclick = () => show('choose');
+
+// ---------- forms ----------
+const panel = k => document.querySelector(`[data-form="${k}"]`);
+function openForm(k) {
+  kind = k;
+  document.querySelectorAll('[data-form]').forEach(d => {
+    const on = d.dataset.form === k; d.hidden = !on;
+    d.querySelectorAll('input,select,textarea').forEach(i => i.disabled = !on);
+  });
+  $('ferr').textContent = ''; $('agree').checked = false; pad.clear();
+  if (!$('signed').value && $('who').textContent) $('signed').value = $('who').textContent;
+  show('ff'); pad.fit(); recalc();
+}
+const val = (k, n) => { const el = panel(k).querySelector(`[name="${n}"]`); return el.type === 'checkbox' ? el.checked : el.value.trim(); };
+const num = (k, n) => Math.max(0, Number(val(k, n)) || 0);
+const money = n => '$' + Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 });
+
+function recalc() {
+  if (kind === 'w4') {
+    const a = num('w4', 'kids') * 2200, b = num('w4', 'others') * 500, t = a + b + num('w4', 'othercredits');
+    $('w4total').textContent = `Step 3 total: ${money(t)}  (children ${money(a)} + other dependents ${money(b)})`;
+  }
+  if (kind === 'g4') {
+    const ws = g4Worksheet();
+    $('g4ws_out').textContent = `Georgia adjustments allowances (line 5): ${ws.H}`;
+    $('g4total').textContent = `Total allowances (lines 4 + 5): ${num('g4', 'deps') + ws.H}`;
+  }
+}
+function g4Worksheet() {
+  const B = Number(val('g4', 'wsB')) || 15000;   // Georgia standard deduction from the G-4 worksheet (Rev. 06/03/26)
+  const A = num('g4', 'wsA'), C = Math.max(0, A - B), D = num('g4', 'wsD'), E = C + D, F = num('g4', 'wsF'), G = Math.max(0, E - F);
+  const H = G > 0 ? Math.floor(G / 5000) + (G % 5000 > 2500 ? 1 : 0) : 0;
+  return { A, B, C, D, E, F, G, H, used: A > 0 || D > 0 };
+}
+$('ff').addEventListener('input', recalc);
+panel('g4').querySelector('[name="letter"]').addEventListener('change', e => { panel('g4').querySelector('[name="wsB"]').value = e.target.value === 'C' ? '30000' : '15000'; recalc(); });
+
+// SSN formatting
+document.querySelectorAll('[data-ssn]').forEach(i => i.addEventListener('input', () => {
+  const d = i.value.replace(/\D/g, '').slice(0, 9);
+  i.value = d.length > 5 ? `${d.slice(0, 3)}-${d.slice(3, 5)}-${d.slice(5)}` : d.length > 3 ? `${d.slice(0, 3)}-${d.slice(3)}` : d;
+}));
+function routingOk(r) {
+  if (!/^\d{9}$/.test(r)) return false;
+  const d = r.split('').map(Number);
+  return (3 * (d[0] + d[3] + d[6]) + 7 * (d[1] + d[4] + d[7]) + (d[2] + d[5] + d[8])) % 10 === 0;
+}
+
+// Voided check photo, shrunk to a reasonable JPEG
+$('photo').addEventListener('change', async () => {
+  photo = null; $('photoPrev').hidden = true;
+  const f = $('photo').files[0]; if (!f) return;
+  try {
+    const url = URL.createObjectURL(f);
+    const img = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = url; });
+    const s = Math.min(1, 1400 / Math.max(img.width, img.height));
+    const c = document.createElement('canvas'); c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+    photo = c.toDataURL('image/jpeg', 0.7); URL.revokeObjectURL(url);
+    $('photoPrev').src = photo; $('photoPrev').hidden = false;
+  } catch (e) { $('ferr').textContent = 'That photo could not be opened. Try another one.'; }
+});
+
+function collect() {
+  const k = kind;
+  if (k === 'w4') {
+    const ssn = val(k, 'ssn').replace(/\D/g, '');
+    if (!val(k, 'first') || !val(k, 'last')) throw new Error('Enter your name.');
+    if (ssn.length !== 9) throw new Error('Enter your full 9-digit Social Security number.');
+    if (!val(k, 'address') || !val(k, 'citystatezip')) throw new Error('Enter your address.');
+    const st = panel(k).querySelector('[name="status"]:checked'); if (!st) throw new Error('Pick a filing status.');
+    const kids = num(k, 'kids'), others = num(k, 'others'), oc = num(k, 'othercredits');
+    return { year: 2026, first: val(k, 'first'), last: val(k, 'last'), ssn, address: val(k, 'address'), citystatezip: val(k, 'citystatezip'),
+      status: st.value, twojobs: val(k, 'twojobs'), kids, others, s3a: kids * 2200, s3b: others * 500, s3: kids * 2200 + others * 500 + oc,
+      s4a: num(k, 's4a'), s4b: num(k, 's4b'), s4c: num(k, 's4c'), exempt: val(k, 'exempt') };
+  }
+  if (k === 'g4') {
+    const ssn = val(k, 'ssn').replace(/\D/g, '');
+    if (!val(k, 'name')) throw new Error('Enter your full name.');
+    if (ssn.length !== 9) throw new Error('Enter your full 9-digit Social Security number.');
+    if (!val(k, 'address') || !val(k, 'citystatezip')) throw new Error('Enter your address.');
+    const ex8a = val(k, 'ex8a'), ex8b = val(k, 'ex8b');
+    if (!ex8a && !ex8b && !val(k, 'letter')) throw new Error('Pick your marital status.');
+    if (ex8b && (!val(k, 'st_me') || val(k, 'st_me').toUpperCase() !== val(k, 'st_sp').toUpperCase())) throw new Error('For the servicemember exemption, both states of residence must be filled in and the same.');
+    const ws = g4Worksheet();
+    return { rev: '06/03/26', name: val(k, 'name'), ssn, address: val(k, 'address'), citystatezip: val(k, 'citystatezip'),
+      letter: val(k, 'letter'), deps: num(k, 'deps'), extra: num(k, 'extra'), ws, ex8a, ex8b, st_me: val(k, 'st_me'), st_sp: val(k, 'st_sp') };
+  }
+  if (k === 'direct_deposit') {
+    const d = { bank1: val(k, 'bank1'), type1: val(k, 'type1'), routing1: val(k, 'routing1'), account1: val(k, 'account1').replace(/\s/g, ''), amount1: 'ALL' };
+    if (!d.bank1) throw new Error('Enter your bank name.');
+    if (!routingOk(d.routing1)) throw new Error('That routing number isn\'t valid. It\'s the 9-digit number at the bottom left of a check.');
+    if (!/^\d{4,17}$/.test(d.account1)) throw new Error('Enter your account number (numbers only).');
+    if (d.account1 !== val(k, 'account1b').replace(/\s/g, '')) throw new Error('The two account numbers don\'t match.');
+    if (val(k, 'bank2') || val(k, 'routing2') || val(k, 'account2')) {
+      Object.assign(d, { amount1: val(k, 'amount1'), bank2: val(k, 'bank2'), type2: val(k, 'type2'), routing2: val(k, 'routing2'), account2: val(k, 'account2').replace(/\s/g, ''), amount2: 'REMAINDER' });
+      if (!d.amount1) throw new Error('Enter how much goes to account 1.');
+      if (!d.bank2) throw new Error('Enter the bank name for account 2.');
+      if (!routingOk(d.routing2)) throw new Error('The routing number for account 2 isn\'t valid.');
+      if (!/^\d{4,17}$/.test(d.account2)) throw new Error('Enter the account number for account 2.');
+      if (d.account2 !== val(k, 'account2b').replace(/\s/g, '')) throw new Error('The two account numbers for account 2 don\'t match.');
+    }
+    if (!photo) throw new Error('Add a photo of a voided check or a letter from your bank.');
+    return d;
+  }
+  const names = ['street', 'apt', 'city', 'state', 'zip', 'phone', 'email', 'ec_name', 'ec_rel', 'ec_phone'];
+  const d = {}; names.forEach(n => d[n] = val(k, n));
+  if (!names.some(n => n !== 'state' && d[n])) throw new Error('Fill in what\'s changing.');
+  if (d.street && (!d.city || !d.zip)) throw new Error('Enter the full address with city and ZIP.');
+  return d;
+}
+
+$('ff').addEventListener('submit', ev => { ev.preventDefault(); busy($('fgo'), $('ferr'), async () => {
+  if (!creds) { show('login'); return; }
+  const data = collect();
+  const signed = $('signed').value.trim();
+  if (signed.length < 2) throw new Error('Type your full name.');
+  if (!pad.hasInk()) throw new Error('Sign with your finger in the box.');
+  if (!$('agree').checked) throw new Error('Check the box to agree to sign electronically.');
+  data.jurat = panel(kind).querySelector('[data-jurat]').textContent.trim();
+  data.signed_local = new Date().toLocaleString('en-US');
+  const r = await rpc('web_submit_form', { ...creds, p_kind: kind, p_data: data, p_signed_name: signed, p_signature: pad.png(),
+    p_user_agent: navigator.userAgent, p_attachment: kind === 'direct_deposit' ? photo : null });
+  panel(kind).querySelectorAll('input,select').forEach(i => { if (i.type === 'checkbox' || i.type === 'radio') i.checked = false; else if (i.type !== 'file' && i.name !== 'state' && i.type !== 'number') i.value = ''; });
+  photo = null; $('photo').value = ''; $('photoPrev').hidden = true;
+  $('ok').innerHTML = `<h2>Sent</h2><p style="margin:0">Thanks, ${esc(r.name)}. Your ${TITLES[kind]} was signed and sent to the office.</p><button type="button" id="more">Fill out another form</button><button type="button" class="sec" id="bye">I'm done</button>`;
+  show('ok');
+  $('more').onclick = () => show('choose');
+  $('bye').onclick = () => $('signout').onclick();
+}); });
+
+// ---------- signature pad ----------
+const pad = (() => {
+  const canvas = $('sig'), ctx = canvas.getContext('2d'); let down = false, last = null, ink = 0;
+  const fit = () => { const r = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1; if (!r.width) return;
+    canvas.width = r.width * dpr; canvas.height = r.height * dpr; ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.lineWidth = 2.5; ctx.lineCap = 'round'; ctx.lineJoin = 'round'; ctx.strokeStyle = '#0f172a'; ink = 0; };
+  const pt = e => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  canvas.addEventListener('pointerdown', e => { e.preventDefault(); down = true; last = pt(e); try { canvas.setPointerCapture(e.pointerId); } catch (x) { } });
+  canvas.addEventListener('pointermove', e => { if (!down) return; const p = pt(e); ctx.beginPath(); ctx.moveTo(last.x, last.y); ctx.lineTo(p.x, p.y); ctx.stroke(); ink += Math.hypot(p.x - last.x, p.y - last.y); last = p; });
+  const up = () => { down = false; };
+  canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up); canvas.addEventListener('pointerleave', up);
+  window.addEventListener('resize', () => { if (!ink) fit(); });
+  return {
+    fit, hasInk: () => ink > 40,
+    clear() { ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, canvas.width, canvas.height); ctx.restore(); ink = 0; },
+    png() { // transparent background so it sits cleanly on the form
+      const w = Math.min(600, canvas.width), h = Math.round(canvas.height * w / canvas.width);
+      const c = document.createElement('canvas'); c.width = w; c.height = h; c.getContext('2d').drawImage(canvas, 0, 0, w, h); return c.toDataURL('image/png');
+    }
+  };
+})();
+$('clear').onclick = () => pad.clear();
+</script>
+</body>
+</html>

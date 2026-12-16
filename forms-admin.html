@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Employee forms (office) · Waters Mechanical</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+<style>
+  :root { --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --soft:#f1f5f9; --brand:#1d4ed8; --ok:#15803d; --bad:#b91c1c; --warn:#b45309; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--soft); }
+  header { background:#0f172a; color:#fff; padding:14px 20px; display:flex; gap:12px; align-items:center; }
+  header b { font-size:18px; } header button { margin:0 0 0 auto; width:auto; padding:6px 14px; background:#334155; }
+  main { max-width:900px; margin:24px auto; padding:0 16px 40px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:16px; }
+  .narrow { max-width:440px; margin-left:auto; margin-right:auto; }
+  h1 { font-size:24px; margin:0 0 4px; } h2 { font-size:18px; margin:0 0 10px; }
+  label { display:block; font-weight:600; margin:14px 0 4px; font-size:15px; }
+  input, select, textarea { width:100%; font:inherit; padding:10px 12px; border:1px solid #cbd5e1; border-radius:10px; background:#fff; }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:12px 18px; background:var(--brand); color:#fff; cursor:pointer; width:100%; margin-top:18px; }
+  button.sm { width:auto; margin:0 6px 0 0; padding:6px 12px; font-size:14px; }
+  button.sec { background:#e2e8f0; color:var(--ink); } button.bad { background:#fee2e2; color:var(--bad); }
+  button:disabled { opacity:.6; cursor:default; }
+  .muted { color:var(--muted); } .small { font-size:14px; }
+  .err { color:var(--bad); font-weight:600; margin-top:10px; min-height:1em; }
+  table { width:100%; border-collapse:collapse; font-size:15px; } td, th { text-align:left; padding:10px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
+  .pill { display:inline-block; padding:2px 10px; border-radius:99px; font-size:13px; font-weight:600; background:#fef3c7; color:var(--warn); }
+  .pill.entered { background:#dcfce7; color:var(--ok); }
+  .tabs button { width:auto; margin:0 6px 12px 0; padding:6px 14px; background:#e2e8f0; color:var(--ink); }
+  .tabs button.on { background:var(--brand); color:#fff; }
+  .qr { text-align:center; } .qr img { width:200px; height:200px; }
+  code { background:var(--soft); padding:2px 6px; border-radius:6px; word-break:break-all; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header><b>Waters Mechanical</b><span class="muted">Employee forms (office)</span><button id="out" hidden>Sign out</button></header>
+<main>
+  <div class="card narrow" id="login">
+    <h1>Office sign-in</h1>
+    <p class="muted small" style="margin:0">Use your FaceClock admin email and password.</p>
+    <form id="lf">
+      <label>Email</label><input id="email" type="email" required autocomplete="username">
+      <label>Password</label><input id="pw" type="password" required autocomplete="current-password">
+      <div class="err" id="lerr"></div>
+      <button id="lgo">Sign in</button>
+    </form>
+  </div>
+
+  <div class="card narrow" id="enroll" hidden>
+    <h1>Set up two-step sign-in</h1>
+    <p class="small">These forms hold Social Security and bank account numbers, so opening them needs a code from an authenticator app as well as your password. You only set this up once.</p>
+    <ol class="small">
+      <li>On your phone, install <b>Microsoft Authenticator</b> (or Google Authenticator).</li>
+      <li>In the app, tap <b>+</b>, choose <b>Other account</b>, and scan this code.</li>
+      <li>Type the 6-digit code the app shows.</li>
+    </ol>
+    <div class="qr"><img id="qr" alt="QR code"></div>
+    <p class="small muted">Can't scan? Enter this key in the app: <code id="secret"></code></p>
+    <label>6-digit code</label><input id="ecode" inputmode="numeric" maxlength="6" autocomplete="one-time-code">
+    <div class="err" id="eerr"></div>
+    <button id="ego">Turn on two-step sign-in</button>
+  </div>
+
+  <div class="card narrow" id="mfa" hidden>
+    <h1>Enter your code</h1>
+    <p class="small muted">Open your authenticator app and type the 6-digit code for Waters Mechanical forms.</p>
+    <label>6-digit code</label><input id="mcode" inputmode="numeric" maxlength="6" autocomplete="one-time-code">
+    <div class="err" id="merr"></div>
+    <button id="mgo">Continue</button>
+  </div>
+
+  <div id="app" hidden>
+    <div class="card">
+      <h1>Employee forms</h1>
+      <p class="small muted" style="margin:0 0 12px">Open a form to print it or save it to the employee's file, enter it in payroll, then mark it entered. Delete forms once they're filed, so SSNs and bank numbers don't stay online longer than needed.</p>
+      <div class="tabs"><button data-tab="new" class="on">New</button><button data-tab="entered">Entered</button></div>
+      <div id="list"></div>
+      <div class="err" id="aerr"></div>
+    </div>
+    <details class="card">
+      <summary><b>Employer information for the forms</b></summary>
+      <p class="small muted">Printed in the employer section of the W-4 and G-4. Saved on this computer only.</p>
+      <label>Employer name and address</label><textarea id="er_name" rows="2">Waters Mechanical, Inc.
+PO Box 23, Glennville, GA 30427</textarea>
+      <label>Federal EIN</label><input id="er_ein" placeholder="XX-XXXXXXX">
+      <label>Georgia withholding number (WH#)</label><input id="er_wh">
+      <button id="er_save" class="sm" style="margin-top:12px">Save</button>
+    </details>
+  </div>
+  <div class="card" id="setup" hidden>
+    <h2>One more setup step</h2>
+    <p>The forms database isn't set up yet. In Supabase, open <b>SQL Editor</b>, paste the contents of <a href="forms-setup.sql" target="_blank">forms-setup.sql</a>, and press <b>Run</b>. Then reload this page.</p>
+  </div>
+</main>
+<script>
+const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
+// Separate storage key and per-tab storage, so this page never signs an iPad out and the session ends when the tab closes.
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { storageKey: 'fc-forms-auth', storage: window.sessionStorage, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false } });
+const KIND = { w4: 'W-4 (federal tax)', g4: 'G-4 (Georgia tax)', direct_deposit: 'Direct deposit', info_change: 'Address & contact' };
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const show = id => ['login', 'enroll', 'mfa', 'app', 'setup'].forEach(x => $(x).hidden = x !== id);
+let tab = 'new', enrollId = null;
+
+async function busy(btn, errEl, fn) { errEl.textContent = ''; btn.disabled = true; try { await fn(); } catch (e) { errEl.textContent = e.message || String(e); } finally { btn.disabled = false; } }
+
+// ---------- sign-in with required two-step ----------
+async function route() {
+  const { data: { session } } = await sb.auth.getSession();
+  $('out').hidden = !session;
+  if (!session) return show('login');
+  const { data: aal } = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
+  if (aal.currentLevel === 'aal2') return openApp();
+  const { data: f } = await sb.auth.mfa.listFactors();
+  const totp = (f.totp || []).find(x => x.status === 'verified');
+  if (totp) { show('mfa'); $('mcode').focus(); return; }
+  // No authenticator yet: clear unfinished ones, then enroll
+  for (const x of (f.all || []).filter(x => x.status !== 'verified')) await sb.auth.mfa.unenroll({ factorId: x.id });
+  const { data, error } = await sb.auth.mfa.enroll({ factorType: 'totp', friendlyName: 'Waters Mechanical forms ' + Date.now() });
+  if (error) throw error;
+  enrollId = data.id; $('qr').src = data.totp.qr_code; $('secret').textContent = data.totp.secret;
+  show('enroll');
+}
+$('lf').addEventListener('submit', ev => { ev.preventDefault(); busy($('lgo'), $('lerr'), async () => {
+  const { error } = await sb.auth.signInWithPassword({ email: $('email').value.trim(), password: $('pw').value });
+  if (error) throw new Error('Email or password is wrong.');
+  $('pw').value = ''; await route();
+}); });
+$('ego').onclick = () => busy($('ego'), $('eerr'), async () => {
+  const { error } = await sb.auth.mfa.challengeAndVerify({ factorId: enrollId, code: $('ecode').value.trim() });
+  if (error) throw new Error('That code didn\'t work. Check the app and try again.');
+  await route();
+});
+$('mgo').onclick = () => busy($('mgo'), $('merr'), async () => {
+  const { data: f } = await sb.auth.mfa.listFactors();
+  const totp = (f.totp || []).find(x => x.status === 'verified');
+  const { error } = await sb.auth.mfa.challengeAndVerify({ factorId: totp.id, code: $('mcode').value.trim() });
+  if (error) throw new Error('That code didn\'t work. Check the app and try again.');
+  $('mcode').value = ''; await route();
+});
+$('mcode').addEventListener('keydown', e => { if (e.key === 'Enter') $('mgo').click(); });
+$('out').onclick = async () => { await sb.auth.signOut(); location.reload(); };
+
+// ---------- list ----------
+async function openApp() {
+  const v = await sb.rpc('fc_forms_version');
+  if (v.error) return show('setup');
+  show('app'); loadList();
+}
+document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { tab = b.dataset.tab; document.querySelectorAll('[data-tab]').forEach(x => x.classList.toggle('on', x === b)); loadList(); });
+async function loadList() {
+  $('aerr').textContent = '';
+  const { data, error } = await sb.from('employee_forms').select('id, kind, signed_at, status, entered_at, signed_name, employees(name)')
+    .eq('status', tab).order('signed_at', { ascending: false }).limit(200);
+  if (error) { $('aerr').textContent = error.message; return; }
+  $('list').innerHTML = data.length ? `<table><tr><th>Employee</th><th>Form</th><th>Signed</th><th></th></tr>${data.map(r => `
+    <tr><td><b>${esc(r.employees ? r.employees.name : r.signed_name)}</b></td><td>${esc(KIND[r.kind] || r.kind)}</td>
+    <td>${new Date(r.signed_at).toLocaleString()}${r.entered_at ? `<div class="small muted">Entered ${new Date(r.entered_at).toLocaleDateString()}</div>` : ''}</td>
+    <td style="white-space:nowrap"><button class="sm" data-open="${r.id}">Open PDF</button>${r.status === 'new' ? `<button class="sm sec" data-enter="${r.id}">Mark entered</button>` : ''}<button class="sm bad" data-del="${r.id}">Delete</button></td></tr>`).join('')}</table>`
+    : `<p class="muted">No ${tab === 'new' ? 'new' : 'entered'} forms.</p>`;
+  $('list').querySelectorAll('[data-open]').forEach(b => b.onclick = () => busy(b, $('aerr'), () => openPdf(b.dataset.open)));
+  $('list').querySelectorAll('[data-enter]').forEach(b => b.onclick = () => busy(b, $('aerr'), async () => {
+    const { data: { user } } = await sb.auth.getUser();
+    const { error } = await sb.from('employee_forms').update({ status: 'entered', entered_at: new Date().toISOString(), entered_by: user.id }).eq('id', b.dataset.enter);
+    if (error) throw error; loadList();
+  }));
+  $('list').querySelectorAll('[data-del]').forEach(b => b.onclick = () => busy(b, $('aerr'), async () => {
+    if (!confirm('Delete this form for good? Make sure it is printed or saved to the employee file first.')) return;
+    const { error } = await sb.from('employee_forms').delete().eq('id', b.dataset.del);
+    if (error) throw error; loadList();
+  }));
+}
+
+// ---------- employer info (this computer only) ----------
+['er_name', 'er_ein', 'er_wh'].forEach(k => { const v = localStorage.getItem('fc-forms-' + k); if (v != null) $(k).value = v; });
+$('er_save').onclick = () => { ['er_name', 'er_ein', 'er_wh'].forEach(k => localStorage.setItem('fc-forms-' + k, $(k).value)); $('er_save').textContent = 'Saved'; setTimeout(() => $('er_save').textContent = 'Save', 1500); };
+
+// ---------- PDF ----------
+const ssnFmt = s => String(s || '').replace(/^(\d{3})(\d{2})(\d{4})$/, '$1-$2-$3');
+const dollars = n => n ? Number(n).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 }) : '';
+const signedDate = r => new Date(r.signed_at).toLocaleDateString('en-US');
+async function openPdf(id) {
+  const { data: r, error } = await sb.from('employee_forms').select('*, employees(name)').eq('id', id).single();
+  if (error) throw error;
+  const bytes = await buildPdf(r);
+  const blob = new Blob([bytes], { type: 'application/pdf' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.target = '_blank';
+  a.download = `${(r.employees ? r.employees.name : r.signed_name).replace(/[^\w ]+/g, '')} - ${KIND[r.kind].replace(/[^\w ]+/g, '')} - ${signedDate(r).replace(/\//g, '-')}.pdf`;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+async function buildPdf(r) {
+  const { PDFDocument, StandardFonts, rgb } = PDFLib;
+  const tpl = { w4: 'forms/fw4-2026.pdf', g4: 'forms/g4.pdf', direct_deposit: 'forms/direct-deposit.pdf', info_change: 'forms/employee-info-change.pdf' }[r.kind];
+  const pdf = await PDFDocument.load(await (await fetch(tpl)).arrayBuffer());
+  const form = pdf.getForm(), d = r.data || {};
+  const font = await pdf.embedFont(StandardFonts.Helvetica), bold = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const sig = await pdf.embedPng(r.signature);
+  const set = (name, v) => {
+    if (v === undefined || v === null || v === '' || v === false) return;
+    const f = form.getTextField(name), t = String(v), max = f.getMaxLength();
+    if (max !== undefined && t.length > max) f.setMaxLength(undefined);
+    f.setText(t);
+  };
+  const tick = (name, on) => { if (on) form.getCheckBox(name).check(); };
+  const page1 = pdf.getPage(0);
+  const drawSig = (x, y, w, h) => { const s = Math.min(w / sig.width, h / sig.height); page1.drawImage(sig, { x, y, width: sig.width * s, height: sig.height * s }); };
+  const erName = $('er_name').value.trim(), erEin = $('er_ein').value.trim(), erWh = $('er_wh').value.trim();
+
+  if (r.kind === 'w4') {
+    const P = 'topmostSubform[0].Page1[0].';
+    set(P + 'Step1a[0].f1_01[0]', d.first); set(P + 'Step1a[0].f1_02[0]', d.last);
+    set(P + 'Step1a[0].f1_03[0]', d.address); set(P + 'Step1a[0].f1_04[0]', d.citystatezip);
+    set(P + 'f1_05[0]', ssnFmt(d.ssn));
+    tick(P + `c1_1[${Number(d.status) - 1}]`, true);
+    tick(P + 'c1_2[0]', d.twojobs);
+    set(P + 'Step3_ReadOrder[0].f1_06[0]', dollars(d.s3a)); set(P + 'Step3_ReadOrder[0].f1_07[0]', dollars(d.s3b));
+    set(P + 'f1_08[0]', dollars(d.s3)); set(P + 'f1_09[0]', dollars(d.s4a)); set(P + 'f1_10[0]', dollars(d.s4b)); set(P + 'f1_11[0]', dollars(d.s4c));
+    tick(P + 'c1_3[0]', d.exempt);
+    set(P + 'f1_12[0]', erName); set(P + 'f1_14[0]', erEin);
+    form.flatten();
+    drawSig(102, 90, 330, 24);
+    page1.drawText(signedDate(r), { x: 470, y: 94, size: 10, font });
+    for (let i = pdf.getPageCount() - 1; i >= 1; i--) pdf.removePage(i);   // keep the form page only
+  } else if (r.kind === 'g4') {
+    ['PRINT', 'CLEAR'].forEach(n => { try { form.removeField(form.getField(n)); } catch (e) { } });
+    set('1a YOUR FULL NAME', d.name); set('1b YOUR SOCIAL SECURITY NUMBER', ssnFmt(d.ssn));
+    set('2a HOME ADDRESS Number Street or Rural Route', d.address); set('2b CITY STATE AND ZIP CODE', d.citystatezip);
+    const exempt = d.ex8a || d.ex8b;
+    if (!exempt) {
+      const ws = d.ws || {};
+      set('Dependent Allowances', String(d.deps || 0));
+      set('Georgia Adjustment Allowance', String(ws.H || 0));
+      set('ADDITIONAL WITHHOLDING', dollars(d.extra));
+      if (ws.used) {
+        set('Federal Estimated Itemized Deductions', dollars(ws.A)); set('Georgia Standard Deduction', dollars(ws.B));
+        set('Subtract Line B from Line A', dollars(ws.C) || '0'); set('Allowable Georgia Adjustments to Federal Adjusted Gross Income', dollars(ws.D) || '0');
+        set('Sum of Lines C and D', dollars(ws.E) || '0'); set('Estimate of Taxable Income Not Subject to Withholding', dollars(ws.F) || '0');
+        set('Subtract Line F from Line E (If zero stop here)', dollars(ws.G) || '0'); set('Line G Diuvided By $5000', String(ws.H || 0));
+      }
+      set('LETTER USED Marital Status A B C or D', d.letter);
+      set('TOTAL ALLOWANCES: Total of Lines 4 and  5', String((d.deps || 0) + (ws.H || 0)));
+    }
+    tick('Check Box5', d.ex8a);
+    if (d.ex8b) { set('State of Residence', d.st_me); set('Spouse State of Residence', d.st_sp); tick('The states of residence must be the same to be exempt. Check here to confirm', true); }
+    set('Date', signedDate(r));
+    set("Employer's name and address", erName); set('EMPLOYERS FEIN', erEin); set('EMPLOYERS WH', erWh);
+    form.flatten();
+    drawSig(135, 121, 260, 22);
+    for (let i = pdf.getPageCount() - 1; i >= 1; i--) pdf.removePage(i);
+  } else {
+    const name = r.employees ? r.employees.name : r.signed_name;
+    set('name', name); set('date', signedDate(r)); set('signed_date', signedDate(r));
+    if (r.kind === 'direct_deposit') ['bank1', 'type1', 'routing1', 'account1', 'amount1', 'bank2', 'type2', 'routing2', 'account2', 'amount2'].forEach(k => set(k, d[k]));
+    else ['street', 'apt', 'city', 'state', 'zip', 'phone', 'email', 'ec_name', 'ec_rel', 'ec_phone'].forEach(k => set(k, d[k]));
+    if (r.kind === 'info_change' && !d.street) set('state', '');
+    const box = form.getTextField('signed_date').acroField.getWidgets()[0].getRectangle();
+    form.flatten();
+    drawSig(44, box.y - 11, box.x - 58, box.height + 18);
+  }
+
+  // Electronic signature record page
+  const pg = pdf.addPage([612, 792]); let y = 740;
+  const line = (t, o = {}) => {
+    const f = o.bold ? bold : font, size = o.size || 10.5, lines = [];
+    let cur = '';
+    for (const w of String(t).split(/\s+/)) { const tryL = cur ? cur + ' ' + w : w; if (f.widthOfTextAtSize(tryL, size) > 512 && cur) { lines.push(cur); cur = w; } else cur = tryL; }
+    lines.push(cur);
+    lines.forEach((l, i) => { pg.drawText(l, { x: 50, y, size, font: f, color: rgb(0.06, 0.09, 0.16) }); if (i < lines.length - 1) y -= size + 4; });
+    y -= o.gap || 18;
+  };
+  line('Electronic signature record', { size: 16, bold: true, gap: 28 });
+  line(`Form: ${KIND[r.kind]}${d.year ? ' (' + d.year + ')' : ''}${d.rev ? ' (Rev. ' + d.rev + ')' : ''}`);
+  line(`Employee: ${r.employees ? r.employees.name : ''}`);
+  line(`Typed signature: ${r.signed_name}`);
+  line(`Signed: ${new Date(r.signed_at).toLocaleString('en-US')} (${new Date(r.signed_at).toISOString()} UTC)`);
+  line(`Submission ID: ${r.id}`);
+  line('Identity check: last 4 digits of SSN and personal time clock PIN, entered on the Waters Mechanical employee forms page.');
+  line('The employee agreed to sign electronically and that the electronic signature means the same as a handwritten signature.', { gap: 28 });
+  if (d.jurat) { line('Statement the employee signed:', { bold: true }); line(d.jurat, { gap: 30 }); }
+  line('Signature:', { bold: true, gap: 8 });
+  const s = Math.min(300 / sig.width, 80 / sig.height); y -= sig.height * s;
+  pg.drawImage(sig, { x: 50, y, width: sig.width * s, height: sig.height * s }); y -= 24;
+  line(`Device / browser: ${(r.user_agent || '').slice(0, 160)}`, { size: 8.5, gap: 30 });
+  if (r.attachment) {
+    const img = await pdf.embedJpg(r.attachment);
+    const p3 = pdf.addPage([612, 792]);
+    p3.drawText('Voided check or bank letter', { x: 50, y: 740, size: 14, font: bold });
+    const sc = Math.min(512 / img.width, 650 / img.height);
+    p3.drawImage(img, { x: 50, y: 720 - img.height * sc, width: img.width * sc, height: img.height * sc });
+  }
+  return pdf.save();
+}
+
+route().catch(e => { show('login'); $('lerr').textContent = e.message; });
+</script>
+</body>
+</html>
