@@ -1,0 +1,1448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="FaceClock">
+<meta name="theme-color" content="#0f172a">
+<title>FaceClock</title>
+<style>
+:root{--bg:#0f172a;--panel:#111c33;--card:#ffffff;--ink:#0f172a;--muted:#64748b;--line:#e2e8f0;--brand:#2563eb;--brand2:#1d4ed8;--ok:#16a34a;--warn:#d97706;--bad:#dc2626;--soft:#f1f5f9;--r:14px}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:var(--ink);background:var(--soft)}
+body{padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+button,input,select,textarea{font:inherit}
+button{cursor:pointer;border:0;border-radius:10px;padding:10px 16px;background:var(--brand);color:#fff;font-weight:600}
+button:hover{background:var(--brand2)}
+button.sec{background:#e2e8f0;color:var(--ink)}button.sec:hover{background:#cbd5e1}
+button.ghost{background:transparent;color:var(--brand);padding:6px 10px}
+button.danger{background:var(--bad)}button.ok{background:var(--ok)}button.warn{background:var(--warn)}
+button.sm{padding:6px 10px;font-size:14px;border-radius:8px}
+button:disabled{opacity:.5;cursor:default}
+input,select,textarea{width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:10px;background:#fff;color:var(--ink)}
+input[type=checkbox]{width:auto;transform:scale(1.3);margin-right:8px}
+label{display:block;font-size:14px;color:var(--muted);margin:10px 0 4px}
+label.chk{display:flex;align-items:center;color:var(--ink);font-size:15px}
+table{width:100%;border-collapse:collapse;font-size:15px}
+th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:middle}
+th{font-size:13px;color:var(--muted);font-weight:600;text-transform:uppercase;letter-spacing:.03em}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+tr.click{cursor:pointer}tr.click:hover{background:#f8fafc}
+code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:13px}
+.hidden{display:none!important}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.grow{flex:1}
+.muted{color:var(--muted)}.small{font-size:13px}
+.card{background:var(--card);border-radius:var(--r);padding:18px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.center-wrap{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
+.narrow{width:100%;max-width:520px}
+h1{font-size:24px;margin:0 0 6px}h2{font-size:20px;margin:0 0 12px}h3{font-size:16px;margin:16px 0 8px}
+.pill{display:inline-block;padding:3px 9px;border-radius:99px;font-size:12px;font-weight:600;background:#e2e8f0;color:#334155}
+.pill.ok{background:#dcfce7;color:#166534}.pill.warn{background:#fef3c7;color:#92400e}.pill.bad{background:#fee2e2;color:#991b1b}.pill.blue{background:#dbeafe;color:#1e40af}
+.steps{padding-left:20px;line-height:1.5}.steps li{margin-bottom:8px}
+.err{color:var(--bad);font-size:14px;margin-top:8px;white-space:pre-wrap}
+/* toast + modal */
+#toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:100;display:flex;flex-direction:column;gap:8px;align-items:center;pointer-events:none}
+#toast div{background:#0f172a;color:#fff;padding:10px 16px;border-radius:10px;box-shadow:0 4px 16px rgba(0,0,0,.25);font-size:15px;max-width:90vw}
+#toast div.bad{background:var(--bad)}#toast div.ok{background:var(--ok)}
+.modal-bg{position:fixed;inset:0;background:rgba(15,23,42,.55);z-index:50;display:flex;align-items:center;justify-content:center;padding:16px}
+.modal{background:#fff;border-radius:16px;width:100%;max-width:560px;max-height:92vh;overflow:auto;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,.3)}
+.modal.wide{max-width:980px}
+.modal-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+.modal-head h2{margin:0}
+.x{background:transparent;color:var(--muted);font-size:26px;padding:0 6px;line-height:1}
+.x:hover{background:transparent;color:var(--ink)}
+/* admin */
+.topbar{background:var(--bg);color:#fff;padding:12px 18px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.topbar .brand{font-weight:800;font-size:19px}
+.topbar button.sec{background:#1e293b;color:#fff}.topbar button.sec:hover{background:#334155}
+.tabs{display:flex;gap:4px;padding:8px 14px 0;background:#fff;border-bottom:1px solid var(--line);overflow-x:auto}
+.tabs button{background:transparent;color:var(--muted);border-radius:8px 8px 0 0;border-bottom:3px solid transparent;white-space:nowrap}
+.tabs button.on{color:var(--brand);border-bottom-color:var(--brand)}
+.tabs button:hover{background:#f8fafc}
+.page{padding:18px;max-width:1200px;margin:0 auto}
+.tablewrap{overflow-x:auto}
+.thumb{width:44px;height:33px;object-fit:cover;border-radius:6px;background:#e2e8f0;cursor:zoom-in}
+.flag{color:var(--warn);font-weight:600}
+/* kiosk */
+.kiosk{height:100vh;height:100dvh;display:flex;flex-direction:column;background:var(--bg);color:#fff;overflow:hidden}
+.k-head{display:flex;align-items:center;gap:12px;padding:12px 18px}
+.k-head .site{font-size:20px;font-weight:700}
+.k-head .clock{white-space:nowrap;font-size:20px;font-variant-numeric:tabular-nums;margin-left:auto}
+.k-head button{background:#1e293b}.k-head button:hover{background:#334155}
+.k-body{flex:1;display:flex;gap:18px;padding:0 18px 18px;min-height:0}
+.k-cam{flex:1.6;position:relative;border-radius:22px;overflow:hidden;background:#000;min-height:0;display:flex;align-items:center;justify-content:center}
+.k-cam video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
+.k-cam .ring{position:absolute;width:min(62%,360px);aspect-ratio:3/4;border:4px solid rgba(255,255,255,.55);border-radius:50%;transition:border-color .2s}
+.k-cam .ring.seen{border-color:#60a5fa}.k-cam .ring.match{border-color:#22c55e}
+.k-cam .msg{position:absolute;left:0;right:0;bottom:0;padding:16px;text-align:center;font-size:22px;font-weight:600;background:linear-gradient(transparent,rgba(0,0,0,.75))}
+.k-side{flex:1;display:flex;flex-direction:column;gap:14px;min-width:240px;max-width:380px;min-height:0}
+.k-box{background:#111c33;border-radius:18px;padding:14px;min-height:0}
+.k-box h3{margin:0 0 8px;color:#94a3b8;font-size:13px;text-transform:uppercase;letter-spacing:.05em}
+.k-list{overflow:auto;flex:1}
+.k-list div{display:flex;justify-content:space-between;padding:7px 2px;border-bottom:1px solid #1e293b;font-size:16px}
+.k-list .st{font-size:13px;color:#94a3b8}
+.k-big{font-size:20px;padding:18px;border-radius:16px;width:100%}
+.k-pin{background:#334155}.k-pin:hover{background:#475569}
+.act-name{font-size:30px;font-weight:800;margin:4px 0}
+.act-btns{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px}
+.act-btns button{font-size:22px;padding:22px 10px;border-radius:16px}
+.act-btns button.full{grid-column:1/-1}
+.pinpad{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:12px}
+.pinpad button{font-size:28px;padding:18px 0;background:#e2e8f0;color:var(--ink);border-radius:14px}
+.pinpad button:hover{background:#cbd5e1}
+.pindots{font-size:34px;letter-spacing:10px;text-align:center;min-height:44px}
+@media (max-width:760px){.k-body{flex-direction:column}.k-side{max-width:none;flex:none}.k-cam{flex:1}.k-list{max-height:140px}}
+@media (max-width:600px){.hide-sm{display:none}.k-head .clock{font-size:16px}.k-head .small{display:none}}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="modals"></div>
+<div id="toast"></div>
+<script id="setup-sql" type="text/plain">-- =====================================================================
+-- FaceClock database setup (version 2)
+-- Paste this whole script into Supabase > SQL Editor and press Run.
+-- It is safe to run again later: it never deletes your data.
+-- =====================================================================
+
+create extension if not exists pgcrypto with schema extensions;
+
+-- ---------- Tables ----------------------------------------------------
+
+create table if not exists public.sites (
+  id          uuid primary key default gen_random_uuid(),
+  name        text not null,
+  active      boolean not null default true,
+  created_at  timestamptz not null default now()
+);
+
+create table if not exists public.jobs (
+  id          uuid primary key default gen_random_uuid(),
+  code        text not null,
+  name        text not null default '',
+  active      boolean not null default true,
+  created_at  timestamptz not null default now()
+);
+
+create table if not exists public.employees (
+  id                uuid primary key default gen_random_uuid(),
+  name              text not null,
+  emp_code          text,
+  pay_rate          numeric(10,2) not null default 0,
+  active            boolean not null default true,
+  face_descriptors  jsonb not null default '[]'::jsonb,
+  face_consent_at   timestamptz,
+  has_pin           boolean not null default false,
+  created_at        timestamptz not null default now()
+);
+
+-- PINs are stored hashed, in a table no app user can read directly.
+create table if not exists public.employee_pins (
+  employee_id  uuid primary key references public.employees(id) on delete cascade,
+  pin_hash     text not null
+);
+
+create table if not exists public.app_users (
+  user_id     uuid primary key references auth.users(id) on delete cascade,
+  email       text,
+  role        text not null check (role in ('admin','site')),
+  site_id     uuid references public.sites(id) on delete set null,
+  created_at  timestamptz not null default now()
+);
+
+create table if not exists public.punches (
+  id           uuid primary key default gen_random_uuid(),
+  client_id    text unique,
+  employee_id  uuid not null references public.employees(id) on delete cascade,
+  site_id      uuid references public.sites(id) on delete set null,
+  kind         text not null check (kind in ('in','out','break_start','break_end')),
+  ts           timestamptz not null,
+  method       text not null check (method in ('face','pin','admin')),
+  job_id       uuid references public.jobs(id) on delete set null,
+  photo        text,
+  lat          double precision,
+  lng          double precision,
+  note         text,
+  created_by   uuid default auth.uid(),
+  created_at   timestamptz not null default now()
+);
+create index if not exists punches_ts_idx     on public.punches (ts);
+create index if not exists punches_emp_ts_idx on public.punches (employee_id, ts);
+
+create table if not exists public.settings (
+  id    int primary key default 1 check (id = 1),
+  data  jsonb not null default '{}'::jsonb
+);
+insert into public.settings (id) values (1) on conflict (id) do nothing;
+
+-- ---------- Helper functions -----------------------------------------
+
+create or replace function public.fc_role() returns text
+language sql stable security definer set search_path = public as $$
+  select role from public.app_users where user_id = auth.uid()
+$$;
+
+create or replace function public.fc_is_admin() returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.app_users where user_id = auth.uid() and role = 'admin')
+$$;
+
+create or replace function public.fc_site() returns uuid
+language sql stable security definer set search_path = public as $$
+  select site_id from public.app_users where user_id = auth.uid()
+$$;
+
+create or replace function public.fc_has_access() returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.app_users where user_id = auth.uid())
+$$;
+
+-- Is there an admin yet? (Lets the very first login become the admin.)
+create or replace function public.admin_exists() returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.app_users where role = 'admin')
+$$;
+
+-- The first signed-in person can make themselves the admin. Only works once.
+create or replace function public.claim_admin() returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if auth.uid() is null then raise exception 'Sign in first.'; end if;
+  perform pg_advisory_xact_lock(4242);
+  if exists (select 1 from public.app_users where role = 'admin') then
+    raise exception 'An admin already exists. Ask them to give you access.';
+  end if;
+  insert into public.app_users (user_id, email, role)
+  values (auth.uid(), (select email from auth.users where id = auth.uid()), 'admin')
+  on conflict (user_id) do update set role = 'admin', site_id = null;
+end $$;
+
+-- Admin: give a login access as a site iPad or as another admin.
+create or replace function public.grant_access(p_email text, p_role text, p_site uuid)
+returns void language plpgsql security definer set search_path = public as $$
+declare v_uid uuid;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_role not in ('admin','site') then raise exception 'Role must be admin or site.'; end if;
+  if p_role = 'site' and p_site is null then raise exception 'Pick a site for a site iPad login.'; end if;
+  select id into v_uid from auth.users where lower(email) = lower(trim(p_email));
+  if v_uid is null then
+    raise exception 'No login with that email. Create it first in Supabase > Authentication > Users.';
+  end if;
+  if v_uid = auth.uid() and p_role <> 'admin' then
+    raise exception 'You cannot remove your own admin access.';
+  end if;
+  insert into public.app_users (user_id, email, role, site_id)
+  values (v_uid, lower(trim(p_email)), p_role, case when p_role = 'site' then p_site end)
+  on conflict (user_id) do update
+    set email = excluded.email, role = excluded.role, site_id = excluded.site_id;
+end $$;
+
+create or replace function public.revoke_access(p_user uuid) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_user = auth.uid() then raise exception 'You cannot remove your own access.'; end if;
+  delete from public.app_users where user_id = p_user;
+end $$;
+
+-- Admin: set or clear an employee PIN (4 to 6 digits, must be unique).
+create or replace function public.set_pin(p_employee uuid, p_pin text) returns void
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_pin is null or p_pin = '' then
+    delete from public.employee_pins where employee_id = p_employee;
+    update public.employees set has_pin = false where id = p_employee;
+    return;
+  end if;
+  if p_pin !~ '^[0-9]{4,6}$' then raise exception 'PIN must be 4 to 6 digits.'; end if;
+  if exists (select 1 from public.employee_pins
+             where employee_id <> p_employee and pin_hash = crypt(p_pin, pin_hash)) then
+    raise exception 'Another employee already uses that PIN.';
+  end if;
+  insert into public.employee_pins (employee_id, pin_hash)
+  values (p_employee, crypt(p_pin, gen_salt('bf', 8)))
+  on conflict (employee_id) do update set pin_hash = excluded.pin_hash;
+  update public.employees set has_pin = true where id = p_employee;
+end $$;
+
+-- Site iPads and admins: find the active employee with this PIN.
+create or replace function public.pin_lookup(p_pin text) returns uuid
+language plpgsql stable security definer set search_path = public, extensions as $$
+declare v uuid;
+begin
+  if not public.fc_has_access() then raise exception 'No access.'; end if;
+  if p_pin is null or p_pin !~ '^[0-9]{4,6}$' then return null; end if;
+  select p.employee_id into v
+  from public.employee_pins p join public.employees e on e.id = p.employee_id
+  where e.active and p.pin_hash = crypt(p_pin, p.pin_hash)
+  limit 1;
+  return v;
+end $$;
+
+-- Admin: drop punch photos older than N days to save database space.
+create or replace function public.purge_old_photos(p_days int) returns int
+language plpgsql security definer set search_path = public as $$
+declare n int;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  update public.punches set photo = null
+  where photo is not null and ts < now() - make_interval(days => greatest(p_days, 1));
+  get diagnostics n = row_count;
+  return n;
+end $$;
+
+revoke all on function public.claim_admin()                   from public, anon;
+revoke all on function public.grant_access(text, text, uuid)  from public, anon;
+revoke all on function public.revoke_access(uuid)             from public, anon;
+revoke all on function public.set_pin(uuid, text)             from public, anon;
+revoke all on function public.pin_lookup(text)                from public, anon;
+revoke all on function public.purge_old_photos(int)           from public, anon;
+revoke all on function public.admin_exists()                  from public, anon;
+grant execute on function public.claim_admin()                  to authenticated;
+grant execute on function public.grant_access(text, text, uuid) to authenticated;
+grant execute on function public.revoke_access(uuid)            to authenticated;
+grant execute on function public.set_pin(uuid, text)            to authenticated;
+grant execute on function public.pin_lookup(text)               to authenticated;
+grant execute on function public.purge_old_photos(int)          to authenticated;
+grant execute on function public.admin_exists()                 to authenticated;
+
+-- ---------- Security rules (row level security) ----------------------
+
+alter table public.sites         enable row level security;
+alter table public.jobs          enable row level security;
+alter table public.employees     enable row level security;
+alter table public.employee_pins enable row level security;
+alter table public.app_users     enable row level security;
+alter table public.punches       enable row level security;
+alter table public.settings      enable row level security;
+
+revoke all on public.sites, public.jobs, public.employees, public.employee_pins,
+              public.app_users, public.punches, public.settings from anon;
+revoke all on public.employee_pins from authenticated;
+grant select, insert, update, delete on public.sites, public.jobs, public.employees,
+              public.punches, public.settings to authenticated;
+grant select on public.app_users to authenticated;
+
+-- sites, jobs, employees, settings: anyone with access reads, admins change
+do $$
+declare t text;
+begin
+  foreach t in array array['sites','jobs','employees','settings'] loop
+    execute format('drop policy if exists fc_read on public.%I', t);
+    execute format('drop policy if exists fc_admin_write on public.%I', t);
+    execute format('create policy fc_read on public.%I for select to authenticated using (public.fc_has_access())', t);
+    execute format('create policy fc_admin_write on public.%I for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin())', t);
+  end loop;
+end $$;
+
+-- app_users: you see your own row, admins see everyone (changes go through functions)
+drop policy if exists fc_read on public.app_users;
+create policy fc_read on public.app_users for select to authenticated
+  using (user_id = auth.uid() or public.fc_is_admin());
+
+-- punches
+drop policy if exists fc_read          on public.punches;
+drop policy if exists fc_admin_insert  on public.punches;
+drop policy if exists fc_site_insert   on public.punches;
+drop policy if exists fc_admin_update  on public.punches;
+drop policy if exists fc_admin_delete  on public.punches;
+
+-- Admins see all punches; site iPads only see the last 3 days (to know who is on the clock).
+create policy fc_read on public.punches for select to authenticated
+  using (public.fc_is_admin() or (public.fc_has_access() and ts > now() - interval '3 days'));
+
+create policy fc_admin_insert on public.punches for insert to authenticated
+  with check (public.fc_is_admin());
+
+-- A site iPad can only add face/PIN punches for its own site, for "now"
+-- (up to 7 days late, so punches saved during an internet outage can catch up).
+create policy fc_site_insert on public.punches for insert to authenticated
+  with check (
+    public.fc_role() = 'site'
+    and site_id = public.fc_site()
+    and method in ('face','pin')
+    and created_by = auth.uid()
+    and ts between now() - interval '7 days' and now() + interval '5 minutes'
+  );
+
+create policy fc_admin_update on public.punches for update to authenticated
+  using (public.fc_is_admin()) with check (public.fc_is_admin());
+create policy fc_admin_delete on public.punches for delete to authenticated
+  using (public.fc_is_admin());
+
+-- Done. Go back to FaceClock and connect.
+</script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.js"></script>
+<script>
+'use strict';
+/* ===================== FaceClock v2 — core ===================== */
+const APP_VERSION = '2.0';
+const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
+const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
+const DEFAULT_SETTINGS = {
+  company: '', otWeekly: 40, otMultiplier: 1.5, weekStart: 1, matchThreshold: 0.5,
+  blinkCheck: false, savePhotos: true, photoDays: 60, gps: false, cooldownSec: 60, missedOutHours: 16
+};
+
+/* ---------- small helpers ---------- */
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { console.warn('storage full?', e); } },
+  del(k) { localStorage.removeItem(k); }
+};
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => Array.from(r.querySelectorAll(s));
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
+function uuid() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+  const h = Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+function toast(msg, kind = '', ms = 3200) {
+  const d = document.createElement('div'); d.className = kind; d.textContent = msg;
+  $('#toast').appendChild(d); setTimeout(() => d.remove(), ms);
+}
+function fmtTime(d) { return new Date(d).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
+function fmtDate(d) { return new Date(d).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }); }
+function fmtDT(d) { return fmtDate(d) + ' ' + fmtTime(d); }
+function hrs(min) { return (min / 60).toFixed(2); }
+function money(n) { return '$' + (Math.round(n * 100) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+function ymd(d) { d = new Date(d); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
+function parseYmd(s) { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); }
+function addDays(d, n) { const x = new Date(d); x.setDate(x.getDate() + n); return x; }
+function startOfDay(d) { const x = new Date(d); x.setHours(0, 0, 0, 0); return x; }
+function weekStartOf(d, ws) { const x = startOfDay(d); const diff = (x.getDay() - ws + 7) % 7; return addDays(x, -diff); }
+function localInputValue(d) { d = new Date(d); return `${ymd(d)}T${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; }
+const KIND_LABEL = { in: 'Clock in', out: 'Clock out', break_start: 'Start break', break_end: 'End break' };
+function errMsg(e) {
+  if (!e) return 'Unknown error';
+  if (typeof e === 'string') return e;
+  const m = e.message || e.error_description || e.msg || JSON.stringify(e);
+  if (/Failed to fetch|NetworkError|Load failed|network/i.test(m)) return 'No internet connection, or the database could not be reached.';
+  if (/Invalid login credentials/i.test(m)) return 'Wrong email or password.';
+  return m;
+}
+function isNetErr(e) { const m = (e && (e.message || String(e))) || ''; return /Failed to fetch|NetworkError|Load failed|network|fetch/i.test(m) && !e.code; }
+function download(name, text, type = 'text/csv') {
+  const blob = new Blob([text], { type }); const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+function csv(rows) { return rows.map(r => r.map(v => { v = v == null ? '' : String(v); return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }).join(',')).join('\n'); }
+async function copyText(t) {
+  try { await navigator.clipboard.writeText(t); toast('Copied', 'ok'); }
+  catch (e) {
+    const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); toast('Copied', 'ok'); } catch (e2) { toast('Could not copy. Select the text and copy it by hand.', 'bad'); }
+    ta.remove();
+  }
+}
+
+/* ---------- modals ---------- */
+function openModal(html, opts = {}) {
+  const bg = document.createElement('div'); bg.className = 'modal-bg';
+  bg.innerHTML = `<div class="modal ${opts.wide ? 'wide' : ''}">${html}</div>`;
+  $('#modals').appendChild(bg);
+  const m = { el: bg.firstElementChild, closed: false, close() { if (m.closed) return; m.closed = true; bg.remove(); opts.onClose && opts.onClose(); } };
+  $$('[data-close]', bg).forEach(b => b.addEventListener('click', () => m.close()));
+  if (!opts.sticky) bg.addEventListener('click', e => { if (e.target === bg) m.close(); });
+  return m;
+}
+function modalHead(title) { return `<div class="modal-head"><h2>${esc(title)}</h2><button type="button" class="x" data-close>&times;</button></div>`; }
+function confirmBox(title, text, okLabel = 'OK', danger = false) {
+  return new Promise(res => {
+    const m = openModal(`${modalHead(title)}<p>${esc(text)}</p><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" class="${danger ? 'danger' : ''}" id="cb-ok">${esc(okLabel)}</button></div>`, { onClose: () => res(false) });
+    $('#cb-ok', m.el).onclick = () => { res(true); m.closed = true; m.el.parentElement.remove(); };
+  });
+}
+function showPhoto(src) { openModal(`${modalHead('Punch photo')}<img src="${esc(src)}" style="width:100%;border-radius:10px;transform:scaleX(-1)">`); }
+
+/* ---------- state ---------- */
+const S = {
+  cfg: null,            // {url, key}
+  sb: null,             // this device's client (persisted login)
+  me: null,             // {user_id, email, role, site_id}
+  data: { sites: [], employees: [], jobs: [], settings: { ...DEFAULT_SETTINGS } },
+  view: null,
+  admin: null           // {db, email, temp:boolean}
+};
+function settings() { return { ...DEFAULT_SETTINGS, ...(S.data.settings || {}) }; }
+function siteName(id) { const s = S.data.sites.find(x => x.id === id); return s ? s.name : (id ? 'Unknown site' : '—'); }
+function jobLabel(id) { const j = S.data.jobs.find(x => x.id === id); return j ? (j.code + (j.name ? ' · ' + j.name : '')) : ''; }
+function empById(id) { return S.data.employees.find(e => e.id === id); }
+
+function makeClient(cfg, opts = {}) {
+  return supabase.createClient(cfg.url, cfg.key, {
+    auth: { persistSession: opts.persist !== false, autoRefreshToken: true, storageKey: opts.storageKey || 'fc-device-auth', detectSessionInUrl: false }
+  });
+}
+
+async function loadData(db) {
+  const [sites, emps, jobs, st] = await Promise.all([
+    db.from('sites').select('*').order('name'),
+    db.from('employees').select('id,name,emp_code,pay_rate,active,face_descriptors,face_consent_at,has_pin,created_at').order('name'),
+    db.from('jobs').select('*').order('code'),
+    db.from('settings').select('data').eq('id', 1).maybeSingle()
+  ]);
+  for (const r of [sites, emps, jobs, st]) if (r.error) throw r.error;
+  S.data = { sites: sites.data, employees: emps.data, jobs: jobs.data, settings: { ...DEFAULT_SETTINGS, ...((st.data && st.data.data) || {}) } };
+  LS.set('fc.cache', S.data);
+}
+
+/* ---------- boot ---------- */
+function readSetupLink() {
+  const h = location.hash || '';
+  const m = h.match(/setup=([^&]+)/);
+  if (!m) return;
+  try {
+    const cfg = JSON.parse(decodeURIComponent(escape(atob(decodeURIComponent(m[1])))));
+    if (cfg.url && cfg.key) { LS.set('fc.cfg', { url: cfg.url, key: cfg.key }); toast('Connected to your FaceClock database', 'ok'); }
+  } catch (e) { toast('That setup link is not valid', 'bad'); }
+  history.replaceState(null, '', location.pathname + location.search);
+}
+function setupLink() {
+  const enc = btoa(unescape(encodeURIComponent(JSON.stringify({ url: S.cfg.url, key: S.cfg.key }))));
+  return location.origin + location.pathname + '#setup=' + encodeURIComponent(enc);
+}
+
+async function boot() {
+  stopKiosk();
+  readSetupLink();
+  S.cfg = LS.get('fc.cfg', null);
+  if (!S.cfg) return renderSetup();
+  if (!S.sb) S.sb = makeClient(S.cfg);
+  let session = null;
+  try { session = (await S.sb.auth.getSession()).data.session; } catch (e) { }
+  if (!session) return renderLogin();
+  // Who am I?
+  try {
+    const r = await S.sb.from('app_users').select('*').eq('user_id', session.user.id).maybeSingle();
+    if (r.error) throw r.error;
+    S.me = r.data;
+    if (S.me) LS.set('fc.me', S.me); else LS.del('fc.me');
+  } catch (e) {
+    const cached = LS.get('fc.me', null);
+    if (cached && cached.user_id === session.user.id && isNetErr(e)) { S.me = cached; }
+    else { return renderMessage('Could not reach the database', errMsg(e), true); }
+  }
+  if (!S.me) return renderNoAccess(session.user);
+  try { await loadData(S.sb); }
+  catch (e) {
+    const c = LS.get('fc.cache', null);
+    if (c && isNetErr(e)) { S.data = c; S.data.settings = { ...DEFAULT_SETTINGS, ...(c.settings || {}) }; toast('Offline: using saved data', 'bad'); }
+    else return renderMessage('Could not load data', errMsg(e), true);
+  }
+  if (S.me.role === 'site') {
+    if (!S.me.site_id) return renderMessage('No site assigned', 'This login is a site iPad but has no site. An admin can fix this in Settings → Access.', true);
+    return startKiosk(S.me.site_id);
+  }
+  S.admin = { db: S.sb, email: S.me.email || session.user.email, temp: false };
+  const kioskSite = LS.get('fc.adminKioskSite', null);
+  if (kioskSite && S.data.sites.some(s => s.id === kioskSite && s.active)) return startKiosk(kioskSite);
+  renderAdmin();
+}
+
+/* ---------- setup / login / misc screens ---------- */
+function renderSetup() {
+  S.view = 'setup';
+  $('#app').innerHTML = `<div class="center-wrap"><div class="card narrow" style="max-width:640px">
+    <h1>Welcome to FaceClock</h1>
+    <p class="muted">First, connect FaceClock to your free Supabase database. You only do this once. Other iPads connect with a setup link later.</p>
+    <ol class="steps">
+      <li>Go to <b>supabase.com</b>, sign up, and create a <b>New project</b> (any name, choose a strong database password and the region closest to you).</li>
+      <li>Tap <b>Copy setup script</b> below. In Supabase open <b>SQL Editor</b>, paste, and tap <b>Run</b>. You should see “Success”.<br>
+        <button type="button" class="sec sm" id="copy-sql" style="margin-top:6px">Copy setup script</button></li>
+      <li>In Supabase open <b>Authentication → Users → Add user → Create new user</b>. Enter your email and a password, tick <b>Auto Confirm User</b>, and create it.</li>
+      <li>In Supabase open <b>Project Settings → API</b> (or the <b>Connect</b> button). Copy the <b>Project URL</b> and the <b>publishable</b> (or “anon public”) key and paste them here.</li>
+    </ol>
+    <label>Project URL</label><input id="su-url" placeholder="https://xxxx.supabase.co" autocapitalize="off" autocorrect="off">
+    <label>Publishable / anon key</label><input id="su-key" placeholder="sb_publishable_… or eyJ…" autocapitalize="off" autocorrect="off">
+    <div class="err" id="su-err"></div>
+    <div class="row" style="margin-top:14px"><button type="button" id="su-go">Connect</button></div>
+    <p class="small muted" style="margin-top:14px">Never paste the <b>secret</b> or <b>service_role</b> key here.</p>
+  </div></div>`;
+  $('#copy-sql').onclick = () => copyText($('#setup-sql').textContent.trim());
+  $('#su-go').onclick = async () => {
+    let url = $('#su-url').value.trim().replace(/\/+$/, ''); const key = $('#su-key').value.trim();
+    if (url && !/^https?:\/\//.test(url)) url = 'https://' + url;
+    if (!/^https?:\/\/.+/.test(url) || key.length < 20) { $('#su-err').textContent = 'Paste both the Project URL and the key.'; return; }
+    if (/service_role|sb_secret_/.test(key) || /"role":"service_role"/.test(atobSafe(key.split('.')[1] || ''))) { $('#su-err').textContent = 'That is the secret key. Use the publishable / anon key instead.'; return; }
+    LS.set('fc.cfg', { url, key }); S.sb = null; boot();
+  };
+}
+function atobSafe(s) { try { return atob(s.replace(/-/g, '+').replace(/_/g, '/')); } catch (e) { return ''; } }
+
+function renderLogin() {
+  S.view = 'login';
+  $('#app').innerHTML = `<div class="center-wrap"><form class="card narrow" id="lg" autocomplete="on">
+    <h1>Sign in</h1>
+    <p class="muted">Use your admin login, or this iPad's site login.</p>
+    <label>Email</label><input id="lg-email" type="email" autocapitalize="off" autocorrect="off" autocomplete="username" required>
+    <label>Password</label><input id="lg-pw" type="password" autocomplete="current-password" required>
+    <div class="err" id="lg-err"></div>
+    <div class="row" style="margin-top:14px"><button type="submit" id="lg-go">Sign in</button><span class="grow"></span>
+    <button type="button" class="ghost" id="lg-reset">Change database</button></div>
+  </form></div>`;
+  $('#lg').onsubmit = async e => {
+    e.preventDefault(); $('#lg-go').disabled = true; $('#lg-err').textContent = '';
+    const { error } = await S.sb.auth.signInWithPassword({ email: $('#lg-email').value.trim(), password: $('#lg-pw').value });
+    $('#lg-go').disabled = false;
+    if (error) { $('#lg-err').textContent = errMsg(error); return; }
+    boot();
+  };
+  $('#lg-reset').onclick = async () => { if (await confirmBox('Change database', 'Disconnect this device from the current database? Your data stays in the database.', 'Disconnect')) { LS.del('fc.cfg'); LS.del('fc.me'); LS.del('fc.cache'); S.sb = null; boot(); } };
+}
+
+async function renderNoAccess(user) {
+  S.view = 'noaccess';
+  let canClaim = false;
+  try { const r = await S.sb.rpc('admin_exists'); if (r.error) throw r.error; canClaim = !r.data; }
+  catch (e) { return renderMessage('Could not reach the database', errMsg(e) + '\n\nIf you just created the project, make sure you ran the setup script.', true); }
+  $('#app').innerHTML = `<div class="center-wrap"><div class="card narrow">
+    <h1>${canClaim ? 'Become the admin' : 'No access yet'}</h1>
+    <p>Signed in as <b>${esc(user.email)}</b>.</p>
+    ${canClaim ? `<p class="muted">Nobody is the admin of this FaceClock yet. As the first person, you can make yourself the admin.</p><button type="button" id="claim">Make me the admin</button>`
+      : `<p class="muted">An admin needs to give this login access in FaceClock under <b>Settings → Access</b>, either as an admin or as a site iPad.</p><button type="button" id="recheck">Check again</button>`}
+    <div class="err" id="na-err"></div>
+    <p style="margin-top:16px"><button type="button" class="ghost" id="na-out">Sign out</button></p>
+  </div></div>`;
+  $('#na-out').onclick = signOutDevice;
+  if (canClaim) $('#claim').onclick = async () => {
+    const r = await S.sb.rpc('claim_admin');
+    if (r.error) { $('#na-err').textContent = errMsg(r.error); return; }
+    toast('You are now the admin', 'ok'); boot();
+  };
+  else $('#recheck').onclick = boot;
+}
+
+function renderMessage(title, text, withSignOut) {
+  S.view = 'message';
+  $('#app').innerHTML = `<div class="center-wrap"><div class="card narrow"><h1>${esc(title)}</h1><p class="muted" style="white-space:pre-wrap">${esc(text)}</p>
+  <div class="row"><button type="button" id="msg-retry">Try again</button>${withSignOut ? '<button type="button" class="sec" id="msg-out">Sign out</button>' : ''}</div></div></div>`;
+  $('#msg-retry').onclick = boot;
+  if (withSignOut) $('#msg-out').onclick = signOutDevice;
+}
+
+async function signOutDevice() {
+  const q = LS.get('fc.queue', []);
+  if (q.length && !(await confirmBox('Unsent punches', `${q.length} punch(es) on this iPad have not reached the database yet. Signing out now keeps them on this iPad and sends them when someone signs in again here. Sign out anyway?`, 'Sign out', true))) return;
+  stopKiosk();
+  try { await S.sb.auth.signOut(); } catch (e) { }
+  LS.del('fc.me'); LS.del('fc.adminKioskSite'); S.me = null; S.admin = null;
+  boot();
+}
+
+/* ===================== hours math ===================== */
+// Builds shifts for ONE employee from punches sorted by time.
+function buildShifts(punches, nowMs = Date.now(), missedOutHours = 16) {
+  const shifts = []; let cur = null;
+  const T = p => new Date(p.ts).getTime();
+  const close = () => { shifts.push(cur); cur = null; };
+  for (const p of punches) {
+    if (p.kind === 'in') {
+      if (cur) { cur.issues.push('No clock-out'); cur.workMin = 0; close(); }
+      cur = { emp: p.employee_id, in: T(p), out: null, site: p.site_id, job: p.job_id, breakMin: 0, brk: null, workMin: 0, punches: [p], issues: [], open: false };
+      continue;
+    }
+    if (!cur) { shifts.push({ emp: p.employee_id, in: T(p), out: null, site: p.site_id, job: p.job_id, breakMin: 0, workMin: 0, punches: [p], issues: [KIND_LABEL[p.kind] + ' without clock-in'], open: false }); continue; }
+    cur.punches.push(p);
+    if (p.kind === 'break_start') { if (cur.brk != null) cur.issues.push('Two break starts'); else cur.brk = T(p); }
+    else if (p.kind === 'break_end') { if (cur.brk == null) cur.issues.push('Break end without start'); else { cur.breakMin += (T(p) - cur.brk) / 60000; cur.brk = null; } }
+    else if (p.kind === 'out') {
+      if (cur.brk != null) { cur.breakMin += (T(p) - cur.brk) / 60000; cur.brk = null; }
+      cur.out = T(p); cur.workMin = Math.max(0, (cur.out - cur.in) / 60000 - cur.breakMin);
+      if (cur.workMin > 16 * 60) cur.issues.push('Very long shift');
+      close();
+    }
+  }
+  if (cur) {
+    if (nowMs - cur.in < missedOutHours * 3600e3) {
+      let brk = cur.breakMin; if (cur.brk != null) brk += (nowMs - cur.brk) / 60000;
+      cur.open = true; cur.workMin = Math.max(0, (nowMs - cur.in) / 60000 - brk); cur.issues.push('Still clocked in');
+    } else { cur.issues.push('No clock-out'); cur.workMin = 0; }
+    shifts.push(cur);
+  }
+  return shifts;
+}
+
+// Returns per-employee totals for [fromDate, toDate] (local dates, inclusive).
+// `punches` should start at the beginning of fromDate's week so weekly overtime is right.
+function computeTimesheet(punches, employees, st, fromDate, toDate, nowMs = Date.now()) {
+  const from = startOfDay(fromDate).getTime(), to = addDays(startOfDay(toDate), 1).getTime();
+  const byEmp = {};
+  for (const p of punches) (byEmp[p.employee_id] = byEmp[p.employee_id] || []).push(p);
+  const out = [];
+  for (const emp of employees) {
+    const ps = (byEmp[emp.id] || []).slice().sort((a, b) => new Date(a.ts) - new Date(b.ts));
+    const shifts = buildShifts(ps, nowMs, st.missedOutHours);
+    const weekly = {};
+    for (const s of shifts) {
+      const wk = weekStartOf(new Date(s.in), st.weekStart).getTime();
+      const before = weekly[wk] || 0;
+      s.regMin = Math.min(s.workMin, Math.max(0, st.otWeekly * 60 - before));
+      s.otMin = s.workMin - s.regMin;
+      weekly[wk] = before + s.workMin;
+    }
+    const inRange = shifts.filter(s => s.in >= from && s.in < to);
+    if (!inRange.length && !emp.active) continue;
+    const t = { emp, shifts: inRange, regMin: 0, otMin: 0, workMin: 0, issues: 0, sites: {}, days: {}, jobs: {} };
+    for (const s of inRange) {
+      t.regMin += s.regMin; t.otMin += s.otMin; t.workMin += s.workMin; t.issues += s.issues.filter(i => i !== 'Still clocked in').length;
+      const sk = s.site || 'none'; t.sites[sk] = (t.sites[sk] || 0) + s.workMin;
+      const dk = ymd(s.in); t.days[dk] = (t.days[dk] || 0) + s.workMin;
+      const jk = s.job || 'none'; t.jobs[jk] = (t.jobs[jk] || 0) + s.workMin;
+    }
+    const rate = Number(emp.pay_rate) || 0;
+    t.gross = rate * (t.regMin / 60) + rate * st.otMultiplier * (t.otMin / 60);
+    out.push(t);
+  }
+  return out;
+}
+
+/* ===================== face engine ===================== */
+function loadScript(src) {
+  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('Could not load ' + src)); document.head.appendChild(s); });
+}
+const Face = {
+  ready: false, loading: null,
+  load() {
+    if (this.ready) return Promise.resolve();
+    if (!this.loading) {
+      this.loading = (async () => {
+        if (!window.faceapi) await loadScript(FACE_API_URL);
+        try { await faceapi.tf.setBackend('webgl'); } catch (e) { }
+        await faceapi.tf.ready();
+        await Promise.all([
+          faceapi.nets.tinyFaceDetector.loadFromUri(FACE_MODEL_URL),
+          faceapi.nets.faceLandmark68Net.loadFromUri(FACE_MODEL_URL),
+          faceapi.nets.faceRecognitionNet.loadFromUri(FACE_MODEL_URL)
+        ]);
+        this.ready = true;
+      })().catch(e => { this.loading = null; throw e; });
+    }
+    return this.loading;
+  },
+  detect(video, inputSize = 320) {
+    return faceapi.detectSingleFace(video, new faceapi.TinyFaceDetectorOptions({ inputSize, scoreThreshold: 0.5 })).withFaceLandmarks().withFaceDescriptor();
+  }
+};
+function dist(a, b) { let s = 0; for (let i = 0; i < a.length; i++) { const d = a[i] - b[i]; s += d * d; } return Math.sqrt(s); }
+function bestMatch(desc, exceptId) {
+  let best = null;
+  for (const e of S.data.employees) {
+    if (!e.active || e.id === exceptId || !Array.isArray(e.face_descriptors)) continue;
+    for (const d of e.face_descriptors) { const x = dist(desc, d); if (!best || x < best.dist) best = { emp: e, dist: x }; }
+  }
+  return best;
+}
+function eyeAR(pts) {
+  const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  return (d(pts[1], pts[5]) + d(pts[2], pts[4])) / (2 * d(pts[0], pts[3]) || 1);
+}
+async function startCamera(video) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('This browser cannot use the camera. Open FaceClock from its https:// address in Safari or Chrome.');
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+  video.srcObject = stream; video.muted = true; video.setAttribute('playsinline', ''); await video.play().catch(() => { });
+  return stream;
+}
+function stopStream(st) { if (st) st.getTracks().forEach(t => t.stop()); }
+function snapPhoto(video, w = 160) {
+  try {
+    if (!video || !video.videoWidth) return null;
+    const h = Math.round(w * video.videoHeight / video.videoWidth);
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    c.getContext('2d').drawImage(video, 0, 0, w, h); return c.toDataURL('image/jpeg', 0.6);
+  } catch (e) { return null; }
+}
+
+/* ===================== offline punch queue ===================== */
+const Q = {
+  get() { return LS.get('fc.queue', []); },
+  set(q) { LS.set('fc.queue', q); },
+  failed() { return LS.get('fc.failed', []); },
+  flushing: false,
+  async flush() {
+    if (this.flushing || !S.sb) return;
+    this.flushing = true;
+    try {
+      let q = this.get();
+      while (q.length) {
+        const row = q[0];
+        const { error } = await S.sb.from('punches').insert(row);
+        if (error && error.code !== '23505') {
+          if (!error.code || isNetErr(error)) break;          // offline: try later
+          const f = this.failed(); f.push({ row, error: errMsg(error), at: new Date().toISOString() }); LS.set('fc.failed', f);
+        }
+        else if (!error && K.recent && !K.recent.some(p => p.client_id === row.client_id)) {
+          const { photo, ...lite } = row; K.recent.push(lite); LS.set('fc.recent', K.recent);
+        }
+        q = this.get().filter(x => x.client_id !== row.client_id); this.set(q);
+      }
+      K.lastSyncOk = !this.get().length;
+    } catch (e) { K.lastSyncOk = false; }
+    finally { this.flushing = false; renderSync(); }
+  }
+};
+
+/* ===================== kiosk ===================== */
+const K = { active: false };
+function allRecent() {
+  const q = Q.get(); const ids = new Set((K.recent || []).map(p => p.client_id).filter(Boolean));
+  return (K.recent || []).concat(q.filter(p => !ids.has(p.client_id)));
+}
+function empStatus(empId) {
+  const ps = allRecent().filter(p => p.employee_id === empId).sort((a, b) => new Date(a.ts) - new Date(b.ts));
+  const last = ps[ps.length - 1];
+  if (!last || last.kind === 'out') return { state: 'off', last };
+  if (Date.now() - new Date(last.ts) > settings().missedOutHours * 3600e3) return { state: 'off', last, stale: true };
+  let since = null, site = null, job = null;
+  for (let i = ps.length - 1; i >= 0; i--) if (ps[i].kind === 'in') { since = ps[i].ts; site = ps[i].site_id; job = ps[i].job_id; break; }
+  return { state: last.kind === 'break_start' ? 'break' : 'working', last, since, site, job };
+}
+
+async function startKiosk(siteId) {
+  stopKiosk();
+  S.view = 'kiosk';
+  Object.assign(K, { active: true, siteId, paused: false, cand: null, unknown: 0, blink: null, cooldown: LS.get('fc.cooldown', {}), recent: LS.get('fc.recent', []), panel: null, lastSyncOk: true });
+  const site = S.data.sites.find(s => s.id === siteId);
+  const st = settings();
+  $('#app').innerHTML = `<div class="kiosk">
+    <div class="k-head"><div><div class="site">${esc(site ? site.name : 'Site')}</div><div class="small" style="color:#94a3b8">${esc(st.company || 'FaceClock')}</div></div>
+      <span id="k-sync" class="pill"></span><div class="clock" id="k-clock"></div><button type="button" class="sm" id="k-mgr">Manager</button></div>
+    <div class="k-body">
+      <div class="k-cam"><video id="k-video" playsinline muted></video><div class="ring" id="k-ring"></div><div class="msg" id="k-msg">Starting camera…</div></div>
+      <div class="k-side">
+        <div class="k-box" style="flex:1;display:flex;flex-direction:column"><h3>On the clock now</h3><div class="k-list" id="k-list"></div></div>
+        <button type="button" class="k-big k-pin" id="k-pinbtn">Use PIN instead</button>
+      </div>
+    </div></div>`;
+  K.video = $('#k-video');
+  $('#k-mgr').onclick = managerLogin;
+  $('#k-pinbtn').onclick = openPinPad;
+  tickClock(); K.clockT = setInterval(tickClock, 1000);
+  renderSync(); renderOnClock();
+  K.flushT = setInterval(() => Q.flush(), 15000);
+  K.recentT = setInterval(refreshRecent, 60000);
+  K.dataT = setInterval(() => loadData(S.sb).catch(() => { }), 5 * 60000);
+  K.onOnline = () => { Q.flush(); refreshRecent(); renderSync(); };
+  window.addEventListener('online', K.onOnline); window.addEventListener('offline', renderSync);
+  K.onVis = () => { if (document.visibilityState === 'visible') requestWake(); };
+  document.addEventListener('visibilitychange', K.onVis);
+  requestWake();
+  if (st.gps && navigator.geolocation) K.geoW = navigator.geolocation.watchPosition(p => { K.pos = { lat: p.coords.latitude, lng: p.coords.longitude }; }, () => { }, { enableHighAccuracy: false, maximumAge: 300000 });
+  Q.flush(); refreshRecent();
+  try { K.stream = await startCamera(K.video); }
+  catch (e) { setMsg('Camera unavailable: ' + errMsg(e) + ' Use PIN.'); return; }
+  if (!K.active) { stopStream(K.stream); return; }
+  setMsg('Loading face recognition…');
+  loadFaceWithRetry();
+  kioskLoop();
+}
+function loadFaceWithRetry() {
+  Face.load().then(() => { if (K.active) setMsg('Look at the camera'); }).catch(() => {
+    if (!K.active) return; setMsg('Face recognition needs internet to start. Use PIN for now.');
+    K.faceRetryT = setTimeout(loadFaceWithRetry, 60000);
+  });
+}
+function stopKiosk() {
+  if (!K.active) return;
+  K.active = false;
+  clearTimeout(K.loopT); clearTimeout(K.faceRetryT); clearInterval(K.clockT); clearInterval(K.flushT); clearInterval(K.recentT); clearInterval(K.dataT);
+  window.removeEventListener('online', K.onOnline); window.removeEventListener('offline', renderSync);
+  document.removeEventListener('visibilitychange', K.onVis);
+  if (K.geoW != null && navigator.geolocation) navigator.geolocation.clearWatch(K.geoW); K.geoW = null;
+  stopStream(K.stream); K.stream = null;
+  if (K.wake) { K.wake.release().catch(() => { }); K.wake = null; }
+  if (K.panel) { K.panel.close(); K.panel = null; }
+  $('#modals').innerHTML = '';
+}
+async function requestWake() { try { if ('wakeLock' in navigator && K.active) K.wake = await navigator.wakeLock.request('screen'); } catch (e) { } }
+function tickClock() { const c = $('#k-clock'); if (c) c.textContent = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }); }
+function setMsg(t) { const m = $('#k-msg'); if (m) m.textContent = t; }
+function setRing(cls) { const r = $('#k-ring'); if (r) r.className = 'ring ' + (cls || ''); }
+function renderSync() {
+  const el = $('#k-sync'); if (!el) return;
+  const n = Q.get().length, f = Q.failed().length;
+  if (f) { el.className = 'pill bad'; el.textContent = `${f} punch${f > 1 ? 'es' : ''} rejected · tell a manager`; return; }
+  if (!navigator.onLine) { el.className = 'pill warn'; el.textContent = n ? `Offline · ${n} saved on iPad` : 'Offline'; return; }
+  if (n) { el.className = 'pill warn'; el.textContent = `${n} waiting to send`; return; }
+  el.className = 'pill ok'; el.textContent = 'Synced';
+}
+async function refreshRecent() {
+  try {
+    const since = new Date(Date.now() - 40 * 3600e3).toISOString();
+    const r = await S.sb.from('punches').select('id,client_id,employee_id,site_id,kind,ts,method,job_id').gte('ts', since).order('ts');
+    if (r.error) throw r.error;
+    K.recent = r.data; LS.set('fc.recent', r.data); renderOnClock();
+  } catch (e) { }
+}
+function renderOnClock() {
+  const el = $('#k-list'); if (!el) return;
+  const rows = S.data.employees.filter(e => e.active).map(e => ({ e, s: empStatus(e.id) })).filter(x => x.s.state !== 'off')
+    .sort((a, b) => a.e.name.localeCompare(b.e.name));
+  el.innerHTML = rows.length ? rows.map(({ e, s }) => `<div><span>${esc(e.name)}</span><span class="st">${s.state === 'break' ? 'On break' : 'since ' + fmtTime(s.since || s.last.ts)}${s.site && s.site !== K.siteId ? ' · ' + esc(siteName(s.site)) : ''}</span></div>`).join('')
+    : '<div class="st" style="border:0">Nobody yet</div>';
+}
+
+async function kioskLoop() {
+  if (!K.active) return;
+  if (!K.paused && !K.panel && Face.ready && K.video && K.video.readyState >= 2) {
+    try { handleDetection(await Face.detect(K.video)); } catch (e) { console.warn(e); }
+  }
+  if (K.active) K.loopT = setTimeout(kioskLoop, 300);
+}
+function handleDetection(det) {
+  if (!K.active || K.panel || K.paused) return;
+  const st = settings();
+  if (!det) { K.cand = null; K.unknown = 0; K.blink = null; setRing(''); setMsg('Look at the camera'); return; }
+  const m = bestMatch(det.descriptor);
+  if (!m || m.dist >= st.matchThreshold) {
+    K.cand = null; setRing('seen');
+    if (++K.unknown >= 4) setMsg(S.data.employees.some(e => e.face_descriptors && e.face_descriptors.length) ? 'Face not recognised. Use your PIN or ask a manager.' : 'No faces enrolled yet. A manager can enroll employees.');
+    else setMsg('Hold still…');
+    return;
+  }
+  K.unknown = 0;
+  if (!K.cand || K.cand.id !== m.emp.id) { K.cand = { id: m.emp.id, n: 0 }; K.blink = { open: false, closed: false, done: false }; }
+  K.cand.n++;
+  setRing('match');
+  const first = m.emp.name.split(' ')[0];
+  if (st.blinkCheck) {
+    const ear = (eyeAR(det.landmarks.getLeftEye()) + eyeAR(det.landmarks.getRightEye())) / 2;
+    const b = K.blink;
+    if (ear > 0.26) { if (b.closed) b.done = true; b.open = true; }
+    else if (ear < 0.21 && b.open) b.closed = true;
+    if (!b.done) { setMsg(`Hi ${first}, please blink`); return; }
+  }
+  if (K.cand.n < 2) { setMsg(`Hi ${first}…`); return; }
+  const cd = K.cooldown[m.emp.id];
+  if (cd && Date.now() - cd < st.cooldownSec * 1000) {
+    const s = empStatus(m.emp.id);
+    setMsg(`${first}, you already punched at ${fmtTime(s.last ? s.last.ts : cd)}. Step away.`);
+    return;
+  }
+  openActionPanel(m.emp, 'face', snapPhoto(K.video));
+}
+
+function openActionPanel(emp, method, photo) {
+  const s = empStatus(emp.id); const st = settings();
+  const jobs = S.data.jobs.filter(j => j.active);
+  let btns = '';
+  if (s.state === 'off') btns = `<button type="button" class="ok full" data-k="in">Clock in</button>`;
+  else if (s.state === 'working') btns = `<button type="button" class="warn" data-k="break_start">Start break</button><button type="button" class="danger" data-k="out">Clock out</button>`;
+  else btns = `<button type="button" class="ok" data-k="break_end">End break</button><button type="button" class="danger" data-k="out">Clock out</button>`;
+  let status = 'Not clocked in';
+  if (s.state === 'working') status = `Clocked in since ${fmtTime(s.since || s.last.ts)}${s.site ? ' at ' + siteName(s.site) : ''}`;
+  if (s.state === 'break') status = `On break since ${fmtTime(s.last.ts)}`;
+  const warnStale = s.stale && s.last.kind !== 'out' ? `<p class="pill warn" style="display:block;margin-top:8px">Your last shift (${fmtDT(s.last.ts)}) has no clock-out. A manager will fix it.</p>` : '';
+  const recentWarn = s.last && Date.now() - new Date(s.last.ts) < 5 * 60000 ? `<p class="pill warn" style="display:block;margin-top:8px">You punched ${KIND_LABEL[s.last.kind].toLowerCase()} at ${fmtTime(s.last.ts)}. Double check before punching again.</p>` : '';
+  const lastJob = s.job || (LS.get('fc.lastJob', {})[emp.id]) || '';
+  const jobSel = s.state === 'off' && jobs.length ? `<label>Job</label><select id="ap-job"><option value="">— No job —</option>${jobs.map(j => `<option value="${j.id}" ${j.id === lastJob ? 'selected' : ''}>${esc(j.code)}${j.name ? ' · ' + esc(j.name) : ''}</option>`).join('')}</select>` : '';
+  K.panel = openModal(`<div class="row"><div class="grow"><div class="muted small">${method === 'pin' ? 'PIN' : 'Face'} match</div><div class="act-name">${esc(emp.name)}</div><div class="muted">${esc(status)}</div></div>
+    ${photo && st.savePhotos ? `<img src="${photo}" style="width:96px;border-radius:12px;transform:scaleX(-1)">` : ''}</div>
+    ${warnStale}${recentWarn}${jobSel}
+    <div class="act-btns">${btns}<button type="button" class="sec full" data-close>Not me · Cancel <span id="ap-cd"></span></button></div>`,
+    { sticky: true, onClose: () => { clearInterval(K.panelT); K.panel = null; K.cand = null; } });
+  let left = 15; const cdEl = $('#ap-cd', K.panel.el);
+  K.panelT = setInterval(() => { left--; if (cdEl) cdEl.textContent = `(${left})`; if (left <= 0 && K.panel) K.panel.close(); }, 1000);
+  $$('[data-k]', K.panel.el).forEach(b => b.onclick = () => {
+    const jobEl = $('#ap-job', K.panel.el);
+    const jobId = jobEl ? (jobEl.value || null) : (s.state !== 'off' ? s.job : null);
+    if (jobEl) { const lj = LS.get('fc.lastJob', {}); lj[emp.id] = jobEl.value; LS.set('fc.lastJob', lj); }
+    const kind = b.dataset.k; K.panel.close();
+    recordPunch(emp, kind, method, jobId, st.savePhotos ? photo : null);
+  });
+}
+
+function recordPunch(emp, kind, method, jobId, photo) {
+  const row = {
+    client_id: uuid(), employee_id: emp.id, site_id: K.siteId, kind, ts: new Date().toISOString(), method,
+    job_id: jobId || null, photo: photo || null, lat: K.pos ? K.pos.lat : null, lng: K.pos ? K.pos.lng : null
+  };
+  const q = Q.get(); q.push(row); Q.set(q);
+  K.cooldown[emp.id] = Date.now(); LS.set('fc.cooldown', K.cooldown);
+  renderOnClock(); renderSync();
+  const verb = { in: 'clocked in', out: 'clocked out', break_start: 'started break', break_end: 'ended break' }[kind];
+  const m = openModal(`<div style="text-align:center;padding:20px"><div style="font-size:72px;color:var(--ok)">✓</div><div class="act-name">${esc(emp.name)}</div><div style="font-size:22px">${verb} at ${fmtTime(row.ts)}</div></div>`,
+    { onClose: () => { K.panel = null; } });
+  K.panel = m; setTimeout(() => m.close(), 2600);
+  Q.flush();
+}
+
+function openPinPad() {
+  if (K.panel) return;
+  let pin = '';
+  K.panel = openModal(`${modalHead('Enter your PIN')}<div class="pindots" id="pp-dots"></div><div class="err" id="pp-err" style="text-align:center"></div>
+    <div class="pinpad">${[1, 2, 3, 4, 5, 6, 7, 8, 9].map(n => `<button type="button" data-n="${n}">${n}</button>`).join('')}<button type="button" data-n="c">⌫</button><button type="button" data-n="0">0</button><button type="button" data-n="go" style="background:var(--brand);color:#fff">OK</button></div>`,
+    { sticky: true, onClose: () => { K.panel = null; } });
+  const el = K.panel.el;
+  const show = () => { $('#pp-dots', el).textContent = '•'.repeat(pin.length); };
+  let busy = false;
+  $$('[data-n]', el).forEach(b => b.onclick = async () => {
+    b.blur();
+    const n = b.dataset.n; $('#pp-err', el).textContent = '';
+    if (n === 'c') { pin = pin.slice(0, -1); return show(); }
+    if (n !== 'go') { if (pin.length < 6) pin += n; return show(); }
+    if (busy || pin.length < 4) return;
+    busy = true;
+    try {
+      const r = await S.sb.rpc('pin_lookup', { p_pin: pin });
+      if (r.error) throw r.error;
+      const emp = r.data && empById(r.data);
+      if (!emp) { pin = ''; show(); $('#pp-err', el).textContent = 'PIN not recognised'; busy = false; return; }
+      K.panel.close();
+      openActionPanel(emp, 'pin', snapPhoto(K.video));
+    } catch (e) { busy = false; $('#pp-err', el).textContent = isNetErr(e) ? 'PIN needs internet. Use your face, or try again.' : errMsg(e); }
+  });
+  show();
+}
+
+/* manager unlock on a kiosk: separate, non-persisted admin login */
+function managerLogin() {
+  if (K.panel) return;
+  K.paused = true;
+  K.panel = openModal(`${modalHead('Manager sign-in')}<form id="ml"><label>Admin email</label><input id="ml-e" type="email" autocapitalize="off" autocorrect="off" required>
+    <label>Password</label><input id="ml-p" type="password" required><div class="err" id="ml-err"></div>
+    <div class="row" style="margin-top:14px"><button type="submit" id="ml-go">Unlock</button></div></form>`,
+    { sticky: true, onClose: () => { K.panel = null; K.paused = false; } });
+  const el = K.panel.el;
+  $('#ml', el).onsubmit = async e => {
+    e.preventDefault(); $('#ml-go', el).disabled = true;
+    const db = makeClient(S.cfg, { persist: false, storageKey: 'fc-admin-temp' });
+    try {
+      const email = $('#ml-e', el).value.trim();
+      const { data, error } = await db.auth.signInWithPassword({ email, password: $('#ml-p', el).value });
+      if (error) throw error;
+      const r = await db.from('app_users').select('role').eq('user_id', data.user.id).maybeSingle();
+      if (r.error) throw r.error;
+      if (!r.data || r.data.role !== 'admin') { await db.auth.signOut(); throw new Error('That login is not an admin.'); }
+      await loadData(db);
+      const site = K.siteId;
+      K.panel.close();
+      stopKiosk();
+      S.admin = { db, email, temp: true, returnSite: site };
+      renderAdmin('time');
+    } catch (err) { $('#ml-err', el).textContent = errMsg(err); $('#ml-go', el).disabled = false; }
+  };
+}
+
+/* ===================== admin ===================== */
+const TABS = [['time', 'Timesheets'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['access', 'Access'], ['settings', 'Settings']];
+const A = { tab: 'time', idleT: null };
+function db() { return S.admin.db; }
+
+function renderAdmin(tab) {
+  S.view = 'admin'; if (tab) A.tab = tab;
+  const st = settings(); const temp = S.admin.temp;
+  $('#app').innerHTML = `<div class="topbar"><span class="brand">FaceClock</span><span style="color:#94a3b8">${esc(st.company || '')}</span><span class="grow"></span>
+    <span class="small hide-sm" style="color:#94a3b8">${esc(S.admin.email || '')}</span>
+    ${temp ? `<button type="button" class="sm" id="ad-back">Back to clock</button>` : `<button type="button" class="sec sm" id="ad-kiosk">Use as time clock</button><button type="button" class="sec sm" id="ad-out">Sign out</button>`}
+  </div>
+  <div class="tabs">${TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${k === A.tab ? 'on' : ''}">${l}</button>`).join('')}</div>
+  <div class="page" id="page"></div>`;
+  $$('[data-tab]').forEach(b => b.onclick = () => renderAdmin(b.dataset.tab));
+  if (temp) $('#ad-back').onclick = backToClock;
+  else { $('#ad-out').onclick = signOutDevice; $('#ad-kiosk').onclick = chooseKioskSite; }
+  armIdle();
+  ({ time: tabTime, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
+}
+function armIdle() {
+  clearTimeout(A.idleT);
+  if (!S.admin || !S.admin.temp) return;
+  if (!A.idleBound) {
+    A.idleBound = true;
+    ['pointerdown', 'keydown', 'scroll', 'touchstart'].forEach(ev => document.addEventListener(ev, () => { if (S.view === 'admin' && S.admin && S.admin.temp) armIdle(); }, { passive: true, capture: true }));
+  }
+  A.idleT = setTimeout(() => { if (S.view === 'admin' && S.admin && S.admin.temp) { toast('Locked after 10 minutes without use'); backToClock(); } }, 10 * 60000);
+}
+async function backToClock() {
+  clearTimeout(A.idleT);
+  $('#modals').innerHTML = '';
+  const site = S.admin.returnSite;
+  try { await S.admin.db.auth.signOut(); } catch (e) { }
+  S.admin = null;
+  try { await loadData(S.sb); } catch (e) { }
+  if (site) startKiosk(site); else boot();
+}
+function chooseKioskSite() {
+  const sites = S.data.sites.filter(s => s.active);
+  if (!sites.length) { toast('Add a site first (Sites tab)', 'bad'); return; }
+  const m = openModal(`${modalHead('Use this device as a time clock')}<p class="muted">Pick the site this device is at. To get back to admin, tap Manager and sign in.</p>
+    <label>Site</label><select id="ks">${sites.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select>
+    <div class="row" style="margin-top:14px"><button type="button" id="ks-go">Start time clock</button></div>`);
+  $('#ks-go', m.el).onclick = () => { const id = $('#ks', m.el).value; LS.set('fc.adminKioskSite', id); m.close(); S.admin = null; startKiosk(id); };
+}
+
+/* ---------- paging helper (Supabase returns max 1000 rows per request) ---------- */
+async function fetchAll(make) {
+  const out = []; const size = 1000;
+  for (let i = 0; ; i += size) {
+    const { data, error } = await make().range(i, i + size - 1);
+    if (error) throw error;
+    out.push(...data); if (data.length < size) break;
+  }
+  return out;
+}
+
+/* ---------- timesheets ---------- */
+const PUNCH_COLS = 'id,client_id,employee_id,site_id,kind,ts,method,job_id,lat,lng,note,created_at';
+async function tabTime() {
+  const st = settings();
+  if (!A.from) { const ws = weekStartOf(new Date(), st.weekStart); A.from = ymd(ws); A.to = ymd(addDays(ws, 6)); A.site = ''; }
+  const failed = Q.failed();
+  $('#page').innerHTML = `
+    ${failed.length ? `<div class="card" style="border-left:4px solid var(--bad);margin-bottom:14px"><b>${failed.length} punch(es) on this iPad were rejected by the database.</b>
+      <span class="muted small">This usually means the iPad's clock is wrong or its login lost access.</span>
+      <div class="row" style="margin-top:8px"><button type="button" class="sm" id="fl-send">Add them as admin</button><button type="button" class="sm sec" id="fl-view">View</button><button type="button" class="sm danger" id="fl-drop">Discard</button></div></div>` : ''}
+    <div class="card"><div class="row">
+      <div><label>From</label><input type="date" id="t-from" value="${A.from}"></div>
+      <div><label>To</label><input type="date" id="t-to" value="${A.to}"></div>
+      <div><label>Site</label><select id="t-site"><option value="">All sites</option>${S.data.sites.map(s => `<option value="${s.id}" ${A.site === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></div>
+      <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="t-prev">◀ Week</button><button type="button" class="sec" id="t-next">Week ▶</button></div>
+      <span class="grow"></span>
+      <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="t-csv1">Export summary</button><button type="button" class="sec" id="t-csv2">Export shifts</button></div>
+    </div></div>
+    <div class="card" style="margin-top:14px"><div id="t-out" class="tablewrap muted">Loading…</div></div>`;
+  const reload = () => { A.from = $('#t-from').value; A.to = $('#t-to').value; A.site = $('#t-site').value; tabTime(); };
+  $('#t-from').onchange = reload; $('#t-to').onchange = reload; $('#t-site').onchange = reload;
+  const shift = n => { A.from = ymd(addDays(parseYmd(A.from), n)); A.to = ymd(addDays(parseYmd(A.to), n)); tabTime(); };
+  $('#t-prev').onclick = () => shift(-7); $('#t-next').onclick = () => shift(7);
+  if (failed.length) {
+    $('#fl-view').onclick = () => openModal(`${modalHead('Rejected punches')}<table><tr><th>Employee</th><th>Punch</th><th>Time</th><th>Reason</th></tr>${failed.map(f => `<tr><td>${esc((empById(f.row.employee_id) || {}).name || '?')}</td><td>${KIND_LABEL[f.row.kind]}</td><td>${fmtDT(f.row.ts)}</td><td class="small">${esc(f.error)}</td></tr>`).join('')}</table>`, { wide: true });
+    $('#fl-send').onclick = async () => {
+      const rows = failed.map(f => ({ ...f.row, note: ((f.row.note || '') + ' [added by admin after the site iPad was rejected]').trim() }));
+      const { error } = await db().from('punches').upsert(rows, { onConflict: 'client_id', ignoreDuplicates: true });
+      if (error) return toast(errMsg(error), 'bad');
+      LS.set('fc.failed', []); toast('Added', 'ok'); tabTime();
+    };
+    $('#fl-drop').onclick = async () => { if (await confirmBox('Discard rejected punches', 'Delete these punches from this iPad? They are not in the database.', 'Discard', true)) { LS.set('fc.failed', []); tabTime(); } };
+  }
+  let ts;
+  try {
+    A.punches = await loadPunches(A.from, A.to);
+    ts = sheet();
+  } catch (e) { $('#t-out').innerHTML = `<div class="err">${esc(errMsg(e))}</div>`; return; }
+  if (st.savePhotos && !A.purged) { A.purged = true; db().rpc('purge_old_photos', { p_days: st.photoDays }).then(() => { }, () => { }); }
+  const siteCols = S.data.sites.filter(s => ts.some(t => t.sites[s.id]));
+  $('#t-out').classList.remove('muted');
+  $('#t-out').innerHTML = !ts.length ? '<p class="muted">No employees yet. Add them in the Employees tab.</p>' : `<table>
+    <tr><th>Employee</th><th class="num">Regular</th><th class="num">Overtime</th><th class="num">Total</th><th class="num">Est. gross</th>${siteCols.map(s => `<th class="num hide-sm">${esc(s.name)}</th>`).join('')}<th>Flags</th></tr>
+    ${ts.map(t => `<tr class="click" data-emp="${t.emp.id}"><td><b>${esc(t.emp.name)}</b>${t.emp.active ? '' : ' <span class="pill">inactive</span>'}</td>
+      <td class="num">${hrs(t.regMin)}</td><td class="num">${t.otMin ? '<b>' + hrs(t.otMin) + '</b>' : '0.00'}</td><td class="num">${hrs(t.workMin)}</td><td class="num">${money(t.gross)}</td>
+      ${siteCols.map(s => `<td class="num hide-sm">${t.sites[s.id] ? hrs(t.sites[s.id]) : ''}</td>`).join('')}
+      <td>${t.issues ? `<span class="pill warn">${t.issues} to fix</span>` : ''}${t.shifts.some(s => s.open) ? ' <span class="pill ok">on the clock</span>' : ''}</td></tr>`).join('')}
+    <tr><td><b>Total</b></td><td class="num"><b>${hrs(sum(ts, 'regMin'))}</b></td><td class="num"><b>${hrs(sum(ts, 'otMin'))}</b></td><td class="num"><b>${hrs(sum(ts, 'workMin'))}</b></td><td class="num"><b>${money(sum(ts, 'gross'))}</b></td>${siteCols.map(s => `<td class="num hide-sm"><b>${hrs(ts.reduce((a, t) => a + (t.sites[s.id] || 0), 0))}</b></td>`).join('')}<td></td></tr>
+  </table><p class="small muted">Click a person to see their days and punches, fix mistakes, or add missed punches. Overtime is weekly, over ${st.otWeekly} hours at ${st.otMultiplier}×. Shifts count on the day they started.${A.site ? ' Showing only shifts that started at ' + esc(siteName(A.site)) + '.' : ''}</p>`;
+  $$('[data-emp]').forEach(r => r.onclick = () => openEmpSheet(r.dataset.emp));
+  $('#t-csv1').onclick = () => exportSummary(ts, siteCols);
+  $('#t-csv2').onclick = () => exportShifts(ts);
+}
+function sum(a, k) { return a.reduce((x, t) => x + t[k], 0); }
+async function loadPunches(fromYmd, toYmd) {
+  const st = settings();
+  const start = weekStartOf(parseYmd(fromYmd), st.weekStart);
+  const end = addDays(parseYmd(toYmd), 2);
+  return fetchAll(() => db().from('punches').select(PUNCH_COLS).gte('ts', start.toISOString()).lt('ts', end.toISOString()).order('ts').order('id'));
+}
+function sheet() {
+  const st = settings();
+  let ts = computeTimesheet(A.punches, S.data.employees, st, parseYmd(A.from), parseYmd(A.to));
+  if (A.site) ts = ts.map(t => {
+    const shifts = t.shifts.filter(s => s.site === A.site);
+    const r = { ...t, shifts, regMin: 0, otMin: 0, workMin: 0, issues: 0, sites: {}, days: {}, jobs: {} };
+    for (const s of shifts) { r.regMin += s.regMin; r.otMin += s.otMin; r.workMin += s.workMin; r.issues += s.issues.filter(i => i !== 'Still clocked in').length; r.sites[A.site] = (r.sites[A.site] || 0) + s.workMin; }
+    const rate = Number(t.emp.pay_rate) || 0; r.gross = rate * r.regMin / 60 + rate * st.otMultiplier * r.otMin / 60; return r;
+  }).filter(t => t.shifts.length || t.emp.active);
+  return ts;
+}
+function exportSummary(ts, siteCols) {
+  const rows = [['Employee', 'Employee code', 'Pay rate', 'Regular hours', 'Overtime hours', 'Total hours', 'Estimated gross', ...S.data.sites.map(s => 'Hours at ' + s.name), 'Issues', 'From', 'To']];
+  for (const t of ts) rows.push([t.emp.name, t.emp.emp_code || '', t.emp.pay_rate, hrs(t.regMin), hrs(t.otMin), hrs(t.workMin), (Math.round(t.gross * 100) / 100).toFixed(2), ...S.data.sites.map(s => hrs(t.sites[s.id] || 0)), t.issues, A.from, A.to]);
+  download(`faceclock-summary-${A.from}-to-${A.to}.csv`, csv(rows));
+}
+function exportShifts(ts) {
+  const rows = [['Employee', 'Employee code', 'Date', 'Clock in', 'Clock out', 'Break minutes', 'Hours', 'Regular', 'Overtime', 'Site', 'Job', 'Issues']];
+  for (const t of ts) for (const s of t.shifts) rows.push([t.emp.name, t.emp.emp_code || '', ymd(s.in), new Date(s.in).toLocaleString(), s.out ? new Date(s.out).toLocaleString() : '', Math.round(s.breakMin), hrs(s.workMin), hrs(s.regMin), hrs(s.otMin), siteName(s.site), jobLabel(s.job), s.issues.join('; ')]);
+  download(`faceclock-shifts-${A.from}-to-${A.to}.csv`, csv(rows));
+}
+
+async function openEmpSheet(empId) {
+  const emp = empById(empId); const t = sheet().find(x => x.emp.id === empId);
+  if (!t) return;
+  const days = Object.keys(t.days).sort();
+  const m = openModal(`${modalHead(emp.name + ' · ' + fmtDate(parseYmd(A.from)) + ' to ' + fmtDate(parseYmd(A.to)))}
+    <div class="row" style="gap:18px;margin-bottom:8px"><div><div class="muted small">Regular</div><b>${hrs(t.regMin)} h</b></div><div><div class="muted small">Overtime</div><b>${hrs(t.otMin)} h</b></div><div><div class="muted small">Total</div><b>${hrs(t.workMin)} h</b></div><div><div class="muted small">Est. gross</div><b>${money(t.gross)}</b></div><span class="grow"></span><button type="button" id="es-add">+ Add missed punch</button></div>
+    <div class="row" style="align-items:flex-start;gap:24px">
+      <div class="grow"><h3>Days</h3><table><tr><th>Date</th><th class="num">Hours</th></tr>${days.map(d => `<tr><td>${fmtDate(parseYmd(d))}</td><td class="num">${hrs(t.days[d])}</td></tr>`).join('') || '<tr><td class="muted">No shifts</td></tr>'}</table></div>
+      <div class="grow"><h3>Jobs</h3><table><tr><th>Job</th><th class="num">Hours</th></tr>${Object.keys(t.jobs).map(j => `<tr><td>${j === 'none' ? '<span class="muted">No job</span>' : esc(jobLabel(j))}</td><td class="num">${hrs(t.jobs[j])}</td></tr>`).join('') || '<tr><td class="muted">—</td></tr>'}</table></div>
+    </div>
+    <h3>Shifts and punches</h3><div class="tablewrap"><table><tr><th>Punch</th><th>Time</th><th>Site</th><th>How</th><th>Job</th><th>Note</th><th>Photo</th><th></th></tr>
+    ${t.shifts.map(s => `<tr style="background:#f8fafc"><td colspan="8"><b>${fmtDate(s.in)}</b> · ${hrs(s.workMin)} h${s.breakMin ? ` · ${Math.round(s.breakMin)} min break` : ''}${s.otMin ? ` · <b>${hrs(s.otMin)} OT</b>` : ''} ${s.issues.map(i => `<span class="pill ${i === 'Still clocked in' ? 'ok' : 'warn'}">${esc(i)}</span>`).join(' ')}</td></tr>
+      ${s.punches.map(p => `<tr><td>${KIND_LABEL[p.kind]}</td><td>${fmtTime(p.ts)}${ymd(p.ts) !== ymd(s.in) ? ' <span class="small muted">' + fmtDate(p.ts) + '</span>' : ''}</td><td>${esc(siteName(p.site_id))}</td><td>${p.method}${p.lat != null ? ` <a class="small" href="https://maps.google.com/?q=${p.lat},${p.lng}" target="_blank" rel="noopener">map</a>` : ''}</td><td class="small">${esc(jobLabel(p.job_id))}</td><td class="small">${esc(p.note || '')}</td><td data-photo="${p.id}"></td>
+        <td><button type="button" class="ghost sm" data-edit="${p.id}">Edit</button><button type="button" class="ghost sm" style="color:var(--bad)" data-del="${p.id}">Delete</button></td></tr>`).join('')}`).join('') || '<tr><td colspan="8" class="muted">No punches in this range</td></tr>'}
+    </table></div>`, { wide: true });
+  const all = new Map(A.punches.map(p => [p.id, p]));
+  $('#es-add', m.el).onclick = () => punchForm(null, emp, async () => { m.close(); await tabTime(); openEmpSheet(empId); });
+  $$('[data-edit]', m.el).forEach(b => b.onclick = () => punchForm(all.get(b.dataset.edit), emp, async () => { m.close(); await tabTime(); openEmpSheet(empId); }));
+  $$('[data-del]', m.el).forEach(b => b.onclick = async () => {
+    const p = all.get(b.dataset.del);
+    if (!(await confirmBox('Delete punch', `Delete ${KIND_LABEL[p.kind].toLowerCase()} at ${fmtDT(p.ts)}? This cannot be undone.`, 'Delete', true))) return;
+    const { error } = await db().from('punches').delete().eq('id', p.id);
+    if (error) return toast(errMsg(error), 'bad');
+    toast('Deleted', 'ok'); m.close(); await tabTime(); openEmpSheet(empId);
+  });
+  // lazy-load photos
+  const ids = t.shifts.flatMap(s => s.punches.map(p => p.id)).filter(Boolean);
+  for (let i = 0; i < ids.length; i += 100) {
+    const r = await db().from('punches').select('id,photo').in('id', ids.slice(i, i + 100)).not('photo', 'is', null);
+    if (r.error || m.closed) break;
+    for (const p of r.data) { const td = $(`[data-photo="${p.id}"]`, m.el); if (td) { td.innerHTML = `<img class="thumb" src="${esc(p.photo)}" style="transform:scaleX(-1)">`; td.firstChild.onclick = () => showPhoto(p.photo); } }
+  }
+}
+function punchForm(p, emp, done) {
+  const isNew = !p;
+  const ts = p ? new Date(p.ts) : new Date(parseYmd(A.to) < new Date() ? parseYmd(A.to).setHours(9) : Date.now());
+  const m = openModal(`${modalHead((isNew ? 'Add punch · ' : 'Edit punch · ') + emp.name)}
+    <label>Type</label><select id="pf-k">${Object.entries(KIND_LABEL).map(([k, l]) => `<option value="${k}" ${p && p.kind === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    <label>Date and time</label><input type="datetime-local" id="pf-t" value="${localInputValue(ts)}">
+    <label>Site</label><select id="pf-s"><option value="">—</option>${S.data.sites.map(s => `<option value="${s.id}" ${(p ? p.site_id : A.site || (S.data.sites[0] || {}).id) === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>
+    <label>Job</label><select id="pf-j"><option value="">— No job —</option>${S.data.jobs.map(j => `<option value="${j.id}" ${p && p.job_id === j.id ? 'selected' : ''}>${esc(j.code)}${j.name ? ' · ' + esc(j.name) : ''}</option>`).join('')}</select>
+    <label>Reason (required, kept with the punch)</label><input id="pf-n" value="${esc(p ? p.note || '' : '')}" placeholder="e.g. Forgot to clock out, confirmed by supervisor">
+    <div class="err" id="pf-err"></div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="pf-go">Save</button></div>`);
+  $('#pf-go', m.el).onclick = async () => {
+    const note = $('#pf-n', m.el).value.trim(); const t = $('#pf-t', m.el).value;
+    if (!t) return $('#pf-err', m.el).textContent = 'Pick a date and time.';
+    if (!note) return $('#pf-err', m.el).textContent = 'Please give a reason.';
+    const row = { kind: $('#pf-k', m.el).value, ts: new Date(t).toISOString(), site_id: $('#pf-s', m.el).value || null, job_id: $('#pf-j', m.el).value || null, note };
+    const r = isNew ? await db().from('punches').insert({ ...row, employee_id: emp.id, method: 'admin', client_id: uuid() })
+      : await db().from('punches').update(row).eq('id', p.id);
+    if (r.error) return $('#pf-err', m.el).textContent = errMsg(r.error);
+    toast('Saved', 'ok'); m.close(); done();
+  };
+}
+
+/* ---------- employees ---------- */
+function tabEmployees() {
+  const list = S.data.employees;
+  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Employees</h2><button type="button" id="e-add">+ Add employee</button></div>
+    <div class="tablewrap"><table style="margin-top:10px"><tr><th>Name</th><th class="hide-sm">Code</th><th class="num">Rate</th><th>Face</th><th>PIN</th><th>Status</th><th></th></tr>
+    ${list.map(e => `<tr><td><b>${esc(e.name)}</b></td><td class="hide-sm">${esc(e.emp_code || '')}</td><td class="num">${money(e.pay_rate)}</td>
+      <td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Enrolled</span>' : '<span class="pill">Not enrolled</span>'}</td>
+      <td>${e.has_pin ? '<span class="pill blue">Set</span>' : '<span class="muted small">none</span>'}</td>
+      <td>${e.active ? 'Active' : '<span class="muted">Inactive</span>'}</td>
+      <td style="white-space:nowrap"><button type="button" class="sm" data-enroll="${e.id}">${e.face_descriptors && e.face_descriptors.length ? 'Re-enroll' : 'Enroll face'}</button> <button type="button" class="sm sec" data-edit="${e.id}">Edit</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted">No employees yet.</td></tr>'}
+    </table></div></div>`;
+  $('#e-add').onclick = () => empForm(null);
+  $$('[data-edit]').forEach(b => b.onclick = () => empForm(empById(b.dataset.edit)));
+  $$('[data-enroll]').forEach(b => b.onclick = () => enrollFace(empById(b.dataset.enroll)));
+}
+async function refreshData() { await loadData(db()); }
+function empForm(e) {
+  const isNew = !e;
+  const m = openModal(`${modalHead(isNew ? 'Add employee' : 'Edit ' + e.name)}
+    <label>Full name</label><input id="ef-n" value="${esc(e ? e.name : '')}">
+    <div class="row"><div class="grow"><label>Employee code (optional, for payroll)</label><input id="ef-c" value="${esc(e ? e.emp_code || '' : '')}"></div>
+    <div class="grow"><label>Hourly pay rate</label><input id="ef-r" type="number" step="0.01" min="0" inputmode="decimal" value="${e ? e.pay_rate : ''}"></div></div>
+    <label>PIN for clocking in without face (4–6 digits${e && e.has_pin ? ', leave empty to keep the current one' : ', optional'})</label><input id="ef-p" inputmode="numeric" maxlength="6" autocomplete="off">
+    ${e && e.has_pin ? '<label class="chk"><input type="checkbox" id="ef-pclear"> Remove PIN</label>' : ''}
+    ${e ? `<label class="chk"><input type="checkbox" id="ef-a" ${e.active ? 'checked' : ''}> Active (can clock in)</label>` : ''}
+    <div class="err" id="ef-err"></div>
+    <div class="row" style="margin-top:14px">${e ? `<button type="button" class="ghost" style="color:var(--bad)" id="ef-del">Delete…</button>${e.face_descriptors && e.face_descriptors.length ? '<button type="button" class="ghost" id="ef-face">Erase face data</button>' : ''}` : ''}<span class="grow"></span><button type="button" class="sec" data-close>Cancel</button><button type="button" id="ef-go">Save</button></div>`);
+  const err = t => $('#ef-err', m.el).textContent = t;
+  $('#ef-go', m.el).onclick = async () => {
+    const name = $('#ef-n', m.el).value.trim(); const pin = $('#ef-p', m.el).value.trim();
+    if (!name) return err('Enter a name.');
+    if (pin && !/^\d{4,6}$/.test(pin)) return err('PIN must be 4 to 6 digits.');
+    const row = { name, emp_code: $('#ef-c', m.el).value.trim() || null, pay_rate: Number($('#ef-r', m.el).value) || 0 };
+    if (e) row.active = $('#ef-a', m.el).checked;
+    const r = isNew ? await db().from('employees').insert(row).select('id').single() : await db().from('employees').update(row).eq('id', e.id).select('id').single();
+    if (r.error) return err(errMsg(r.error));
+    const id = r.data.id;
+    if (pin) { const p = await db().rpc('set_pin', { p_employee: id, p_pin: pin }); if (p.error) { await refreshData(); tabEmployees(); m.close(); const m2 = empForm(empById(id)); $('#ef-err', m2.el).textContent = 'Saved, but the PIN was not set: ' + errMsg(p.error); return; } }
+    else if (e && $('#ef-pclear', m.el) && $('#ef-pclear', m.el).checked) await db().rpc('set_pin', { p_employee: id, p_pin: '' });
+    await refreshData(); m.close(); tabEmployees(); toast('Saved', 'ok');
+    if (isNew && await confirmBox('Enroll face now?', `Enroll ${name}'s face now, using this device's camera?`, 'Enroll now')) enrollFace(empById(id));
+  };
+  if (e) {
+    $('#ef-del', m.el).onclick = async () => {
+      if (!(await confirmBox('Delete employee', `Delete ${e.name} and ALL of their punches and hours? To keep their history, untick Active instead.`, 'Delete everything', true))) return;
+      const r = await db().from('employees').delete().eq('id', e.id); if (r.error) return err(errMsg(r.error));
+      await refreshData(); m.close(); tabEmployees(); toast('Deleted', 'ok');
+    };
+    const fb = $('#ef-face', m.el);
+    if (fb) fb.onclick = async () => {
+      if (!(await confirmBox('Erase face data', `Erase ${e.name}'s stored face data? They will need a PIN or a new enrollment to clock in.`, 'Erase', true))) return;
+      const r = await db().from('employees').update({ face_descriptors: [], face_consent_at: null }).eq('id', e.id); if (r.error) return err(errMsg(r.error));
+      await refreshData(); m.close(); tabEmployees(); toast('Face data erased', 'ok');
+    };
+  }
+  return m;
+}
+
+const ENROLL_PROMPTS = ['Look straight at the camera', 'Turn your head slightly left', 'Turn your head slightly right', 'Tilt your chin up a little', 'Tilt your chin down a little', 'Look straight again'];
+function enrollFace(emp) {
+  let stream = null, running = false, samples = [];
+  const m = openModal(`${modalHead('Enroll face · ' + emp.name)}
+    <div id="en-consent"><p class="muted small">Face data is biometric information. Several states (for example Illinois, Texas and Washington) require written notice and consent before you collect it, and a written policy on how long you keep it.</p>
+      <label class="chk"><input type="checkbox" id="en-ok"> ${esc(emp.name)} has been told how their face data is used and has signed a written consent.</label>
+      <div class="row" style="margin-top:12px"><button type="button" id="en-start" disabled>Start camera</button></div></div>
+    <div id="en-cam" class="hidden"><div style="position:relative;border-radius:14px;overflow:hidden;background:#000;aspect-ratio:4/3"><video id="en-v" playsinline muted style="width:100%;height:100%;object-fit:cover;transform:scaleX(-1)"></video>
+      <div id="en-msg" style="position:absolute;left:0;right:0;bottom:0;padding:12px;color:#fff;font-weight:600;text-align:center;font-size:20px;background:linear-gradient(transparent,rgba(0,0,0,.7))">Starting…</div></div>
+      <div class="row" style="margin-top:8px"><div class="grow"><div style="height:8px;background:#e2e8f0;border-radius:4px"><div id="en-bar" style="height:8px;width:0;background:var(--ok);border-radius:4px;transition:width .3s"></div></div></div><span id="en-n" class="small muted">0 / 6</span></div>
+      <div id="en-warn"></div><div class="err" id="en-err"></div>
+      <div class="row" style="margin-top:12px;justify-content:flex-end"><button type="button" class="sec" id="en-retry" disabled>Start over</button><button type="button" id="en-save" disabled>Save</button></div></div>`,
+    { sticky: true, onClose: () => { running = false; stopStream(stream); } });
+  const el = m.el; const msg = t => $('#en-msg', el).textContent = t;
+  $('#en-ok', el).onchange = ev => $('#en-start', el).disabled = !ev.target.checked;
+  $('#en-start', el).onclick = async () => {
+    $('#en-consent', el).classList.add('hidden'); $('#en-cam', el).classList.remove('hidden');
+    try { stream = await startCamera($('#en-v', el)); } catch (e) { $('#en-err', el).textContent = 'Camera: ' + errMsg(e); return; }
+    msg('Loading face recognition…');
+    try { await Face.load(); } catch (e) { $('#en-err', el).textContent = 'Could not load face recognition. Check the internet connection. ' + errMsg(e); return; }
+    capture();
+  };
+  async function capture() {
+    samples = []; running = true; update();
+    $('#en-save', el).disabled = true; $('#en-retry', el).disabled = true; $('#en-warn', el).innerHTML = '';
+    const v = $('#en-v', el); let lastAt = 0;
+    while (running && samples.length < 6) {
+      msg(ENROLL_PROMPTS[samples.length]);
+      if (Date.now() - lastAt < 900) { await new Promise(r => setTimeout(r, 150)); continue; }
+      let d = null; try { d = v.readyState >= 2 ? await Face.detect(v, 416) : null; } catch (e) { }
+      if (!running) return;
+      if (d && d.detection.score > 0.6) { samples.push(Array.from(d.descriptor, x => Math.round(x * 1e5) / 1e5)); lastAt = Date.now(); update(); }
+      else await new Promise(r => setTimeout(r, 150));
+    }
+    if (!running) return;
+    msg('Done ✓'); $('#en-retry', el).disabled = false; $('#en-save', el).disabled = false;
+    // similarity warning
+    let worst = null;
+    for (const s of samples) { const b = bestMatch(s, emp.id); if (b && (!worst || b.dist < worst.dist)) worst = b; }
+    const st = settings();
+    if (worst && worst.dist < st.matchThreshold) $('#en-warn', el).innerHTML = `<p class="pill warn" style="display:block;margin-top:10px;white-space:normal">This face looks very similar to <b>${esc(worst.emp.name)}</b>. They could be mixed up. Consider making matching stricter in Settings, or have one of them use a PIN.</p>`;
+  }
+  function update() { $('#en-n', el).textContent = `${samples.length} / 6`; $('#en-bar', el).style.width = (samples.length / 6 * 100) + '%'; }
+  $('#en-retry', el).onclick = capture;
+  $('#en-save', el).onclick = async () => {
+    $('#en-save', el).disabled = true;
+    const r = await db().from('employees').update({ face_descriptors: samples, face_consent_at: new Date().toISOString() }).eq('id', emp.id);
+    if (r.error) { $('#en-err', el).textContent = errMsg(r.error); $('#en-save', el).disabled = false; return; }
+    await refreshData(); m.close(); if (A.tab === 'emp' && S.view === 'admin') tabEmployees(); toast(emp.name + ' enrolled', 'ok');
+  };
+}
+
+/* ---------- sites + jobs ---------- */
+function tabSites() { simpleList('sites', 'Sites', [['name', 'Site name']], 'Each iPad belongs to one site. Every punch records the site it was made at.'); }
+function tabJobs() { simpleList('jobs', 'Jobs', [['code', 'Job / cost code'], ['name', 'Description']], 'Optional. If you add jobs, employees pick one when they clock in, and timesheets show hours per job.'); }
+function simpleList(table, title, fields, help) {
+  const rows = S.data[table];
+  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">${title}</h2><button type="button" id="sl-add">+ Add</button></div>
+    <p class="muted small">${help}</p><table><tr>${fields.map(f => `<th>${f[1]}</th>`).join('')}<th>Status</th><th></th></tr>
+    ${rows.map(r => `<tr>${fields.map(f => `<td>${esc(r[f[0]])}</td>`).join('')}<td>${r.active ? 'Active' : '<span class="muted">Inactive</span>'}</td><td><button type="button" class="sm sec" data-id="${r.id}">Edit</button></td></tr>`).join('') || `<tr><td colspan="${fields.length + 2}" class="muted">None yet.</td></tr>`}</table></div>`;
+  const form = r => {
+    const m = openModal(`${modalHead((r ? 'Edit ' : 'Add ') + title.toLowerCase().replace(/s$/, ''))}${fields.map(f => `<label>${f[1]}</label><input data-f="${f[0]}" value="${esc(r ? r[f[0]] : '')}">`).join('')}
+      ${r ? `<label class="chk"><input type="checkbox" id="sl-a" ${r.active ? 'checked' : ''}> Active</label>` : ''}<div class="err" id="sl-err"></div>
+      <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="sl-go">Save</button></div>`);
+    $('#sl-go', m.el).onclick = async () => {
+      const row = {}; $$('[data-f]', m.el).forEach(i => row[i.dataset.f] = i.value.trim());
+      if (!row[fields[0][0]]) return $('#sl-err', m.el).textContent = fields[0][1] + ' is required.';
+      if (r) row.active = $('#sl-a', m.el).checked;
+      const q = r ? db().from(table).update(row).eq('id', r.id) : db().from(table).insert(row);
+      const { error } = await q; if (error) return $('#sl-err', m.el).textContent = errMsg(error);
+      await refreshData(); m.close(); simpleList(table, title, fields, help); toast('Saved', 'ok');
+    };
+  };
+  $('#sl-add').onclick = () => form(null);
+  $$('[data-id]').forEach(b => b.onclick = () => form(S.data[table].find(x => x.id === b.dataset.id)));
+}
+
+/* ---------- access ---------- */
+async function tabAccess() {
+  $('#page').innerHTML = `<div class="card"><h2>Site iPads and admins</h2>
+    <p class="muted small">To add a login: first create it in <b>Supabase → Authentication → Users → Add user</b> (tick <b>Auto Confirm User</b>), for example <i>north-ipad@yourcompany.com</i>. Then give it access here. A site iPad login can only clock people in and out at its site. An admin can see and change everything.</p>
+    <div class="row" style="align-items:flex-end"><div class="grow"><label>Login email</label><input id="ac-e" type="email" autocapitalize="off" autocorrect="off"></div>
+      <div><label>Access</label><select id="ac-r"><option value="site">Site iPad</option><option value="admin">Admin</option></select></div>
+      <div><label>Site</label><select id="ac-s"><option value="">Choose site…</option>${S.data.sites.filter(s => s.active).map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></div>
+      <button type="button" id="ac-go">Give access</button></div><div class="err" id="ac-err"></div>
+    <div id="ac-list" style="margin-top:16px" class="muted">Loading…</div></div>`;
+  $('#ac-r').onchange = () => $('#ac-s').disabled = $('#ac-r').value === 'admin';
+  $('#ac-go').onclick = async () => {
+    const role = $('#ac-r').value;
+    if (role === 'site' && !$('#ac-s').value) return $('#ac-err').textContent = S.data.sites.length ? 'Choose the site this iPad is at.' : 'Add a site first (Sites tab).';
+    const r = await db().rpc('grant_access', { p_email: $('#ac-e').value.trim(), p_role: role, p_site: role === 'site' ? $('#ac-s').value : null });
+    if (r.error) return $('#ac-err').textContent = errMsg(r.error);
+    toast('Access given', 'ok'); tabAccess();
+  };
+  const r = await db().from('app_users').select('*').order('role').order('email');
+  if (r.error) return $('#ac-list').innerHTML = `<div class="err">${esc(errMsg(r.error))}</div>`;
+  $('#ac-list').classList.remove('muted');
+  $('#ac-list').innerHTML = `<table><tr><th>Login</th><th>Access</th><th>Site</th><th></th></tr>${r.data.map(u => `<tr><td>${esc(u.email)}</td><td>${u.role === 'admin' ? '<span class="pill blue">Admin</span>' : 'Site iPad'}</td><td>${u.role === 'site' ? esc(siteName(u.site_id)) : ''}</td>
+    <td>${u.email && S.admin.email && u.email.toLowerCase() === S.admin.email.toLowerCase() ? '<span class="small muted">you</span>' : `<button type="button" class="ghost sm" style="color:var(--bad)" data-rv="${u.user_id}" data-em="${esc(u.email)}">Remove</button>`}</td></tr>`).join('')}</table>`;
+  $$('[data-rv]').forEach(b => b.onclick = async () => {
+    if (!(await confirmBox('Remove access', `Remove access for ${b.dataset.em}? That device will stop working until access is given again.`, 'Remove', true))) return;
+    const x = await db().rpc('revoke_access', { p_user: b.dataset.rv }); if (x.error) return toast(errMsg(x.error), 'bad');
+    tabAccess();
+  });
+}
+
+/* ---------- settings ---------- */
+function tabSettings() {
+  const st = settings();
+  const strict = [[0.42, 'Very strict'], [0.46, 'Strict'], [0.5, 'Normal (recommended)'], [0.55, 'Loose']];
+  $('#page').innerHTML = `<div class="card"><h2>Company and pay</h2>
+    <label>Company name (shown on the clock)</label><input id="s-company" value="${esc(st.company)}">
+    <div class="row"><div class="grow"><label>Weekly overtime after (hours)</label><input id="s-ot" type="number" min="0" step="0.5" value="${st.otWeekly}"></div>
+      <div class="grow"><label>Overtime pay multiplier</label><input id="s-mult" type="number" min="1" step="0.05" value="${st.otMultiplier}"></div>
+      <div class="grow"><label>Pay week starts on</label><select id="s-ws">${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].map((d, i) => `<option value="${i}" ${st.weekStart === i ? 'selected' : ''}>${d}</option>`).join('')}</select></div></div>
+    <h3>Clock-in rules</h3>
+    <div class="row"><div class="grow"><label>Face matching</label><select id="s-thr">${strict.map(([v, l]) => `<option value="${v}" ${Math.abs(st.matchThreshold - v) < 0.001 ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      <div class="grow"><label>Ignore the same person again for (seconds)</label><input id="s-cd" type="number" min="0" value="${st.cooldownSec}"></div>
+      <div class="grow"><label>Treat as missed clock-out after (hours)</label><input id="s-mo" type="number" min="4" value="${st.missedOutHours}"></div></div>
+    <label class="chk" style="margin-top:12px"><input type="checkbox" id="s-blink" ${st.blinkCheck ? 'checked' : ''}> Require a blink (stops clocking in with a photo of someone)</label>
+    <label class="chk"><input type="checkbox" id="s-photo" ${st.savePhotos ? 'checked' : ''}> Save a small photo with every punch</label>
+    <div class="row"><label style="margin:0">Keep photos for</label><input id="s-pd" type="number" min="1" style="width:90px" value="${st.photoDays}"><span class="muted">days</span></div>
+    <label class="chk"><input type="checkbox" id="s-gps" ${st.gps ? 'checked' : ''}> Record GPS location with punches</label>
+    <div class="err" id="s-err"></div>
+    <div class="row" style="margin-top:14px"><button type="button" id="s-save">Save settings</button></div></div>
+
+    <div class="card" style="margin-top:14px"><h2>Set up another iPad</h2>
+    <p class="muted small">Send this link to the new iPad (text or email), open it in Safari, and sign in with that site's login. Then tap Share → Add to Home Screen.</p>
+    <div class="row"><input readonly value="${esc(setupLink())}" id="s-link" class="mono grow"><button type="button" class="sec" id="s-copy">Copy setup link</button></div></div>
+
+    <div class="card" style="margin-top:14px"><h2>Data</h2>
+    <div class="row"><button type="button" class="sec" id="s-backup">Download full backup (JSON)</button><button type="button" class="sec" id="s-purge">Delete old photos now</button><button type="button" class="sec" id="s-sql">Copy database setup script</button></div>
+    <p class="muted small">All data lives in your Supabase database. Supabase also keeps daily backups on paid plans. FaceClock ${APP_VERSION}.</p></div>`;
+  $('#s-copy').onclick = () => copyText(setupLink());
+  $('#s-sql').onclick = () => copyText($('#setup-sql').textContent.trim());
+  $('#s-purge').onclick = async () => { const r = await db().rpc('purge_old_photos', { p_days: settings().photoDays }); if (r.error) return toast(errMsg(r.error), 'bad'); toast(`Removed ${r.data} old photo(s)`, 'ok'); };
+  $('#s-backup').onclick = async () => {
+    try {
+      const punches = await fetchAll(() => db().from('punches').select(PUNCH_COLS).order('ts').order('id'));
+      download(`faceclock-backup-${ymd(new Date())}.json`, JSON.stringify({ version: APP_VERSION, exported: new Date().toISOString(), ...S.data, punches }, null, 1), 'application/json');
+    } catch (e) { toast(errMsg(e), 'bad'); }
+  };
+  $('#s-save').onclick = async () => {
+    const n = (id, min) => { const v = Number($(id).value); return isFinite(v) && v >= min ? v : null; };
+    const data = { company: $('#s-company').value.trim(), otWeekly: n('#s-ot', 0), otMultiplier: n('#s-mult', 1), weekStart: Number($('#s-ws').value), matchThreshold: Number($('#s-thr').value), cooldownSec: n('#s-cd', 0), missedOutHours: n('#s-mo', 4), blinkCheck: $('#s-blink').checked, savePhotos: $('#s-photo').checked, photoDays: n('#s-pd', 1), gps: $('#s-gps').checked };
+    if (Object.values(data).some(v => v === null)) return $('#s-err').textContent = 'Check the numbers: one of them is not valid.';
+    const { error } = await db().from('settings').update({ data }).eq('id', 1);
+    if (error) return $('#s-err').textContent = errMsg(error);
+    await refreshData(); A.from = null; toast('Settings saved', 'ok'); renderAdmin('settings');
+  };
+}
+
+/* ---------- start ---------- */
+window.addEventListener('error', e => console.error(e.error || e.message));
+boot();
+
+</script>
+</body>
+</html>
