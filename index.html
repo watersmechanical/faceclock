@@ -179,6 +179,11 @@ create table if not exists public.settings (
 );
 insert into public.settings (id) values (1) on conflict (id) do nothing;
 
+-- Site location lock (added in version 2.2)
+alter table public.sites add column if not exists lat double precision;
+alter table public.sites add column if not exists lng double precision;
+alter table public.sites add column if not exists radius_m int not null default 300;
+
 -- ---------- Helper functions -----------------------------------------
 
 create or replace function public.fc_role() returns text
@@ -199,6 +204,22 @@ $$;
 create or replace function public.fc_has_access() returns boolean
 language sql stable security definer set search_path = public as $$
   select exists (select 1 from public.app_users where user_id = auth.uid())
+$$;
+
+-- Location rules (version 2.2)
+create or replace function public.fc_require_location() returns boolean
+language sql stable security definer set search_path = public as $$
+  select coalesce((select (data->>'requireLocation')::boolean from public.settings where id = 1), false)
+$$;
+create or replace function public.fc_within_site(p_site uuid, p_lat double precision, p_lng double precision) returns boolean
+language sql stable security definer set search_path = public as $$
+  select coalesce((
+    select case when s.lat is null or s.lng is null then true
+      else 2 * 6371000 * asin(sqrt(
+             power(sin(radians(p_lat - s.lat) / 2), 2) +
+             cos(radians(s.lat)) * cos(radians(p_lat)) * power(sin(radians(p_lng - s.lng) / 2), 2)
+           )) <= s.radius_m end
+    from public.sites s where s.id = p_site), true)
 $$;
 
 -- Is there an admin yet? (Lets the very first login become the admin.)
@@ -369,6 +390,8 @@ create policy fc_site_insert on public.punches for insert to authenticated
     and method in ('face','pin')
     and created_by = auth.uid()
     and ts between now() - interval '7 days' and now() + interval '5 minutes'
+    and (not public.fc_require_location()
+         or (lat is not null and lng is not null and public.fc_within_site(site_id, lat, lng)))
   );
 
 create policy fc_admin_update on public.punches for update to authenticated
@@ -376,18 +399,215 @@ create policy fc_admin_update on public.punches for update to authenticated
 create policy fc_admin_delete on public.punches for delete to authenticated
   using (public.fc_is_admin());
 
+-- ---------- Signed consent for face recognition (added in version 2.1) ----------
+
+create table if not exists public.employee_consents (
+  id            uuid primary key default gen_random_uuid(),
+  employee_id   uuid not null references public.employees(id) on delete cascade,
+  signed_name   text not null,
+  signature     text not null,            -- PNG of the finger signature
+  consent_text  text not null,            -- exact wording the employee agreed to
+  signed_at     timestamptz not null default now(),
+  site_id       uuid references public.sites(id) on delete set null,
+  method        text not null default 'manager' check (method in ('manager','kiosk')),
+  created_by    uuid default auth.uid()
+);
+create index if not exists employee_consents_emp_idx on public.employee_consents (employee_id, signed_at);
+alter table public.employee_consents enable row level security;
+revoke all on public.employee_consents from anon;
+grant select, insert, delete on public.employee_consents to authenticated;
+drop policy if exists fc_admin_all on public.employee_consents;
+create policy fc_admin_all on public.employee_consents for all to authenticated
+  using (public.fc_is_admin()) with check (public.fc_is_admin());
+
+-- First-time setup at a site iPad: the employee proves who they are with their PIN,
+-- signs the consent, and their face is saved. Only works if they have no face on file yet,
+-- so nobody can replace someone else's face. Re-enrolling needs a manager.
+create or replace function public.self_enroll(p_pin text, p_descriptors jsonb, p_signed_name text,
+                                              p_signature text, p_consent_text text, p_site uuid)
+returns text language plpgsql security definer set search_path = public as $$
+declare v_emp uuid; v_name text; v_faces jsonb; v_site uuid; d jsonb;
+begin
+  if not public.fc_has_access() then raise exception 'No access.'; end if;
+  v_emp := public.pin_lookup(p_pin);
+  if v_emp is null then raise exception 'PIN not recognised.'; end if;
+  select name, face_descriptors into v_name, v_faces from public.employees where id = v_emp for update;
+  if jsonb_array_length(coalesce(v_faces, '[]'::jsonb)) > 0 then
+    raise exception 'Your face is already set up. Ask a manager if it needs to be redone.';
+  end if;
+  if coalesce(length(trim(p_signed_name)), 0) < 2 then raise exception 'Type your full name.'; end if;
+  if p_signature is null or p_signature not like 'data:image/png;base64,%' or length(p_signature) > 300000 then
+    raise exception 'Please sign with your finger.';
+  end if;
+  if jsonb_typeof(p_descriptors) <> 'array' or jsonb_array_length(p_descriptors) not between 3 and 10 then
+    raise exception 'Face scan incomplete. Try again.';
+  end if;
+  for d in select * from jsonb_array_elements(p_descriptors) loop
+    if jsonb_typeof(d) <> 'array' or jsonb_array_length(d) <> 128 then raise exception 'Face scan invalid. Try again.'; end if;
+  end loop;
+  v_site := case when public.fc_role() = 'site' then public.fc_site() else p_site end;
+  insert into public.employee_consents (employee_id, signed_name, signature, consent_text, site_id, method)
+  values (v_emp, trim(p_signed_name), p_signature, p_consent_text, v_site, 'kiosk');
+  update public.employees set face_descriptors = p_descriptors, face_consent_at = now() where id = v_emp;
+  return v_name;
+end $$;
+revoke all on function public.self_enroll(text, jsonb, text, text, text, uuid) from public, anon;
+grant execute on function public.self_enroll(text, jsonb, text, text, text, uuid) to authenticated;
+
+-- ---------- Phone clock-in for service techs (added in version 2.3) ----------
+
+alter table public.app_users add column if not exists employee_id uuid references public.employees(id) on delete cascade;
+alter table public.app_users drop constraint if exists app_users_role_check;
+alter table public.app_users add constraint app_users_role_check check (role in ('admin','site','mobile'));
+alter table public.punches drop constraint if exists punches_method_check;
+alter table public.punches add constraint punches_method_check check (method in ('face','pin','admin','mobile'));
+
+create or replace function public.fc_employee() returns uuid
+language sql stable security definer set search_path = public as $$
+  select employee_id from public.app_users where user_id = auth.uid()
+$$;
+
+-- Admin: let one employee clock in from their own phone with this login.
+create or replace function public.grant_mobile(p_email text, p_employee uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare v_uid uuid;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_employee is null then raise exception 'Pick the employee.'; end if;
+  select id into v_uid from auth.users where lower(email) = lower(trim(p_email));
+  if v_uid is null then
+    raise exception 'No login with that email. Create it first in Supabase > Authentication > Users.';
+  end if;
+  if v_uid = auth.uid() then raise exception 'You cannot change your own admin access.'; end if;
+  insert into public.app_users (user_id, email, role, site_id, employee_id)
+  values (v_uid, lower(trim(p_email)), 'mobile', null, p_employee)
+  on conflict (user_id) do update
+    set email = excluded.email, role = 'mobile', site_id = null, employee_id = excluded.employee_id;
+end $$;
+revoke all on function public.grant_mobile(text, uuid) from public, anon;
+grant execute on function public.grant_mobile(text, uuid) to authenticated;
+
+-- grant_access (admin / site) clears any phone link
+create or replace function public.grant_access(p_email text, p_role text, p_site uuid)
+returns void language plpgsql security definer set search_path = public as $$
+declare v_uid uuid;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_role not in ('admin','site') then raise exception 'Role must be admin or site.'; end if;
+  if p_role = 'site' and p_site is null then raise exception 'Pick a site for a site iPad login.'; end if;
+  select id into v_uid from auth.users where lower(email) = lower(trim(p_email));
+  if v_uid is null then
+    raise exception 'No login with that email. Create it first in Supabase > Authentication > Users.';
+  end if;
+  if v_uid = auth.uid() and p_role <> 'admin' then
+    raise exception 'You cannot remove your own admin access.';
+  end if;
+  insert into public.app_users (user_id, email, role, site_id, employee_id)
+  values (v_uid, lower(trim(p_email)), p_role, case when p_role = 'site' then p_site end, null)
+  on conflict (user_id) do update
+    set email = excluded.email, role = excluded.role, site_id = excluded.site_id, employee_id = null;
+end $$;
+
+-- PIN lookup is only for site iPads and admins
+create or replace function public.pin_lookup(p_pin text) returns uuid
+language plpgsql stable security definer set search_path = public, extensions as $$
+declare v uuid;
+begin
+  if coalesce(public.fc_role(), '') not in ('admin','site') then raise exception 'No access.'; end if;
+  if p_pin is null or p_pin !~ '^[0-9]{4,6}$' then return null; end if;
+  select p.employee_id into v
+  from public.employee_pins p join public.employees e on e.id = p.employee_id
+  where e.active and p.pin_hash = crypt(p_pin, p.pin_hash)
+  limit 1;
+  return v;
+end $$;
+
+-- A phone login only sees its own employee record
+drop policy if exists fc_read on public.employees;
+create policy fc_read on public.employees for select to authenticated
+  using (public.fc_role() in ('admin','site') or (public.fc_role() = 'mobile' and id = public.fc_employee()));
+
+-- Punches: admins see all; site iPads see the last 3 days; phones see only their own last 3 days
+drop policy if exists fc_read on public.punches;
+create policy fc_read on public.punches for select to authenticated
+  using (public.fc_is_admin()
+         or (public.fc_role() = 'site' and ts > now() - interval '3 days')
+         or (public.fc_role() = 'mobile' and employee_id = public.fc_employee() and ts > now() - interval '3 days'));
+
+-- A phone can only add its own employee's punches, for "now", always with a location
+drop policy if exists fc_mobile_insert on public.punches;
+create policy fc_mobile_insert on public.punches for insert to authenticated
+  with check (
+    public.fc_role() = 'mobile'
+    and employee_id = public.fc_employee()
+    and method = 'mobile'
+    and site_id is null
+    and created_by = auth.uid()
+    and lat is not null and lng is not null
+    and ts between now() - interval '7 days' and now() + interval '5 minutes'
+    and exists (select 1 from public.employees e where e.id = employee_id and e.active)
+  );
+
+-- ---------- Time-off requests (added in version 2.5) ----------
+
+create table if not exists public.leave_requests (
+  id             uuid primary key default gen_random_uuid(),
+  employee_id    uuid not null references public.employees(id) on delete cascade,
+  kind           text not null check (kind in ('sick','vacation','personal','other')),
+  start_date     date not null,
+  end_date       date not null,
+  hours_per_day  numeric(4,2) not null default 8 check (hours_per_day > 0 and hours_per_day <= 24),
+  note           text,
+  status         text not null default 'pending' check (status in ('pending','approved','denied')),
+  decision_note  text,
+  decided_by     uuid,
+  decided_at     timestamptz,
+  site_id        uuid references public.sites(id) on delete set null,
+  created_by     uuid default auth.uid(),
+  created_at     timestamptz not null default now(),
+  check (end_date >= start_date and end_date <= start_date + 31)
+);
+create index if not exists leave_requests_emp_idx on public.leave_requests (employee_id, start_date);
+alter table public.leave_requests enable row level security;
+revoke all on public.leave_requests from anon;
+grant select, insert, update, delete on public.leave_requests to authenticated;
+
+drop policy if exists fc_admin_all on public.leave_requests;
+drop policy if exists fc_site_read on public.leave_requests;
+drop policy if exists fc_site_insert on public.leave_requests;
+drop policy if exists fc_mobile_read on public.leave_requests;
+drop policy if exists fc_mobile_insert on public.leave_requests;
+create policy fc_admin_all on public.leave_requests for all to authenticated
+  using (public.fc_is_admin()) with check (public.fc_is_admin());
+-- site iPads: see recent requests (to show employees their status) and submit new pending ones
+create policy fc_site_read on public.leave_requests for select to authenticated
+  using (public.fc_role() = 'site' and created_at > now() - interval '60 days');
+create policy fc_site_insert on public.leave_requests for insert to authenticated
+  with check (public.fc_role() = 'site' and status = 'pending' and decided_by is null and decided_at is null
+              and created_by = auth.uid() and start_date >= current_date - 30);
+-- phones: only their own employee
+create policy fc_mobile_read on public.leave_requests for select to authenticated
+  using (public.fc_role() = 'mobile' and employee_id = public.fc_employee());
+create policy fc_mobile_insert on public.leave_requests for insert to authenticated
+  with check (public.fc_role() = 'mobile' and employee_id = public.fc_employee() and status = 'pending'
+              and decided_by is null and decided_at is null and created_by = auth.uid() and start_date >= current_date - 30);
+
+-- Lets the app check this script has been run (bump when the script changes)
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 5 $$;
+grant execute on function public.fc_schema_version() to authenticated;
+
 -- Done. Go back to FaceClock and connect.
 </script>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.js"></script>
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.0';
+const APP_VERSION = '2.5';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
   company: '', otWeekly: 40, otMultiplier: 1.5, weekStart: 1, matchThreshold: 0.5,
-  blinkCheck: false, savePhotos: true, photoDays: 60, gps: false, cooldownSec: 60, missedOutHours: 16
+  blinkCheck: false, savePhotos: true, photoDays: 60, gps: false, requireLocation: false, autoLunch: true, autoLunchAfterHours: 6, autoLunchMinutes: 30, cooldownSec: 60, missedOutHours: 16
 };
 
 /* ---------- small helpers ---------- */
@@ -412,6 +632,18 @@ function toast(msg, kind = '', ms = 3200) {
 function fmtTime(d) { return new Date(d).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
 function fmtDate(d) { return new Date(d).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }); }
 function fmtDT(d) { return fmtDate(d) + ' ' + fmtTime(d); }
+function meters(a, b) {
+  const R = 6371000, r = x => x * Math.PI / 180;
+  const h = Math.sin(r(b.lat - a.lat) / 2) ** 2 + Math.cos(r(a.lat)) * Math.cos(r(b.lat)) * Math.sin(r(b.lng - a.lng) / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+function getPosition(timeout = 15000) {
+  return new Promise((res, rej) => {
+    if (!navigator.geolocation) return rej(new Error('This device has no location support.'));
+    navigator.geolocation.getCurrentPosition(p => res({ lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, at: Date.now() }),
+      e => rej(new Error(e.code === 1 ? 'Location permission is off for this site.' : 'Could not get a location fix.')), { enableHighAccuracy: true, timeout, maximumAge: 0 });
+  });
+}
 function hrs(min) { return (min / 60).toFixed(2); }
 function money(n) { return '$' + (Math.round(n * 100) / 100).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
 function ymd(d) { d = new Date(d); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
@@ -514,6 +746,7 @@ function setupLink() {
 
 async function boot() {
   stopKiosk();
+  watchForUpdates();
   readSetupLink();
   S.cfg = LS.get('fc.cfg', null);
   if (!S.cfg) return renderSetup();
@@ -539,6 +772,7 @@ async function boot() {
     if (c && isNetErr(e)) { S.data = c; S.data.settings = { ...DEFAULT_SETTINGS, ...(c.settings || {}) }; toast('Offline: using saved data', 'bad'); }
     else return renderMessage('Could not load data', errMsg(e), true);
   }
+  if (S.me.role === 'mobile') return startMobile();
   if (S.me.role === 'site') {
     if (!S.me.site_id) return renderMessage('No site assigned', 'This login is a site iPad but has no site. An admin can fix this in Settings → Access.', true);
     return startKiosk(S.me.site_id);
@@ -672,6 +906,24 @@ function buildShifts(punches, nowMs = Date.now(), missedOutHours = 16) {
   return shifts;
 }
 
+// Auto lunch: on a day with more than N worked hours, make sure at least M minutes of break
+// were taken. Breaks already clocked that day count toward it; the rest is deducted.
+function applyAutoLunch(shifts, st) {
+  for (const s of shifts) s.lunchMin = 0;
+  if (!st.autoLunch) return;
+  const days = {};
+  for (const s of shifts) (days[ymd(s.in)] = days[ymd(s.in)] || []).push(s);
+  for (const day of Object.values(days)) {
+    const worked = day.reduce((a, s) => a + s.workMin, 0);
+    if (worked <= st.autoLunchAfterHours * 60) continue;
+    let need = Math.max(0, st.autoLunchMinutes - day.reduce((a, s) => a + s.breakMin, 0));
+    for (let i = day.length - 1; i >= 0 && need > 0; i--) {   // take it from the day's last shift first
+      const take = Math.min(need, day[i].workMin);
+      day[i].workMin -= take; day[i].lunchMin += take; need -= take;
+    }
+  }
+}
+
 // Returns per-employee totals for [fromDate, toDate] (local dates, inclusive).
 // `punches` should start at the beginning of fromDate's week so weekly overtime is right.
 function computeTimesheet(punches, employees, st, fromDate, toDate, nowMs = Date.now()) {
@@ -682,6 +934,7 @@ function computeTimesheet(punches, employees, st, fromDate, toDate, nowMs = Date
   for (const emp of employees) {
     const ps = (byEmp[emp.id] || []).slice().sort((a, b) => new Date(a.ts) - new Date(b.ts));
     const shifts = buildShifts(ps, nowMs, st.missedOutHours);
+    applyAutoLunch(shifts, st);
     const weekly = {};
     for (const s of shifts) {
       const wk = weekStartOf(new Date(s.in), st.weekStart).getTime();
@@ -836,7 +1089,12 @@ async function startKiosk(siteId) {
   K.onVis = () => { if (document.visibilityState === 'visible') requestWake(); };
   document.addEventListener('visibilitychange', K.onVis);
   requestWake();
-  if (st.gps && navigator.geolocation) K.geoW = navigator.geolocation.watchPosition(p => { K.pos = { lat: p.coords.latitude, lng: p.coords.longitude }; }, () => { }, { enableHighAccuracy: false, maximumAge: 300000 });
+  if ((st.gps || st.requireLocation) && navigator.geolocation) {
+    K.geoW = navigator.geolocation.watchPosition(
+      p => { K.pos = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, at: Date.now() }; K.posErr = null; renderSync(); },
+      e => { K.posErr = e.code; renderSync(); },
+      { enableHighAccuracy: true, maximumAge: 60000, timeout: 30000 });
+  }
   Q.flush(); refreshRecent();
   try { K.stream = await startCamera(K.video); }
   catch (e) { setMsg('Camera unavailable: ' + errMsg(e) + ' Use PIN.'); return; }
@@ -867,8 +1125,26 @@ async function requestWake() { try { if ('wakeLock' in navigator && K.active) K.
 function tickClock() { const c = $('#k-clock'); if (c) c.textContent = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' }); }
 function setMsg(t) { const m = $('#k-msg'); if (m) m.textContent = t; }
 function setRing(cls) { const r = $('#k-ring'); if (r) r.className = 'ring ' + (cls || ''); }
+// Returns a reason the clock is locked because of location, or null if punches are allowed.
+function locationBlock() {
+  const st = settings();
+  if (!st.requireLocation) return null;
+  if (!K.pos || Date.now() - K.pos.at > 10 * 60000) {
+    return K.posErr === 1
+      ? 'Location is off. A manager must turn on Location Services for this iPad (Settings → Privacy & Security → Location Services) and allow it for this website.'
+      : 'Waiting for this iPad\'s location. Make sure Location Services and Wi-Fi are on.';
+  }
+  const site = S.data.sites.find(s => s.id === K.siteId);
+  if (site && site.lat != null && site.lng != null) {
+    const d = meters(K.pos, site);
+    if (d > (site.radius_m || 300)) return `This iPad is about ${d >= 1000 ? (d / 1609).toFixed(1) + ' miles' : Math.round(d * 3.28) + ' feet'} from ${site.name}. Clock-in only works at the job site.`;
+  }
+  return null;
+}
 function renderSync() {
   const el = $('#k-sync'); if (!el) return;
+  const lb = locationBlock();
+  if (lb) { el.className = 'pill bad'; el.textContent = /from /.test(lb) ? 'Not at job site' : 'Location off'; el.title = lb; return; }
   const n = Q.get().length, f = Q.failed().length;
   if (f) { el.className = 'pill bad'; el.textContent = `${f} punch${f > 1 ? 'es' : ''} rejected · tell a manager`; return; }
   if (!navigator.onLine) { el.className = 'pill warn'; el.textContent = n ? `Offline · ${n} saved on iPad` : 'Offline'; return; }
@@ -928,10 +1204,16 @@ function handleDetection(det) {
     setMsg(`${first}, you already punched at ${fmtTime(s.last ? s.last.ts : cd)}. Step away.`);
     return;
   }
+  const lb = locationBlock(); if (lb) { setMsg(lb); return; }
   openActionPanel(m.emp, 'face', snapPhoto(K.video));
 }
 
 function openActionPanel(emp, method, photo) {
+  const lb = locationBlock();
+  if (lb) {
+    K.panel = openModal(`${modalHead('Clock-in is locked')}<p style="font-size:18px">${esc(lb)}</p><div class="row" style="justify-content:flex-end"><button type="button" data-close>OK</button></div>`, { onClose: () => { K.panel = null; K.cand = null; } });
+    return;
+  }
   const s = empStatus(emp.id); const st = settings();
   const jobs = S.data.jobs.filter(j => j.active);
   let btns = '';
@@ -948,8 +1230,12 @@ function openActionPanel(emp, method, photo) {
   K.panel = openModal(`<div class="row"><div class="grow"><div class="muted small">${method === 'pin' ? 'PIN' : 'Face'} match</div><div class="act-name">${esc(emp.name)}</div><div class="muted">${esc(status)}</div></div>
     ${photo && st.savePhotos ? `<img src="${photo}" style="width:96px;border-radius:12px;transform:scaleX(-1)">` : ''}</div>
     ${warnStale}${recentWarn}${jobSel}
-    <div class="act-btns">${btns}<button type="button" class="sec full" data-close>Not me · Cancel <span id="ap-cd"></span></button></div>`,
+    <div id="ap-leave"></div>
+    <div class="act-btns">${btns}<button type="button" class="sec" id="ap-to">Request time off</button><button type="button" class="sec" data-close>Not me · Cancel <span id="ap-cd"></span></button></div>`,
     { sticky: true, onClose: () => { clearInterval(K.panelT); K.panel = null; K.cand = null; } });
+  const panelRef = K.panel;
+  $('#ap-to', K.panel.el).onclick = () => kioskLeave(emp);
+  recentRequests(emp.id).then(list => { if (K.panel === panelRef) { const d = $('#ap-leave', panelRef.el); if (d) d.innerHTML = leaveStatusHTML(list); } });
   let left = 15; const cdEl = $('#ap-cd', K.panel.el);
   K.panelT = setInterval(() => { left--; if (cdEl) cdEl.textContent = `(${left})`; if (left <= 0 && K.panel) K.panel.close(); }, 1000);
   $$('[data-k]', K.panel.el).forEach(b => b.onclick = () => {
@@ -998,7 +1284,8 @@ function openPinPad() {
       const emp = r.data && empById(r.data);
       if (!emp) { pin = ''; show(); $('#pp-err', el).textContent = 'PIN not recognised'; busy = false; return; }
       K.panel.close();
-      openActionPanel(emp, 'pin', snapPhoto(K.video));
+      if (!(emp.face_descriptors && emp.face_descriptors.length) && Face.ready && !(Date.now() - (LS.get('fc.declined', {})[emp.id] || 0) < 14 * 864e5)) kioskSelfEnroll(emp, pin);
+      else openActionPanel(emp, 'pin', snapPhoto(K.video));
     } catch (e) { busy = false; $('#pp-err', el).textContent = isNetErr(e) ? 'PIN needs internet. Use your face, or try again.' : errMsg(e); }
   });
   show();
@@ -1033,8 +1320,537 @@ function managerLogin() {
   };
 }
 
+/* ===================== employee import (CSV / Excel) ===================== */
+const XLSX_URL = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
+function parseCSV(text) {
+  const rows = []; let row = [], f = '', q = false;
+  text = text.replace(/^﻿/, '');
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) { if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c; continue; }
+    if (c === '"') q = true;
+    else if (c === ',' || c === '\t') { row.push(f); f = ''; }
+    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(f); rows.push(row); row = []; f = ''; }
+    else f += c;
+  }
+  if (f !== '' || row.length) { row.push(f); rows.push(row); }
+  return rows.filter(r => r.some(v => String(v).trim() !== ''));
+}
+async function readTable(file) {
+  if (/\.(xlsx|xls)$/i.test(file.name)) {
+    if (!window.XLSX) await loadScript(XLSX_URL);
+    const wb = XLSX.read(await file.arrayBuffer(), { type: 'array' });
+    const ws = wb.Sheets[wb.SheetNames[0]];
+    return XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '' }).filter(r => r.some(v => String(v).trim() !== ''));
+  }
+  return parseCSV(await file.text());
+}
+// Finds the header row (first row with a recognisable name column) and guesses columns.
+function guessColumns(rows) {
+  const norm = s => String(s || '').toLowerCase().replace(/[^a-z#]/g, '');
+  const tests = {
+    name: h => /^(employeename|empname|name|fullname|employee)$/.test(h),
+    first: h => /^(firstname|first|fname|givenname)$/.test(h),
+    last: h => /^(lastname|last|lname|surname|familyname)$/.test(h),
+    code: h => /^(employee#|emp#|employeeno|employeenumber|empno|empnumber|employeeid|empid|id|#|number|no|badge|employeecode|code)$/.test(h),
+    rate: h => /(payrate|hourlyrate|rate|wage|hourly|regrate|regularrate)/.test(h),
+    status: h => /^(status|active|employeestatus|empstatus|terminated|isactive)$/.test(h)
+  };
+  for (let r = 0; r < Math.min(rows.length, 15); r++) {
+    const hs = rows[r].map(norm); const map = {};
+    for (const k in tests) { const i = hs.findIndex(tests[k]); if (i >= 0) map[k] = i; }
+    if (map.name != null || (map.first != null && map.last != null)) return { header: r, map };
+  }
+  return { header: 0, map: {} };
+}
+function cleanName(s) {
+  s = String(s || '').replace(/\s+/g, ' ').trim();
+  const m = s.match(/^([^,]+?)\s*,\s*(.+)$/);           // "Last Jr, First M" -> "First M Last Jr"
+  if (m) s = m[2] + ' ' + m[1];
+  if (s === s.toUpperCase() && /[A-Z]/.test(s)) s = s.toLowerCase().replace(/\b[a-z]/g, c => c.toUpperCase());
+  return s.trim();
+}
+function statusActive(v) {
+  v = String(v || '').trim().toLowerCase();
+  if (!v) return null;
+  if (/^(a|y|yes|true|1|active|current|employed|hired|rehired|on)$/.test(v)) return true;
+  if (/^(i|t|n|no|false|0|inactive|terminated|term|termed|separated|quit|fired|off|leave|deleted)/.test(v)) return false;
+  return null;
+}
+function importEmployees() {
+  let rows = [], cols = { header: 0, map: {} }, plan = null;
+  const m = openModal(`${modalHead('Import employees')}
+    <p class="muted small">Export your employee list from Foundation (or any payroll app) as <b>Excel or CSV</b> and choose it here. FaceClock adds new people and updates names. It matches people by employee number, or by name if there's no number. Face data and PINs are kept.</p>
+    <input type="file" id="im-f" accept=".csv,.txt,.xlsx,.xls">
+    <div id="im-map"></div><div id="im-prev"></div><div class="err" id="im-err"></div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="im-go" disabled>Import</button></div>`, { wide: true });
+  const el = m.el, err = t => $('#im-err', el).textContent = t;
+  $('#im-f', el).onchange = async ev => {
+    err(''); const f = ev.target.files[0]; if (!f) return;
+    try { rows = await readTable(f); } catch (e) { return err('Could not read that file: ' + errMsg(e)); }
+    if (rows.length < 2) return err('That file looks empty.');
+    cols = guessColumns(rows); drawMap();
+  };
+  function drawMap() {
+    const hdr = rows[cols.header] || [];
+    const opt = k => `<select data-col="${k}"><option value="">— none —</option>${hdr.map((h, i) => `<option value="${i}" ${cols.map[k] === i ? 'selected' : ''}>${esc(h || 'Column ' + (i + 1))}</option>`).join('')}</select>`;
+    $('#im-map', el).innerHTML = `<h3>Which columns are which?</h3><div class="row">
+      <div class="grow"><label>Full name</label>${opt('name')}</div><div class="grow"><label>or First name</label>${opt('first')}</div><div class="grow"><label>+ Last name</label>${opt('last')}</div></div>
+      <div class="row"><div class="grow"><label>Employee number</label>${opt('code')}</div><div class="grow"><label>Status (active / terminated)</label>${opt('status')}</div></div>
+      <label class="chk" style="margin-top:10px"><input type="checkbox" id="im-miss"> Mark employees who are <b>not in this file</b> as inactive</label>`;
+    $$('[data-col]', el).forEach(s => s.onchange = () => { cols.map[s.dataset.col] = s.value === '' ? undefined : Number(s.value); preview(); });
+    $('#im-miss', el).onchange = preview;
+    preview();
+  }
+  function preview() {
+    const c = cols.map; err('');
+    if (c.name == null && (c.first == null || c.last == null)) { $('#im-prev', el).innerHTML = ''; $('#im-go', el).disabled = true; return err('Pick the name column (or first + last name).'); }
+    const seen = new Set(); const items = [];
+    for (const r of rows.slice(cols.header + 1)) {
+      const name = c.name != null ? cleanName(r[c.name]) : cleanName(`${String(r[c.first] || '').trim()} ${String(r[c.last] || '').trim()}`);
+      if (!name || /^total/i.test(name)) continue;
+      const code = c.code != null ? String(r[c.code] || '').trim() || null : null;
+      const rate = null;
+      const active = c.status != null ? statusActive(r[c.status]) : null;
+      const key = (code || '') + '|' + name.toLowerCase(); if (seen.has(key)) continue; seen.add(key);
+      items.push({ name, code, rate, active });
+    }
+    const byCode = new Map(S.data.employees.filter(e => e.emp_code).map(e => [String(e.emp_code).trim(), e]));
+    const byName = new Map(S.data.employees.map(e => [e.name.toLowerCase(), e]));
+    plan = { add: [], upd: [], same: 0, off: [] }; const matched = new Set();
+    for (const it of items) {
+      const e = (it.code && byCode.get(it.code)) || byName.get(it.name.toLowerCase());
+      if (!e) { if (it.active !== false) plan.add.push({ name: it.name, emp_code: it.code, active: true }); continue; }
+      matched.add(e.id);
+      const ch = {};
+      const w = n => n.toLowerCase().replace(/[.,]/g, '').split(/\s+/).filter(Boolean);
+      const a = w(e.name), b = w(it.name), sub = (x, y) => x.every(t => y.includes(t));
+      if (!sub(a, b) && !sub(b, a)) ch.name = it.name;   // ignore small differences like a missing middle initial
+      if (it.code && e.emp_code !== it.code) ch.emp_code = it.code;
+      if (it.rate != null && Number(e.pay_rate) !== it.rate) ch.pay_rate = it.rate;
+      if (it.active != null && e.active !== it.active) ch.active = it.active;
+      if (ch.active === false && e.face_descriptors && e.face_descriptors.length) { ch.face_descriptors = []; ch.face_consent_at = null; }
+      if (Object.keys(ch).length) plan.upd.push({ e, ch }); else plan.same++;
+    }
+    if ($('#im-miss', el).checked) plan.off = S.data.employees.filter(e => e.active && !matched.has(e.id));
+    const desc = ch => Object.entries(ch).map(([k, v]) => k === 'face_consent_at' ? null : k === 'face_descriptors' ? 'erase face data' : k === 'active' ? (v ? 'reactivate' : 'make inactive') : k === 'pay_rate' ? 'rate → ' + money(v) : k === 'emp_code' ? 'number → ' + v : 'name → ' + v).filter(Boolean).join(', ');
+    $('#im-prev', el).innerHTML = `<h3>What will happen</h3>
+      <p><span class="pill ok">${plan.add.length} new</span> <span class="pill blue">${plan.upd.length} updated</span> <span class="pill">${plan.same} unchanged</span> ${plan.off.length ? `<span class="pill warn">${plan.off.length} made inactive</span>` : ''}</p>
+      <div class="tablewrap" style="max-height:300px;overflow:auto"><table><tr><th>Employee</th><th>#</th><th>Change</th></tr>
+      ${plan.add.map(a => `<tr><td>${esc(a.name)}</td><td>${esc(a.emp_code || '')}</td><td><span class="pill ok">new</span></td></tr>`).join('')}
+      ${plan.upd.map(u => `<tr><td>${esc(u.e.name)}</td><td>${esc(u.e.emp_code || '')}</td><td class="small">${esc(desc(u.ch))}</td></tr>`).join('')}
+      ${plan.off.map(e => `<tr><td>${esc(e.name)}</td><td>${esc(e.emp_code || '')}</td><td><span class="pill warn">not in file → inactive</span></td></tr>`).join('')}
+      </table></div>`;
+    $('#im-go', el).disabled = !(plan.add.length || plan.upd.length || plan.off.length);
+  }
+  $('#im-go', el).onclick = async () => {
+    $('#im-go', el).disabled = true; err('');
+    try {
+      for (let i = 0; i < plan.add.length; i += 200) { const r = await db().from('employees').insert(plan.add.slice(i, i + 200)); if (r.error) throw r.error; }
+      for (const u of plan.upd) { const r = await db().from('employees').update(u.ch).eq('id', u.e.id); if (r.error) throw r.error; }
+      if (plan.off.length) { const r = await db().from('employees').update({ active: false, face_descriptors: [], face_consent_at: null }).in('id', plan.off.map(e => e.id)); if (r.error) throw r.error; }
+      await refreshData(); m.close(); tabEmployees();
+      toast(`Imported: ${plan.add.length} new, ${plan.upd.length} updated${plan.off.length ? ', ' + plan.off.length + ' made inactive' : ''}`, 'ok', 5000);
+    } catch (e) { err(errMsg(e)); $('#im-go', el).disabled = false; await refreshData().catch(() => { }); }
+  };
+}
+
+/* ===================== biometric consent + signature ===================== */
+const DEFAULT_CONSENT = `NOTICE AND CONSENT FOR USE OF FACIAL RECOGNITION FOR TIMEKEEPING
+
+{company} ("the Company") uses a facial recognition time clock (FaceClock) to record when employees clock in, clock out and take breaks.
+
+What is collected: When you set up face clock-in, the iPad camera takes several pictures of your face and converts them into a mathematical "face template" (a list of numbers). The pictures used to make the template are not kept. A small photo may also be taken each time you punch, so managers can check punches.
+
+Why: Only to identify you at the time clock, prevent one employee from clocking in for another, and keep accurate time and payroll records.
+
+Sharing: The Company will not sell, lease, trade or otherwise profit from your face data. It will not share it with anyone except the service providers that store it for the Company, or when required by law.
+
+How long it is kept: Your face template is permanently deleted when you stop working for the Company or when it is no longer needed for timekeeping, and in any case within 3 years of your last interaction with the Company, or sooner if the law requires. Punch photos are deleted automatically after a set number of days.
+
+Security: Face data is stored in a secured database with access limited to authorized managers, using at least the same care the Company uses for other confidential employee information.
+
+Your choice: You may clock in with a PIN instead. You may withdraw this consent at any time by telling a manager, and your face data will be deleted.
+
+By signing below, I confirm that I have read this notice, and I voluntarily consent to {company} collecting, storing and using my face template and punch photos as described above.`;
+
+function consentText() {
+  const st = settings();
+  return (st.consentText && st.consentText.trim() ? st.consentText : DEFAULT_CONSENT).replace(/\{company\}/g, st.company || 'The Company');
+}
+function consentFormHTML(emp, intro) {
+  return `${intro ? `<p class="muted small">${intro}</p>` : ''}
+    <div style="white-space:pre-wrap;font-size:14px;line-height:1.45;max-height:34vh;overflow:auto;border:1px solid var(--line);border-radius:10px;padding:12px;background:#f8fafc">${esc(consentText())}</div>
+    <label>Employee: type your full name</label><input id="cs-name" autocomplete="off" placeholder="${esc(emp.name)}">
+    <label>Sign with your finger</label>
+    <div style="position:relative"><canvas id="cs-sig" style="width:100%;height:150px;border:2px dashed #94a3b8;border-radius:12px;background:#fff;touch-action:none;display:block"></canvas>
+      <button type="button" class="ghost sm" id="cs-clear" style="position:absolute;right:6px;top:6px">Clear</button></div>
+    <div class="small muted" style="margin-top:4px">${esc(fmtDate(new Date()))} · ${esc(emp.name)}</div>`;
+}
+function sigPad(canvas) {
+  const dpr = window.devicePixelRatio || 1;
+  const fit = () => { const r = canvas.getBoundingClientRect(); canvas.width = Math.max(1, r.width * dpr); canvas.height = Math.max(1, r.height * dpr); const c = canvas.getContext('2d'); c.scale(dpr, dpr); c.lineWidth = 2.5; c.lineCap = 'round'; c.lineJoin = 'round'; c.strokeStyle = '#0f172a'; };
+  fit();
+  const ctx = canvas.getContext('2d'); let down = false, last = null, ink = 0;
+  const pt = e => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  canvas.addEventListener('pointerdown', e => { e.preventDefault(); down = true; last = pt(e); try { canvas.setPointerCapture(e.pointerId); } catch (x) { } });
+  canvas.addEventListener('pointermove', e => { if (!down) return; const p = pt(e); ctx.beginPath(); ctx.moveTo(last.x, last.y); ctx.lineTo(p.x, p.y); ctx.stroke(); ink += Math.hypot(p.x - last.x, p.y - last.y); last = p; });
+  const up = () => { down = false; };
+  canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up); canvas.addEventListener('pointerleave', up);
+  return {
+    clear() { ctx.clearRect(0, 0, canvas.width, canvas.height); ink = 0; },
+    signed() { return ink > 60; },
+    png() { // white background, max 600px wide
+      const w = Math.min(600, canvas.width), h = Math.round(canvas.height * w / canvas.width);
+      const c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d');
+      x.fillStyle = '#fff'; x.fillRect(0, 0, w, h); x.drawImage(canvas, 0, 0, w, h); return c.toDataURL('image/png');
+    }
+  };
+}
+// Wires the form inside `root`; returns a function that validates and returns {signed_name, signature, consent_text} or null.
+function wireConsent(root, errEl) {
+  const pad = sigPad($('#cs-sig', root));
+  $('#cs-clear', root).onclick = () => pad.clear();
+  return () => {
+    const name = $('#cs-name', root).value.trim();
+    if (name.length < 2) { errEl.textContent = 'Type your full name.'; return null; }
+    if (!pad.signed()) { errEl.textContent = 'Please sign in the box with your finger.'; return null; }
+    errEl.textContent = '';
+    return { signed_name: name, signature: pad.png(), consent_text: consentText() };
+  };
+}
+async function showConsents(emp) {
+  const r = await db().from('employee_consents').select('*').eq('employee_id', emp.id).order('signed_at', { ascending: false });
+  if (r.error) return toast(errMsg(r.error), 'bad');
+  const m = openModal(`${modalHead('Signed consent · ' + emp.name)}${r.data.length ? r.data.map((c, i) => `<div class="card" style="margin-bottom:10px">
+      <div class="row"><b class="grow">Signed ${esc(fmtDT(c.signed_at))}</b><span class="pill">${c.method === 'kiosk' ? 'at the time clock' : 'with a manager'}${c.site_id ? ' · ' + esc(siteName(c.site_id)) : ''}</span><button type="button" class="sm sec" data-print="${i}">Print / save PDF</button></div>
+      <div class="small muted">Typed name: ${esc(c.signed_name)}</div><img src="${esc(c.signature)}" style="max-width:300px;border-bottom:1px solid #94a3b8;margin-top:6px"></div>`).join('')
+    : '<p class="muted">No signed consent on file. Faces enrolled before version 2.1 used a checkbox instead of a signature.</p>'}`, { wide: true });
+  $$('[data-print]', m.el).forEach(b => b.onclick = () => printConsent(emp, r.data[Number(b.dataset.print)]));
+}
+function printConsent(emp, c) {
+  const w = window.open('', '_blank');
+  if (!w) return toast('Allow pop-ups to print', 'bad');
+  w.document.write(`<!DOCTYPE html><html><head><title>Consent - ${esc(emp.name)}</title><style>body{font-family:Georgia,serif;max-width:720px;margin:40px auto;line-height:1.5;color:#000}pre{white-space:pre-wrap;font-family:inherit}img{max-width:320px;border-bottom:1px solid #000}</style></head><body>
+    <pre>${esc(c.consent_text)}</pre><p><b>Employee:</b> ${esc(emp.name)}${emp.emp_code ? ' (#' + esc(emp.emp_code) + ')' : ''}<br><b>Typed name:</b> ${esc(c.signed_name)}<br><b>Signed:</b> ${esc(new Date(c.signed_at).toLocaleString())}${c.site_id ? ' at ' + esc(siteName(c.site_id)) : ''}</p>
+    <p><b>Signature:</b><br><img src="${esc(c.signature)}"></p><script>setTimeout(()=>print(),300)<\/script></body></html>`);
+  w.document.close();
+}
+
+/* capture N face samples from a running <video>; calls onMsg(text) and onProgress(n) */
+const ENROLL_PROMPTS = ['Look straight at the camera', 'Turn your head slightly left', 'Turn your head slightly right', 'Tilt your chin up a little', 'Tilt your chin down a little', 'Look straight again'];
+async function captureSamples(video, isRunning, onMsg, onProgress, n = 6) {
+  const samples = []; let lastAt = 0;
+  while (isRunning() && samples.length < n) {
+    onMsg(ENROLL_PROMPTS[samples.length] || 'Hold still');
+    if (Date.now() - lastAt < 900) { await new Promise(r => setTimeout(r, 150)); continue; }
+    let d = null; try { d = video.readyState >= 2 ? await Face.detect(video, 416) : null; } catch (e) { }
+    if (!isRunning()) break;
+    if (d && d.detection.score > 0.6) { samples.push(Array.from(d.descriptor, x => Math.round(x * 1e5) / 1e5)); lastAt = Date.now(); onProgress(samples.length); }
+    else await new Promise(r => setTimeout(r, 150));
+  }
+  return samples;
+}
+
+/* kiosk: first-time self setup (PIN already entered) */
+function kioskSelfEnroll(emp, pin) {
+  if (K.panel) K.panel.close();
+  K.paused = true;
+  let running = true;
+  K.panel = openModal(`${modalHead('Set up face clock-in · ' + emp.name)}<div id="se-step1">${consentFormHTML(emp, 'Please read, then sign below. This takes about a minute and you only do it once.')}
+      <div class="err" id="se-err"></div>
+      <div class="row" style="margin-top:12px"><button type="button" class="sec" id="se-no">No thanks, I'll use my PIN</button><span class="grow"></span><button type="button" class="ok" id="se-agree">I agree · Sign</button></div></div>
+    <div id="se-step2" class="hidden"><p style="font-size:22px;font-weight:700;text-align:center" id="se-msg">Look at the camera</p>
+      <div style="height:10px;background:#e2e8f0;border-radius:5px"><div id="se-bar" style="height:10px;width:0;background:var(--ok);border-radius:5px;transition:width .3s"></div></div>
+      <div class="err" id="se-err2"></div><div class="row" style="margin-top:12px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button></div></div>`,
+    { sticky: true, onClose: () => { running = false; K.panel = null; K.paused = false; K.cand = null; } });
+  const el = K.panel.el;
+  const getConsent = wireConsent(el, $('#se-err', el));
+  $('#se-no', el).onclick = () => { const dl = LS.get('fc.declined', {}); dl[emp.id] = Date.now(); LS.set('fc.declined', dl); const p = K.panel; p.close(); openActionPanel(emp, 'pin', snapPhoto(K.video), true); };
+  $('#se-agree', el).onclick = async () => {
+    const c = getConsent(); if (!c) return;
+    if (!Face.ready) { $('#se-err', el).textContent = 'Face recognition is still loading. Try again in a moment.'; return; }
+    $('#se-step1', el).classList.add('hidden'); $('#se-step2', el).classList.remove('hidden');
+    const samples = await captureSamples(K.video, () => running, t => { const m = $('#se-msg', el); if (m) m.textContent = t; }, n => { const b = $('#se-bar', el); if (b) b.style.width = (n / 6 * 100) + '%'; });
+    if (!running) return;
+    const clash = samples.map(s => bestMatch(s, emp.id)).filter(Boolean).sort((a, b) => a.dist - b.dist)[0];
+    $('#se-msg', el).textContent = 'Saving…';
+    const r = await S.sb.rpc('self_enroll', { p_pin: pin, p_descriptors: samples, p_signed_name: c.signed_name, p_signature: c.signature, p_consent_text: c.consent_text, p_site: K.siteId });
+    if (r.error) { $('#se-err2', el).textContent = isNetErr(r.error) ? 'No internet right now. Try again later, or use your PIN.' : errMsg(r.error); $('#se-msg', el).textContent = 'Not saved'; return; }
+    if (clash && clash.dist < settings().matchThreshold) console.warn('Enrolled face is similar to', clash.emp.name);
+    await loadData(S.sb).catch(() => { });
+    const p = K.panel; p.close();
+    toast('Face clock-in is set up. Next time, just look at the camera.', 'ok', 5000);
+    openActionPanel(empById(emp.id) || emp, 'pin', snapPhoto(K.video), true);
+  };
+}
+
+/* ===================== phone clock-in (service techs) ===================== */
+const M = { busy: false };
+function startMobile() {
+  stopKiosk();
+  S.view = 'mobile';
+  Object.assign(K, { active: false, siteId: null, recent: LS.get('fc.recent', []) });
+  const emp = empById(S.me.employee_id);
+  if (!emp) return renderMessage('Employee not found', 'This phone login is linked to an employee who no longer exists or is inactive. Ask a manager.', true);
+  renderMobile();
+  Q.flush(); refreshMine();
+  clearInterval(M.t); M.t = setInterval(() => { Q.flush(); refreshMine(); }, 60000);
+  window.addEventListener('online', () => { if (S.view === 'mobile') { Q.flush().then(renderMobile); } });
+}
+async function refreshMine() {
+  try {
+    const r = await S.sb.from('punches').select('id,client_id,employee_id,site_id,kind,ts,method,job_id').eq('employee_id', S.me.employee_id).gte('ts', new Date(Date.now() - 40 * 3600e3).toISOString()).order('ts');
+    if (r.error) throw r.error;
+    K.recent = r.data; LS.set('fc.recent', r.data);
+  } catch (e) { }
+  if (S.view === 'mobile' && !M.busy) renderMobile();
+}
+function renderMobile() {
+  const emp = empById(S.me.employee_id); const st = settings();
+  const s = empStatus(emp.id);
+  const jobs = S.data.jobs;
+  const lastJob = s.job || LS.get('fc.mobileJob', '');
+  const enrolled = emp.face_descriptors && emp.face_descriptors.length;
+  const n = Q.get().length;
+  let status = 'Not clocked in', color = '#64748b';
+  if (s.state === 'working') { status = `Clocked in since ${fmtTime(s.since || s.last.ts)}${s.job ? ' · ' + jobLabel(s.job) : ''}`; color = 'var(--ok)'; }
+  if (s.state === 'break') { status = `On break since ${fmtTime(s.last.ts)}`; color = 'var(--warn)'; }
+  let btns = '';
+  if (s.state === 'off') btns = `<button type="button" class="ok k-big" data-mk="in">Clock in</button>`;
+  else if (s.state === 'working') btns = `<button type="button" class="warn k-big" data-mk="break_start">Start break</button><button type="button" class="danger k-big" data-mk="out">Clock out</button>`;
+  else btns = `<button type="button" class="ok k-big" data-mk="break_end">End break</button><button type="button" class="danger k-big" data-mk="out">Clock out</button>`;
+  $('#app').innerHTML = `<div style="min-height:100vh;background:var(--soft)">
+    <div class="topbar"><span class="brand">FaceClock</span><span style="color:#94a3b8">${esc(st.company || '')}</span><span class="grow"></span>
+      <span class="pill ${n ? 'warn' : 'ok'}">${n ? n + ' waiting to send' : navigator.onLine ? 'Synced' : 'Offline'}</span><button type="button" class="sec sm" id="mb-out">Sign out</button></div>
+    <div class="page" style="max-width:520px">
+      <div class="card"><div class="muted small">Phone clock-in</div><div class="act-name">${esc(emp.name)}</div>
+        <div style="font-weight:600;color:${color}">${esc(status)}</div></div>
+      ${enrolled ? '' : `<div class="card" style="margin-top:12px;border-left:4px solid var(--warn)"><b>Your face isn't set up yet.</b><div class="muted small">Phone clock-in checks your face. Use your PIN at any site iPad once to set it up, or ask a manager to enroll you.</div></div>`}
+      <div class="card" style="margin-top:12px">
+        ${s.state === 'off' ? `<label>Job</label><select id="mb-job"><option value="">— Choose job —</option>
+          <optgroup label="Open jobs">${jobs.filter(j => j.active).map(j => `<option value="${j.id}" ${j.id === lastJob ? 'selected' : ''}>${esc(j.code)} · ${esc(j.name)}</option>`).join('')}</optgroup>
+          <optgroup label="Closed jobs (service / warranty)">${jobs.filter(j => !j.active).map(j => `<option value="${j.id}" ${j.id === lastJob ? 'selected' : ''}>${esc(j.code)} · ${esc(j.name)}</option>`).join('')}</optgroup></select>
+          <label>Note (optional)</label><input id="mb-note" maxlength="200" placeholder="e.g. Service call, RTU-2 not cooling">` : ''}
+        <div class="err" id="mb-err"></div>
+        <div style="display:grid;gap:12px;margin-top:14px">${btns}</div>
+        <p class="small muted" style="margin-top:12px">Each punch records your location and a quick selfie. Location Services must be on.</p>
+      </div>
+      <div class="card" style="margin-top:12px"><h3 style="margin-top:0">Today</h3>${todayList(emp.id)}</div>
+      <div class="card" style="margin-top:12px"><div class="row"><h3 class="grow" style="margin:0">Time off</h3><button type="button" class="sec sm" id="mb-leave">Request time off</button></div><div id="mb-leave-list"></div></div>
+    </div></div>`;
+  $('#mb-out').onclick = signOutDevice;
+  $('#mb-leave').onclick = () => mobileLeave(emp);
+  recentRequests(emp.id).then(l => { const d = $('#mb-leave-list'); if (d) d.innerHTML = leaveStatusHTML(l) || '<p class="small muted">No recent requests.</p>'; });
+  $$('[data-mk]').forEach(b => b.onclick = () => mobilePunch(emp, b.dataset.mk));
+}
+function todayList(empId) {
+  const t0 = startOfDay(new Date()).getTime();
+  const ps = allRecent().filter(p => p.employee_id === empId && new Date(p.ts) >= t0).sort((a, b) => new Date(a.ts) - new Date(b.ts));
+  return ps.length ? `<table>${ps.map(p => `<tr><td>${KIND_LABEL[p.kind]}</td><td>${fmtTime(p.ts)}</td><td class="small muted">${esc(jobLabel(p.job_id))}</td></tr>`).join('')}</table>` : '<p class="muted small">No punches yet today.</p>';
+}
+async function mobilePunch(emp, kind) {
+  if (M.busy) return;
+  const err = t => { const e = $('#mb-err'); if (e) e.textContent = t; };
+  const s = empStatus(emp.id);
+  const jobEl = $('#mb-job');
+  const jobId = jobEl ? jobEl.value : (s.job || null);
+  if (kind === 'in' && !jobId) return err('Choose the job first.');
+  if (!(emp.face_descriptors && emp.face_descriptors.length)) return err('Your face needs to be set up first (see above).');
+  const note = $('#mb-note') ? $('#mb-note').value.trim() : '';
+  M.busy = true; err('');
+  let stream = null, running = true;
+  const m = openModal(`${modalHead(KIND_LABEL[kind])}<p id="mp-msg" style="font-weight:600">Getting your location…</p>
+    <div style="position:relative;border-radius:14px;overflow:hidden;background:#000;aspect-ratio:3/4;max-height:55vh;margin:0 auto"><video id="mp-v" playsinline muted style="width:100%;height:100%;object-fit:cover;transform:scaleX(-1)"></video></div>
+    <div class="err" id="mp-err"></div><div class="row" style="margin-top:12px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button></div>`,
+    { sticky: true, onClose: () => { running = false; stopStream(stream); M.busy = false; } });
+  const el = m.el, msg = t => $('#mp-msg', el).textContent = t, fail = t => { $('#mp-err', el).textContent = t; msg('Not clocked'); };
+  let pos;
+  try { pos = await getPosition(20000); }
+  catch (e) { return fail('Location is required. Turn on Location Services (Settings → Privacy & Security → Location Services) and allow it for this website, then try again.'); }
+  if (!running) return;
+  msg('Loading face check…');
+  try { stream = await startCamera($('#mp-v', el)); } catch (e) { return fail('Camera: ' + errMsg(e)); }
+  try { await Face.load(); } catch (e) { return fail('Face check needs internet to start. Try again when you have signal.'); }
+  msg('Look at the camera');
+  const v = $('#mp-v', el); const t0 = Date.now(); let hits = 0, photo = null;
+  while (running && Date.now() - t0 < 20000) {
+    let d = null; try { d = v.readyState >= 2 ? await Face.detect(v) : null; } catch (e) { }
+    if (!running) return;
+    if (d) {
+      const best = Math.min(...emp.face_descriptors.map(x => dist(d.descriptor, x)));
+      if (best < settings().matchThreshold) { if (++hits >= 2) { photo = snapPhoto(v); break; } msg('Hold still…'); }
+      else { hits = 0; msg('That doesn\'t look like ' + emp.name.split(' ')[0] + '. Try again in better light.'); }
+    } else msg('Look at the camera');
+    await new Promise(r => setTimeout(r, 250));
+  }
+  if (!running) return;
+  if (!photo) return fail('Could not confirm your face. Try again facing a light, or clock in at a site iPad.');
+  const row = { client_id: uuid(), employee_id: emp.id, site_id: null, kind, ts: new Date().toISOString(), method: 'mobile', job_id: jobId || null,
+    photo: settings().savePhotos ? photo : null, lat: pos.lat, lng: pos.lng, note: note || null };
+  const q = Q.get(); q.push(row); Q.set(q);
+  if (jobEl) LS.set('fc.mobileJob', jobId);
+  m.close();
+  toast(`${KIND_LABEL[kind]} at ${fmtTime(row.ts)} ✓`, 'ok', 4000);
+  await Q.flush();
+  const f = Q.failed(); if (f.length) toast('The office database rejected a punch. Tell your manager.', 'bad', 6000);
+  renderMobile();
+}
+
+/* ===================== time-off requests ===================== */
+const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
+const SCHEMA_VERSION = 5;
+
+async function recentRequests(empId) {
+  const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
+  return r.error ? [] : r.data;
+}
+function leaveDates(r) { return r.start_date === r.end_date ? fmtDate(parseYmd(r.start_date)) : `${fmtDate(parseYmd(r.start_date))} – ${fmtDate(parseYmd(r.end_date))}`; }
+function leaveStatusHTML(list) {
+  if (!list.length) return '';
+  return `<div style="margin-top:10px">${list.map(r => `<div class="small" style="padding:3px 0">${LEAVE_KIND[r.kind]} · ${esc(leaveDates(r))} · ${r.status === 'approved' ? '<span class="pill ok">Approved</span>' : r.status === 'denied' ? '<span class="pill bad">Denied</span>' : '<span class="pill warn">Waiting for approval</span>'}${r.decision_note ? ' <span class="muted">' + esc(r.decision_note) + '</span>' : ''}</div>`).join('')}</div>`;
+}
+function leaveFormHTML(emp) {
+  const today = ymd(new Date());
+  return `${modalHead('Request time off · ' + emp.name)}
+    <label>Type</label><select id="lv-k">${Object.entries(LEAVE_KIND).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select>
+    <div class="row"><div class="grow"><label>First day</label><input type="date" id="lv-s" value="${today}"></div><div class="grow"><label>Last day</label><input type="date" id="lv-e" value="${today}"></div>
+      <div><label>Hours per day</label><input type="number" id="lv-h" min="1" max="24" step="0.5" value="8" style="width:100px"></div></div>
+    <label>Reason (optional)</label><input id="lv-n" maxlength="300">
+    <div class="err" id="lv-err"></div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="lv-go">Send request</button></div>`;
+}
+// Wires the form; `extra` adds fields to the row (site_id etc). Returns a promise resolving true when sent.
+function wireLeaveForm(m, emp, db, extra = {}) {
+  return new Promise(res => {
+    const el = m.el; const err = t => $('#lv-err', el).textContent = t;
+    $('#lv-go', el).onclick = async () => {
+      const s = $('#lv-s', el).value, e = $('#lv-e', el).value, h = Number($('#lv-h', el).value);
+      if (!s || !e) return err('Pick the dates.');
+      if (e < s) return err('The last day is before the first day.');
+      if ((parseYmd(e) - parseYmd(s)) / 864e5 > 31) return err('Requests can cover up to 31 days. Send two requests for longer.');
+      if (!(h > 0 && h <= 24)) return err('Hours per day must be between 1 and 24.');
+      $('#lv-go', el).disabled = true;
+      const r = await db.from('leave_requests').insert({ employee_id: emp.id, kind: $('#lv-k', el).value, start_date: s, end_date: e, hours_per_day: h, note: $('#lv-n', el).value.trim() || null, ...extra });
+      if (r.error) { $('#lv-go', el).disabled = false; return err(isNetErr(r.error) ? 'No internet right now. Try again in a little while.' : errMsg(r.error)); }
+      m.close(); toast('Request sent to the office', 'ok', 4000); res(true);
+    };
+  });
+}
+
+/* kiosk + phone entry points */
+function kioskLeave(emp) {
+  if (K.panel) K.panel.close();
+  K.paused = true;
+  K.panel = openModal(leaveFormHTML(emp), { sticky: true, onClose: () => { K.panel = null; K.paused = false; K.cand = null; } });
+  wireLeaveForm(K.panel, emp, S.sb, { site_id: K.siteId });
+}
+function mobileLeave(emp) {
+  const m = openModal(leaveFormHTML(emp), { sticky: true });
+  wireLeaveForm(m, emp, S.sb).then(renderMobile);
+}
+
+/* admin: requests tab */
+async function pendingLeaveCount() {
+  const r = await db().from('leave_requests').select('id', { count: 'exact', head: true }).eq('status', 'pending');
+  return r.error ? 0 : r.count || 0;
+}
+async function tabLeave() {
+  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Time-off requests</h2><button type="button" class="sec" id="lv-add">+ Add for an employee</button></div><div id="lv-list" class="muted" style="margin-top:10px">Loading…</div></div>`;
+  $('#lv-add').onclick = () => {
+    const m = openModal(`${modalHead('Add time off')}<label>Employee</label><select id="lv-emp">${S.data.employees.filter(e => e.active).map(e => `<option value="${e.id}">${esc(e.name)}</option>`).join('')}</select><div id="lv-f"></div>`, { sticky: true });
+    const draw = () => {
+      const emp = empById($('#lv-emp', m.el).value);
+      $('#lv-f', m.el).innerHTML = leaveFormHTML(emp).replace(/^[\s\S]*?<\/div>/, '').replace('Send request', 'Add as approved');
+      $$('[data-close]', m.el).forEach(b => b.onclick = () => m.close());
+      wireLeaveForm(m, emp, db(), { status: 'approved', decided_at: new Date().toISOString(), decision_note: 'Added by office' }).then(tabLeave);
+    };
+    $('#lv-emp', m.el).onchange = draw; draw();
+  };
+  const r = await db().from('leave_requests').select('*').gte('end_date', ymd(addDays(new Date(), -120))).order('created_at', { ascending: false }).limit(300);
+  if (r.error) { $('#lv-list').innerHTML = `<div class="err">${esc(errMsg(r.error))}</div>`; return; }
+  const pending = r.data.filter(x => x.status === 'pending'), done = r.data.filter(x => x.status !== 'pending');
+  const row = (x, act) => `<tr><td><b>${esc((empById(x.employee_id) || {}).name || '?')}</b></td><td>${LEAVE_KIND[x.kind]}</td><td>${esc(leaveDates(x))}</td><td class="num">${Number(x.hours_per_day)} h/day</td><td class="small">${esc(x.note || '')}</td><td class="small muted">${esc(fmtDT(x.created_at))}</td>
+    <td style="white-space:nowrap">${act ? `<button type="button" class="sm ok" data-ap="${x.id}">Approve</button> <button type="button" class="sm danger" data-dn="${x.id}">Deny</button>` : `${x.status === 'approved' ? '<span class="pill ok">Approved</span>' : '<span class="pill bad">Denied</span>'} <span class="small muted">${esc(x.decision_note || '')}</span> <button type="button" class="ghost sm" data-undo="${x.id}">Change</button>`}</td></tr>`;
+  $('#lv-list').classList.remove('muted');
+  $('#lv-list').innerHTML = `<h3>Waiting for you (${pending.length})</h3>${pending.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th>Type</th><th>Dates</th><th class="num">Hours</th><th>Reason</th><th>Sent</th><th></th></tr>${pending.map(x => row(x, true)).join('')}</table></div>` : '<p class="muted">Nothing waiting.</p>'}
+    <h3>Decided (last 4 months)</h3>${done.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th>Type</th><th>Dates</th><th class="num">Hours</th><th>Reason</th><th>Sent</th><th></th></tr>${done.map(x => row(x, false)).join('')}</table></div>` : '<p class="muted">None yet.</p>'}
+    <p class="small muted">Approved time off shows on Timesheets and in the exports as Sick hours and Other time off.</p>`;
+  const decide = async (id, status) => {
+    const note = status === 'denied' ? await askNote('Deny request', 'Reason (optional, the employee sees it)') : '';
+    if (note === null) return;
+    const u = await db().from('leave_requests').update({ status, decision_note: note || null, decided_at: new Date().toISOString() }).eq('id', id);
+    if (u.error) return toast(errMsg(u.error), 'bad');
+    toast(status === 'approved' ? 'Approved' : 'Denied', 'ok'); tabLeave(); refreshLeaveBadge();
+  };
+  $$('[data-ap]').forEach(b => b.onclick = () => decide(b.dataset.ap, 'approved'));
+  $$('[data-dn]').forEach(b => b.onclick = () => decide(b.dataset.dn, 'denied'));
+  $$('[data-undo]').forEach(b => b.onclick = async () => {
+    const u = await db().from('leave_requests').update({ status: 'pending', decision_note: null, decided_at: null }).eq('id', b.dataset.undo);
+    if (u.error) return toast(errMsg(u.error), 'bad'); tabLeave(); refreshLeaveBadge();
+  });
+}
+function askNote(title, label) {
+  return new Promise(res => {
+    const m = openModal(`${modalHead(title)}<label>${esc(label)}</label><input id="an-t" maxlength="300"><div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="an-ok">OK</button></div>`, { onClose: () => res(null) });
+    $('#an-ok', m.el).onclick = () => { const v = $('#an-t', m.el).value.trim(); m.closed = true; m.el.parentElement.remove(); res(v); };
+  });
+}
+async function refreshLeaveBadge() {
+  const n = await pendingLeaveCount();
+  const b = $('[data-tab=leave]'); if (b) b.innerHTML = 'Time off' + (n ? ` <span class="pill warn">${n}</span>` : '');
+}
+// approved leave hours per employee inside [from, to]
+async function leaveHours(fromYmd, toYmd) {
+  const r = await db().from('leave_requests').select('employee_id,kind,start_date,end_date,hours_per_day').eq('status', 'approved').lte('start_date', toYmd).gte('end_date', fromYmd);
+  const out = {};
+  if (r.error) return out;
+  for (const x of r.data) {
+    const s = x.start_date > fromYmd ? x.start_date : fromYmd, e = x.end_date < toYmd ? x.end_date : toYmd;
+    const days = Math.round((parseYmd(e) - parseYmd(s)) / 864e5) + 1;
+    const o = out[x.employee_id] = out[x.employee_id] || { sick: 0, other: 0 };
+    o[x.kind === 'sick' ? 'sick' : 'other'] += days * Number(x.hours_per_day);
+  }
+  return out;
+}
+
+/* ===================== self-updating + database check ===================== */
+function watchForUpdates() {
+  if (watchForUpdates.on) return; watchForUpdates.on = true;
+  const check = async () => {
+    try {
+      const t = await (await fetch(location.pathname + '?v=' + Date.now(), { cache: 'no-store' })).text();
+      const m = t.match(/APP_VERSION = '([^']+)'/);
+      if (m && m[1] !== APP_VERSION) { S.updateReady = m[1]; tryReload(); }
+    } catch (e) { }
+  };
+  setInterval(check, 5 * 60000); setInterval(tryReload, 20000);
+}
+function tryReload() {
+  if (!S.updateReady) return;
+  const idle = (S.view === 'kiosk' && !K.panel && !K.cand) || (S.view === 'mobile' && !M.busy && !$('.modal')) || ['login', 'setup', 'message', 'noaccess'].includes(S.view);
+  if (idle) { location.reload(); return; }
+  if (S.view === 'admin' && !$('#upd-bar')) {
+    const d = document.createElement('div'); d.id = 'upd-bar';
+    d.style.cssText = 'background:#dbeafe;color:#1e40af;padding:8px 18px;font-weight:600';
+    d.innerHTML = `A new version of FaceClock is ready. <button type="button" class="sm" style="margin-left:8px">Reload now</button>`;
+    d.querySelector('button').onclick = () => location.reload();
+    const tb = $('.topbar'); if (tb) tb.after(d);
+  }
+}
+async function checkSchema() {
+  const r = await db().rpc('fc_schema_version');
+  const v = r.error ? 0 : r.data;
+  if (v >= SCHEMA_VERSION || $('#db-bar')) return;
+  const d = document.createElement('div'); d.id = 'db-bar';
+  d.style.cssText = 'background:#fef3c7;color:#92400e;padding:10px 18px;font-weight:600';
+  d.innerHTML = `Database update needed: tap <button type="button" class="sm warn">Copy database script</button>, then paste it in Supabase → SQL Editor and press Run. Some features won't work until then.`;
+  d.querySelector('button').onclick = () => copyText($('#setup-sql').textContent.trim());
+  const tb = $('.topbar'); if (tb) tb.after(d);
+}
+
 /* ===================== admin ===================== */
-const TABS = [['time', 'Timesheets'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['access', 'Access'], ['settings', 'Settings']];
+const TABS = [['time', 'Timesheets'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['access', 'Access'], ['settings', 'Settings']];
 const A = { tab: 'time', idleT: null };
 function db() { return S.admin.db; }
 
@@ -1051,7 +1867,8 @@ function renderAdmin(tab) {
   if (temp) $('#ad-back').onclick = backToClock;
   else { $('#ad-out').onclick = signOutDevice; $('#ad-kiosk').onclick = chooseKioskSite; }
   armIdle();
-  ({ time: tabTime, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
+  refreshLeaveBadge(); checkSchema(); tryReload();
+  ({ time: tabTime, leave: tabLeave, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
 }
 function armIdle() {
   clearTimeout(A.idleT);
@@ -1127,23 +1944,26 @@ async function tabTime() {
   let ts;
   try {
     A.punches = await loadPunches(A.from, A.to);
+    A.leave = await leaveHours(A.from, A.to);
     ts = sheet();
   } catch (e) { $('#t-out').innerHTML = `<div class="err">${esc(errMsg(e))}</div>`; return; }
   if (st.savePhotos && !A.purged) { A.purged = true; db().rpc('purge_old_photos', { p_days: st.photoDays }).then(() => { }, () => { }); }
   const siteCols = S.data.sites.filter(s => ts.some(t => t.sites[s.id]));
+  if (ts.some(t => t.sites.none)) siteCols.push({ id: 'none', name: 'Phone / no site' });
   $('#t-out').classList.remove('muted');
   $('#t-out').innerHTML = !ts.length ? '<p class="muted">No employees yet. Add them in the Employees tab.</p>' : `<table>
-    <tr><th>Employee</th><th class="num">Regular</th><th class="num">Overtime</th><th class="num">Total</th><th class="num">Est. gross</th>${siteCols.map(s => `<th class="num hide-sm">${esc(s.name)}</th>`).join('')}<th>Flags</th></tr>
+    <tr><th>Employee</th><th class="num">Regular</th><th class="num">Overtime</th><th class="num">Total</th><th class="num">Sick</th><th class="num">Other time off</th>${siteCols.map(s => `<th class="num hide-sm">${esc(s.name)}</th>`).join('')}<th>Flags</th></tr>
     ${ts.map(t => `<tr class="click" data-emp="${t.emp.id}"><td><b>${esc(t.emp.name)}</b>${t.emp.active ? '' : ' <span class="pill">inactive</span>'}</td>
-      <td class="num">${hrs(t.regMin)}</td><td class="num">${t.otMin ? '<b>' + hrs(t.otMin) + '</b>' : '0.00'}</td><td class="num">${hrs(t.workMin)}</td><td class="num">${money(t.gross)}</td>
+      <td class="num">${hrs(t.regMin)}</td><td class="num">${t.otMin ? '<b>' + hrs(t.otMin) + '</b>' : '0.00'}</td><td class="num">${hrs(t.workMin)}</td><td class="num">${lv(t, 'sick')}</td><td class="num">${lv(t, 'other')}</td>
       ${siteCols.map(s => `<td class="num hide-sm">${t.sites[s.id] ? hrs(t.sites[s.id]) : ''}</td>`).join('')}
       <td>${t.issues ? `<span class="pill warn">${t.issues} to fix</span>` : ''}${t.shifts.some(s => s.open) ? ' <span class="pill ok">on the clock</span>' : ''}</td></tr>`).join('')}
-    <tr><td><b>Total</b></td><td class="num"><b>${hrs(sum(ts, 'regMin'))}</b></td><td class="num"><b>${hrs(sum(ts, 'otMin'))}</b></td><td class="num"><b>${hrs(sum(ts, 'workMin'))}</b></td><td class="num"><b>${money(sum(ts, 'gross'))}</b></td>${siteCols.map(s => `<td class="num hide-sm"><b>${hrs(ts.reduce((a, t) => a + (t.sites[s.id] || 0), 0))}</b></td>`).join('')}<td></td></tr>
-  </table><p class="small muted">Click a person to see their days and punches, fix mistakes, or add missed punches. Overtime is weekly, over ${st.otWeekly} hours at ${st.otMultiplier}×. Shifts count on the day they started.${A.site ? ' Showing only shifts that started at ' + esc(siteName(A.site)) + '.' : ''}</p>`;
+    <tr><td><b>Total</b></td><td class="num"><b>${hrs(sum(ts, 'regMin'))}</b></td><td class="num"><b>${hrs(sum(ts, 'otMin'))}</b></td><td class="num"><b>${hrs(sum(ts, 'workMin'))}</b></td><td class="num"><b>${ts.reduce((a, t) => a + ((A.leave[t.emp.id] || {}).sick || 0), 0).toFixed(2)}</b></td><td class="num"><b>${ts.reduce((a, t) => a + ((A.leave[t.emp.id] || {}).other || 0), 0).toFixed(2)}</b></td>${siteCols.map(s => `<td class="num hide-sm"><b>${hrs(ts.reduce((a, t) => a + (t.sites[s.id] || 0), 0))}</b></td>`).join('')}<td></td></tr>
+  </table><p class="small muted">Click a person to see their days and punches, fix mistakes, or add missed punches. Overtime is weekly, over ${st.otWeekly} hours.${st.autoLunch ? ` A ${st.autoLunchMinutes}-minute lunch is taken out on days over ${st.autoLunchAfterHours} hours.` : ''} Shifts count on the day they started.${A.site ? ' Showing only shifts that started at ' + esc(siteName(A.site)) + '.' : ''}</p>`;
   $$('[data-emp]').forEach(r => r.onclick = () => openEmpSheet(r.dataset.emp));
   $('#t-csv1').onclick = () => exportSummary(ts, siteCols);
   $('#t-csv2').onclick = () => exportShifts(ts);
 }
+function lv(t, k) { const v = ((A.leave || {})[t.emp.id] || {})[k] || 0; return v ? v.toFixed(2) : ''; }
 function sum(a, k) { return a.reduce((x, t) => x + t[k], 0); }
 async function loadPunches(fromYmd, toYmd) {
   const st = settings();
@@ -1163,13 +1983,13 @@ function sheet() {
   return ts;
 }
 function exportSummary(ts, siteCols) {
-  const rows = [['Employee', 'Employee code', 'Pay rate', 'Regular hours', 'Overtime hours', 'Total hours', 'Estimated gross', ...S.data.sites.map(s => 'Hours at ' + s.name), 'Issues', 'From', 'To']];
-  for (const t of ts) rows.push([t.emp.name, t.emp.emp_code || '', t.emp.pay_rate, hrs(t.regMin), hrs(t.otMin), hrs(t.workMin), (Math.round(t.gross * 100) / 100).toFixed(2), ...S.data.sites.map(s => hrs(t.sites[s.id] || 0)), t.issues, A.from, A.to]);
+  const rows = [['Employee', 'Employee code', 'Regular hours', 'Overtime hours', 'Total hours', 'Sick hours', 'Other time off hours', ...S.data.sites.map(s => 'Hours at ' + s.name), 'Hours by phone / no site', 'Issues', 'From', 'To']];
+  for (const t of ts) rows.push([t.emp.name, t.emp.emp_code || '', hrs(t.regMin), hrs(t.otMin), hrs(t.workMin), lv(t, 'sick') || '0.00', lv(t, 'other') || '0.00', ...S.data.sites.map(s => hrs(t.sites[s.id] || 0)), hrs(t.sites.none || 0), t.issues, A.from, A.to]);
   download(`faceclock-summary-${A.from}-to-${A.to}.csv`, csv(rows));
 }
 function exportShifts(ts) {
-  const rows = [['Employee', 'Employee code', 'Date', 'Clock in', 'Clock out', 'Break minutes', 'Hours', 'Regular', 'Overtime', 'Site', 'Job', 'Issues']];
-  for (const t of ts) for (const s of t.shifts) rows.push([t.emp.name, t.emp.emp_code || '', ymd(s.in), new Date(s.in).toLocaleString(), s.out ? new Date(s.out).toLocaleString() : '', Math.round(s.breakMin), hrs(s.workMin), hrs(s.regMin), hrs(s.otMin), siteName(s.site), jobLabel(s.job), s.issues.join('; ')]);
+  const rows = [['Employee', 'Employee code', 'Date', 'Clock in', 'Clock out', 'Break minutes', 'Auto lunch minutes', 'Hours', 'Regular', 'Overtime', 'Site', 'Job', 'Issues']];
+  for (const t of ts) for (const s of t.shifts) rows.push([t.emp.name, t.emp.emp_code || '', ymd(s.in), new Date(s.in).toLocaleString(), s.out ? new Date(s.out).toLocaleString() : '', Math.round(s.breakMin), Math.round(s.lunchMin || 0), hrs(s.workMin), hrs(s.regMin), hrs(s.otMin), siteName(s.site), jobLabel(s.job), s.issues.join('; ')]);
   download(`faceclock-shifts-${A.from}-to-${A.to}.csv`, csv(rows));
 }
 
@@ -1178,14 +1998,14 @@ async function openEmpSheet(empId) {
   if (!t) return;
   const days = Object.keys(t.days).sort();
   const m = openModal(`${modalHead(emp.name + ' · ' + fmtDate(parseYmd(A.from)) + ' to ' + fmtDate(parseYmd(A.to)))}
-    <div class="row" style="gap:18px;margin-bottom:8px"><div><div class="muted small">Regular</div><b>${hrs(t.regMin)} h</b></div><div><div class="muted small">Overtime</div><b>${hrs(t.otMin)} h</b></div><div><div class="muted small">Total</div><b>${hrs(t.workMin)} h</b></div><div><div class="muted small">Est. gross</div><b>${money(t.gross)}</b></div><span class="grow"></span><button type="button" id="es-add">+ Add missed punch</button></div>
+    <div class="row" style="gap:18px;margin-bottom:8px"><div><div class="muted small">Regular</div><b>${hrs(t.regMin)} h</b></div><div><div class="muted small">Overtime</div><b>${hrs(t.otMin)} h</b></div><div><div class="muted small">Total</div><b>${hrs(t.workMin)} h</b></div><span class="grow"></span><button type="button" id="es-add">+ Add missed punch</button></div>
     <div class="row" style="align-items:flex-start;gap:24px">
       <div class="grow"><h3>Days</h3><table><tr><th>Date</th><th class="num">Hours</th></tr>${days.map(d => `<tr><td>${fmtDate(parseYmd(d))}</td><td class="num">${hrs(t.days[d])}</td></tr>`).join('') || '<tr><td class="muted">No shifts</td></tr>'}</table></div>
       <div class="grow"><h3>Jobs</h3><table><tr><th>Job</th><th class="num">Hours</th></tr>${Object.keys(t.jobs).map(j => `<tr><td>${j === 'none' ? '<span class="muted">No job</span>' : esc(jobLabel(j))}</td><td class="num">${hrs(t.jobs[j])}</td></tr>`).join('') || '<tr><td class="muted">—</td></tr>'}</table></div>
     </div>
     <h3>Shifts and punches</h3><div class="tablewrap"><table><tr><th>Punch</th><th>Time</th><th>Site</th><th>How</th><th>Job</th><th>Note</th><th>Photo</th><th></th></tr>
-    ${t.shifts.map(s => `<tr style="background:#f8fafc"><td colspan="8"><b>${fmtDate(s.in)}</b> · ${hrs(s.workMin)} h${s.breakMin ? ` · ${Math.round(s.breakMin)} min break` : ''}${s.otMin ? ` · <b>${hrs(s.otMin)} OT</b>` : ''} ${s.issues.map(i => `<span class="pill ${i === 'Still clocked in' ? 'ok' : 'warn'}">${esc(i)}</span>`).join(' ')}</td></tr>
-      ${s.punches.map(p => `<tr><td>${KIND_LABEL[p.kind]}</td><td>${fmtTime(p.ts)}${ymd(p.ts) !== ymd(s.in) ? ' <span class="small muted">' + fmtDate(p.ts) + '</span>' : ''}</td><td>${esc(siteName(p.site_id))}</td><td>${p.method}${p.lat != null ? ` <a class="small" href="https://maps.google.com/?q=${p.lat},${p.lng}" target="_blank" rel="noopener">map</a>` : ''}</td><td class="small">${esc(jobLabel(p.job_id))}</td><td class="small">${esc(p.note || '')}</td><td data-photo="${p.id}"></td>
+    ${t.shifts.map(s => `<tr style="background:#f8fafc"><td colspan="8"><b>${fmtDate(s.in)}</b> · ${hrs(s.workMin)} h${s.breakMin ? ` · ${Math.round(s.breakMin)} min break` : ''}${s.lunchMin ? ` · <span class="pill blue">${Math.round(s.lunchMin)} min auto lunch</span>` : ''}${s.otMin ? ` · <b>${hrs(s.otMin)} OT</b>` : ''} ${s.issues.map(i => `<span class="pill ${i === 'Still clocked in' ? 'ok' : 'warn'}">${esc(i)}</span>`).join(' ')}</td></tr>
+      ${s.punches.map(p => `<tr><td>${KIND_LABEL[p.kind]}</td><td>${fmtTime(p.ts)}${ymd(p.ts) !== ymd(s.in) ? ' <span class="small muted">' + fmtDate(p.ts) + '</span>' : ''}</td><td>${p.method === 'mobile' ? 'Phone' : esc(siteName(p.site_id))}</td><td>${p.method}${p.lat != null ? ` <a class="small" href="https://maps.google.com/?q=${p.lat},${p.lng}" target="_blank" rel="noopener">map</a>` : ''}</td><td class="small">${esc(jobLabel(p.job_id))}</td><td class="small">${esc(p.note || '')}</td><td data-photo="${p.id}"></td>
         <td><button type="button" class="ghost sm" data-edit="${p.id}">Edit</button><button type="button" class="ghost sm" style="color:var(--bad)" data-del="${p.id}">Delete</button></td></tr>`).join('')}`).join('') || '<tr><td colspan="8" class="muted">No punches in this range</td></tr>'}
     </table></div>`, { wide: true });
   const all = new Map(A.punches.map(p => [p.id, p]));
@@ -1232,15 +2052,18 @@ function punchForm(p, emp, done) {
 /* ---------- employees ---------- */
 function tabEmployees() {
   const list = S.data.employees;
-  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Employees</h2><button type="button" id="e-add">+ Add employee</button></div>
-    <div class="tablewrap"><table style="margin-top:10px"><tr><th>Name</th><th class="hide-sm">Code</th><th class="num">Rate</th><th>Face</th><th>PIN</th><th>Status</th><th></th></tr>
-    ${list.map(e => `<tr><td><b>${esc(e.name)}</b></td><td class="hide-sm">${esc(e.emp_code || '')}</td><td class="num">${money(e.pay_rate)}</td>
-      <td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Enrolled</span>' : '<span class="pill">Not enrolled</span>'}</td>
+  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Employees</h2><button type="button" class="sec" id="e-imp">Import from file</button><button type="button" id="e-add">+ Add employee</button></div>
+    <p class="muted small">Employees with a PIN can set up their own face at any site iPad. The first time they use their PIN, the iPad asks them to sign the consent and scans their face.</p>
+    <div class="tablewrap"><table style="margin-top:10px"><tr><th>Name</th><th class="hide-sm">Employee #</th><th>Face</th><th>PIN</th><th>Status</th><th></th></tr>
+    ${list.map(e => `<tr><td><b>${esc(e.name)}</b></td><td class="hide-sm">${esc(e.emp_code || '')}</td>
+      <td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Enrolled</span>' : '<span class="pill">Not enrolled</span>'}${e.face_consent_at ? ` <button type="button" class="ghost sm" data-consent="${e.id}">Consent</button>` : ''}</td>
       <td>${e.has_pin ? '<span class="pill blue">Set</span>' : '<span class="muted small">none</span>'}</td>
       <td>${e.active ? 'Active' : '<span class="muted">Inactive</span>'}</td>
       <td style="white-space:nowrap"><button type="button" class="sm" data-enroll="${e.id}">${e.face_descriptors && e.face_descriptors.length ? 'Re-enroll' : 'Enroll face'}</button> <button type="button" class="sm sec" data-edit="${e.id}">Edit</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted">No employees yet.</td></tr>'}
     </table></div></div>`;
   $('#e-add').onclick = () => empForm(null);
+  $('#e-imp').onclick = importEmployees;
+  $$('[data-consent]').forEach(b => b.onclick = () => showConsents(empById(b.dataset.consent)));
   $$('[data-edit]').forEach(b => b.onclick = () => empForm(empById(b.dataset.edit)));
   $$('[data-enroll]').forEach(b => b.onclick = () => enrollFace(empById(b.dataset.enroll)));
 }
@@ -1249,8 +2072,8 @@ function empForm(e) {
   const isNew = !e;
   const m = openModal(`${modalHead(isNew ? 'Add employee' : 'Edit ' + e.name)}
     <label>Full name</label><input id="ef-n" value="${esc(e ? e.name : '')}">
-    <div class="row"><div class="grow"><label>Employee code (optional, for payroll)</label><input id="ef-c" value="${esc(e ? e.emp_code || '' : '')}"></div>
-    <div class="grow"><label>Hourly pay rate</label><input id="ef-r" type="number" step="0.01" min="0" inputmode="decimal" value="${e ? e.pay_rate : ''}"></div></div>
+    <div class="row"><div class="grow"><label>Employee # (optional, matches Foundation)</label><input id="ef-c" value="${esc(e ? e.emp_code || '' : '')}"></div>
+</div>
     <label>PIN for clocking in without face (4–6 digits${e && e.has_pin ? ', leave empty to keep the current one' : ', optional'})</label><input id="ef-p" inputmode="numeric" maxlength="6" autocomplete="off">
     ${e && e.has_pin ? '<label class="chk"><input type="checkbox" id="ef-pclear"> Remove PIN</label>' : ''}
     ${e ? `<label class="chk"><input type="checkbox" id="ef-a" ${e.active ? 'checked' : ''}> Active (can clock in)</label>` : ''}
@@ -1261,14 +2084,16 @@ function empForm(e) {
     const name = $('#ef-n', m.el).value.trim(); const pin = $('#ef-p', m.el).value.trim();
     if (!name) return err('Enter a name.');
     if (pin && !/^\d{4,6}$/.test(pin)) return err('PIN must be 4 to 6 digits.');
-    const row = { name, emp_code: $('#ef-c', m.el).value.trim() || null, pay_rate: Number($('#ef-r', m.el).value) || 0 };
+    const row = { name, emp_code: $('#ef-c', m.el).value.trim() || null };
     if (e) row.active = $('#ef-a', m.el).checked;
+    const erasing = e && e.active && !row.active && e.face_descriptors && e.face_descriptors.length;
+    if (erasing) { row.face_descriptors = []; row.face_consent_at = null; }
     const r = isNew ? await db().from('employees').insert(row).select('id').single() : await db().from('employees').update(row).eq('id', e.id).select('id').single();
     if (r.error) return err(errMsg(r.error));
     const id = r.data.id;
     if (pin) { const p = await db().rpc('set_pin', { p_employee: id, p_pin: pin }); if (p.error) { await refreshData(); tabEmployees(); m.close(); const m2 = empForm(empById(id)); $('#ef-err', m2.el).textContent = 'Saved, but the PIN was not set: ' + errMsg(p.error); return; } }
     else if (e && $('#ef-pclear', m.el) && $('#ef-pclear', m.el).checked) await db().rpc('set_pin', { p_employee: id, p_pin: '' });
-    await refreshData(); m.close(); tabEmployees(); toast('Saved', 'ok');
+    await refreshData(); m.close(); tabEmployees(); toast(erasing ? 'Saved. Face data erased because they are inactive.' : 'Saved', 'ok', 4000);
     if (isNew && await confirmBox('Enroll face now?', `Enroll ${name}'s face now, using this device's camera?`, 'Enroll now')) enrollFace(empById(id));
   };
   if (e) {
@@ -1287,13 +2112,12 @@ function empForm(e) {
   return m;
 }
 
-const ENROLL_PROMPTS = ['Look straight at the camera', 'Turn your head slightly left', 'Turn your head slightly right', 'Tilt your chin up a little', 'Tilt your chin down a little', 'Look straight again'];
 function enrollFace(emp) {
-  let stream = null, running = false, samples = [];
+  let stream = null, running = false, samples = [], consent = null;
   const m = openModal(`${modalHead('Enroll face · ' + emp.name)}
-    <div id="en-consent"><p class="muted small">Face data is biometric information. Several states (for example Illinois, Texas and Washington) require written notice and consent before you collect it, and a written policy on how long you keep it.</p>
-      <label class="chk"><input type="checkbox" id="en-ok"> ${esc(emp.name)} has been told how their face data is used and has signed a written consent.</label>
-      <div class="row" style="margin-top:12px"><button type="button" id="en-start" disabled>Start camera</button></div></div>
+    <div id="en-consent">${consentFormHTML(emp, 'Hand the device to ' + esc(emp.name) + '. They read the notice, type their name and sign with a finger. The signed copy is saved, and you can print it from the Employees tab.')}
+      <div class="err" id="en-cerr"></div>
+      <div class="row" style="margin-top:12px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" class="ok" id="en-start">Signed · Start camera</button></div></div>
     <div id="en-cam" class="hidden"><div style="position:relative;border-radius:14px;overflow:hidden;background:#000;aspect-ratio:4/3"><video id="en-v" playsinline muted style="width:100%;height:100%;object-fit:cover;transform:scaleX(-1)"></video>
       <div id="en-msg" style="position:absolute;left:0;right:0;bottom:0;padding:12px;color:#fff;font-weight:600;text-align:center;font-size:20px;background:linear-gradient(transparent,rgba(0,0,0,.7))">Starting…</div></div>
       <div class="row" style="margin-top:8px"><div class="grow"><div style="height:8px;background:#e2e8f0;border-radius:4px"><div id="en-bar" style="height:8px;width:0;background:var(--ok);border-radius:4px;transition:width .3s"></div></div></div><span id="en-n" class="small muted">0 / 6</span></div>
@@ -1301,8 +2125,9 @@ function enrollFace(emp) {
       <div class="row" style="margin-top:12px;justify-content:flex-end"><button type="button" class="sec" id="en-retry" disabled>Start over</button><button type="button" id="en-save" disabled>Save</button></div></div>`,
     { sticky: true, onClose: () => { running = false; stopStream(stream); } });
   const el = m.el; const msg = t => $('#en-msg', el).textContent = t;
-  $('#en-ok', el).onchange = ev => $('#en-start', el).disabled = !ev.target.checked;
+  const getConsent = wireConsent(el, $('#en-cerr', el));
   $('#en-start', el).onclick = async () => {
+    consent = getConsent(); if (!consent) return;
     $('#en-consent', el).classList.add('hidden'); $('#en-cam', el).classList.remove('hidden');
     try { stream = await startCamera($('#en-v', el)); } catch (e) { $('#en-err', el).textContent = 'Camera: ' + errMsg(e); return; }
     msg('Loading face recognition…');
@@ -1310,29 +2135,22 @@ function enrollFace(emp) {
     capture();
   };
   async function capture() {
-    samples = []; running = true; update();
+    running = true; update(0);
     $('#en-save', el).disabled = true; $('#en-retry', el).disabled = true; $('#en-warn', el).innerHTML = '';
-    const v = $('#en-v', el); let lastAt = 0;
-    while (running && samples.length < 6) {
-      msg(ENROLL_PROMPTS[samples.length]);
-      if (Date.now() - lastAt < 900) { await new Promise(r => setTimeout(r, 150)); continue; }
-      let d = null; try { d = v.readyState >= 2 ? await Face.detect(v, 416) : null; } catch (e) { }
-      if (!running) return;
-      if (d && d.detection.score > 0.6) { samples.push(Array.from(d.descriptor, x => Math.round(x * 1e5) / 1e5)); lastAt = Date.now(); update(); }
-      else await new Promise(r => setTimeout(r, 150));
-    }
+    samples = await captureSamples($('#en-v', el), () => running, msg, update);
     if (!running) return;
     msg('Done ✓'); $('#en-retry', el).disabled = false; $('#en-save', el).disabled = false;
-    // similarity warning
     let worst = null;
     for (const s of samples) { const b = bestMatch(s, emp.id); if (b && (!worst || b.dist < worst.dist)) worst = b; }
-    const st = settings();
-    if (worst && worst.dist < st.matchThreshold) $('#en-warn', el).innerHTML = `<p class="pill warn" style="display:block;margin-top:10px;white-space:normal">This face looks very similar to <b>${esc(worst.emp.name)}</b>. They could be mixed up. Consider making matching stricter in Settings, or have one of them use a PIN.</p>`;
+    if (worst && worst.dist < settings().matchThreshold) $('#en-warn', el).innerHTML = `<p class="pill warn" style="display:block;margin-top:10px;white-space:normal">This face looks very similar to <b>${esc(worst.emp.name)}</b>. They could be mixed up. Consider making matching stricter in Settings, or have one of them use a PIN.</p>`;
   }
-  function update() { $('#en-n', el).textContent = `${samples.length} / 6`; $('#en-bar', el).style.width = (samples.length / 6 * 100) + '%'; }
+  function update(n) { $('#en-n', el).textContent = `${n} / 6`; $('#en-bar', el).style.width = (n / 6 * 100) + '%'; }
   $('#en-retry', el).onclick = capture;
   $('#en-save', el).onclick = async () => {
     $('#en-save', el).disabled = true;
+    const site = (S.admin && S.admin.returnSite) || null;
+    const c = await db().from('employee_consents').insert({ employee_id: emp.id, ...consent, site_id: site, method: 'manager' });
+    if (c.error) { $('#en-err', el).textContent = errMsg(c.error); $('#en-save', el).disabled = false; return; }
     const r = await db().from('employees').update({ face_descriptors: samples, face_consent_at: new Date().toISOString() }).eq('id', emp.id);
     if (r.error) { $('#en-err', el).textContent = errMsg(r.error); $('#en-save', el).disabled = false; return; }
     await refreshData(); m.close(); if (A.tab === 'emp' && S.view === 'admin') tabEmployees(); toast(emp.name + ' enrolled', 'ok');
@@ -1340,21 +2158,39 @@ function enrollFace(emp) {
 }
 
 /* ---------- sites + jobs ---------- */
-function tabSites() { simpleList('sites', 'Sites', [['name', 'Site name']], 'Each iPad belongs to one site. Every punch records the site it was made at.'); }
+function tabSites() { simpleList('sites', 'Sites', [['name', 'Site name']], 'Each iPad belongs to one site. Every punch records the site it was made at. Lock a site to its location so its iPad only works at that address (turn on "Require location" in Settings).'); }
 function tabJobs() { simpleList('jobs', 'Jobs', [['code', 'Job / cost code'], ['name', 'Description']], 'Optional. If you add jobs, employees pick one when they clock in, and timesheets show hours per job.'); }
 function simpleList(table, title, fields, help) {
   const rows = S.data[table];
   $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">${title}</h2><button type="button" id="sl-add">+ Add</button></div>
     <p class="muted small">${help}</p><table><tr>${fields.map(f => `<th>${f[1]}</th>`).join('')}<th>Status</th><th></th></tr>
-    ${rows.map(r => `<tr>${fields.map(f => `<td>${esc(r[f[0]])}</td>`).join('')}<td>${r.active ? 'Active' : '<span class="muted">Inactive</span>'}</td><td><button type="button" class="sm sec" data-id="${r.id}">Edit</button></td></tr>`).join('') || `<tr><td colspan="${fields.length + 2}" class="muted">None yet.</td></tr>`}</table></div>`;
+    ${rows.map(r => `<tr>${fields.map(f => `<td>${esc(r[f[0]])}</td>`).join('')}<td>${r.active ? 'Active' : '<span class="muted">Inactive</span>'}${table === 'sites' && r.lat != null ? ` <span class="pill blue">Location locked · ${Math.round((r.radius_m || 300) * 3.28)} ft</span>` : ''}</td><td><button type="button" class="sm sec" data-id="${r.id}">Edit</button></td></tr>`).join('') || `<tr><td colspan="${fields.length + 2}" class="muted">None yet.</td></tr>`}</table></div>`;
   const form = r => {
     const m = openModal(`${modalHead((r ? 'Edit ' : 'Add ') + title.toLowerCase().replace(/s$/, ''))}${fields.map(f => `<label>${f[1]}</label><input data-f="${f[0]}" value="${esc(r ? r[f[0]] : '')}">`).join('')}
+      ${table === 'sites' ? `<h3>Location lock (optional)</h3><p class="muted small">Stand at the job site with this device and tap the button, or type the coordinates from Google Maps. Leave empty to allow clock-ins anywhere.</p>
+        <div class="row"><div class="grow"><label>Latitude</label><input id="sl-lat" inputmode="decimal" value="${r && r.lat != null ? r.lat : ''}"></div><div class="grow"><label>Longitude</label><input id="sl-lng" inputmode="decimal" value="${r && r.lng != null ? r.lng : ''}"></div>
+        <div><label>Allowed distance (feet)</label><input id="sl-rad" type="number" min="150" step="50" value="${Math.round(((r && r.radius_m) || 300) * 3.28)}" style="width:120px"></div></div>
+        <div class="row" style="margin-top:8px"><button type="button" class="sec sm" id="sl-here">Use this device's location</button><button type="button" class="ghost sm" id="sl-unlock">Remove lock</button><span class="small muted" id="sl-geo"></span></div>` : ''}
       ${r ? `<label class="chk"><input type="checkbox" id="sl-a" ${r.active ? 'checked' : ''}> Active</label>` : ''}<div class="err" id="sl-err"></div>
       <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="sl-go">Save</button></div>`);
+    if (table === 'sites') {
+      $('#sl-here', m.el).onclick = async () => {
+        $('#sl-geo', m.el).textContent = 'Getting location…';
+        try { const p = await getPosition(); $('#sl-lat', m.el).value = p.lat.toFixed(6); $('#sl-lng', m.el).value = p.lng.toFixed(6); $('#sl-geo', m.el).textContent = `Got it (accurate to about ${Math.round(p.acc * 3.28)} ft)`; }
+        catch (e) { $('#sl-geo', m.el).textContent = errMsg(e); }
+      };
+      $('#sl-unlock', m.el).onclick = () => { $('#sl-lat', m.el).value = ''; $('#sl-lng', m.el).value = ''; };
+    }
     $('#sl-go', m.el).onclick = async () => {
       const row = {}; $$('[data-f]', m.el).forEach(i => row[i.dataset.f] = i.value.trim());
       if (!row[fields[0][0]]) return $('#sl-err', m.el).textContent = fields[0][1] + ' is required.';
       if (r) row.active = $('#sl-a', m.el).checked;
+      if (table === 'sites') {
+        const la = $('#sl-lat', m.el).value.trim(), ln = $('#sl-lng', m.el).value.trim();
+        if ((la === '') !== (ln === '') || (la && (!isFinite(+la) || !isFinite(+ln) || Math.abs(+la) > 90 || Math.abs(+ln) > 180))) return $('#sl-err', m.el).textContent = 'Enter both latitude and longitude, or leave both empty.';
+        row.lat = la ? +la : null; row.lng = ln ? +ln : null;
+        row.radius_m = Math.max(45, Math.round((Number($('#sl-rad', m.el).value) || 1000) / 3.28));
+      }
       const q = r ? db().from(table).update(row).eq('id', r.id) : db().from(table).insert(row);
       const { error } = await q; if (error) return $('#sl-err', m.el).textContent = errMsg(error);
       await refreshData(); m.close(); simpleList(table, title, fields, help); toast('Saved', 'ok');
@@ -1367,15 +2203,22 @@ function simpleList(table, title, fields, help) {
 /* ---------- access ---------- */
 async function tabAccess() {
   $('#page').innerHTML = `<div class="card"><h2>Site iPads and admins</h2>
-    <p class="muted small">To add a login: first create it in <b>Supabase → Authentication → Users → Add user</b> (tick <b>Auto Confirm User</b>), for example <i>north-ipad@yourcompany.com</i>. Then give it access here. A site iPad login can only clock people in and out at its site. An admin can see and change everything.</p>
+    <p class="muted small">To add a login: first create it in <b>Supabase → Authentication → Users → Add user</b> (tick <b>Auto Confirm User</b>), for example <i>north-ipad@yourcompany.com</i>. Then give it access here. A site iPad login can only clock people in and out at its site. A phone clock-in login belongs to one employee (for example a service tech) and can only clock that person in and out, with their face and location checked. An admin can see and change everything.</p>
     <div class="row" style="align-items:flex-end"><div class="grow"><label>Login email</label><input id="ac-e" type="email" autocapitalize="off" autocorrect="off"></div>
-      <div><label>Access</label><select id="ac-r"><option value="site">Site iPad</option><option value="admin">Admin</option></select></div>
-      <div><label>Site</label><select id="ac-s"><option value="">Choose site…</option>${S.data.sites.filter(s => s.active).map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></div>
+      <div><label>Access</label><select id="ac-r"><option value="site">Site iPad</option><option value="mobile">Phone clock-in (one employee)</option><option value="admin">Admin</option></select></div>
+      <div id="ac-emp-w" class="hidden"><label>Employee</label><select id="ac-emp"><option value="">Choose employee…</option>${S.data.employees.filter(e => e.active).map(e => `<option value="${e.id}">${esc(e.name)}</option>`).join('')}</select></div>
+      <div id="ac-s-w"><label>Site</label><select id="ac-s"><option value="">Choose site…</option>${S.data.sites.filter(s => s.active).map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select></div>
       <button type="button" id="ac-go">Give access</button></div><div class="err" id="ac-err"></div>
     <div id="ac-list" style="margin-top:16px" class="muted">Loading…</div></div>`;
-  $('#ac-r').onchange = () => $('#ac-s').disabled = $('#ac-r').value === 'admin';
+  $('#ac-r').onchange = () => { const r = $('#ac-r').value; $('#ac-s-w').classList.toggle('hidden', r !== 'site'); $('#ac-emp-w').classList.toggle('hidden', r !== 'mobile'); };
   $('#ac-go').onclick = async () => {
     const role = $('#ac-r').value;
+    if (role === 'mobile') {
+      if (!$('#ac-emp').value) return $('#ac-err').textContent = 'Choose the employee who will use this phone login.';
+      const x = await db().rpc('grant_mobile', { p_email: $('#ac-e').value.trim(), p_employee: $('#ac-emp').value });
+      if (x.error) return $('#ac-err').textContent = errMsg(x.error);
+      toast('Phone clock-in set up', 'ok'); return tabAccess();
+    }
     if (role === 'site' && !$('#ac-s').value) return $('#ac-err').textContent = S.data.sites.length ? 'Choose the site this iPad is at.' : 'Add a site first (Sites tab).';
     const r = await db().rpc('grant_access', { p_email: $('#ac-e').value.trim(), p_role: role, p_site: role === 'site' ? $('#ac-s').value : null });
     if (r.error) return $('#ac-err').textContent = errMsg(r.error);
@@ -1384,7 +2227,7 @@ async function tabAccess() {
   const r = await db().from('app_users').select('*').order('role').order('email');
   if (r.error) return $('#ac-list').innerHTML = `<div class="err">${esc(errMsg(r.error))}</div>`;
   $('#ac-list').classList.remove('muted');
-  $('#ac-list').innerHTML = `<table><tr><th>Login</th><th>Access</th><th>Site</th><th></th></tr>${r.data.map(u => `<tr><td>${esc(u.email)}</td><td>${u.role === 'admin' ? '<span class="pill blue">Admin</span>' : 'Site iPad'}</td><td>${u.role === 'site' ? esc(siteName(u.site_id)) : ''}</td>
+  $('#ac-list').innerHTML = `<table><tr><th>Login</th><th>Access</th><th>Site / employee</th><th></th></tr>${r.data.map(u => `<tr><td>${esc(u.email)}</td><td>${u.role === 'admin' ? '<span class="pill blue">Admin</span>' : u.role === 'mobile' ? '<span class="pill warn">Phone clock-in</span>' : 'Site iPad'}</td><td>${u.role === 'site' ? esc(siteName(u.site_id)) : u.role === 'mobile' ? esc((empById(u.employee_id) || {}).name || '?') : ''}</td>
     <td>${u.email && S.admin.email && u.email.toLowerCase() === S.admin.email.toLowerCase() ? '<span class="small muted">you</span>' : `<button type="button" class="ghost sm" style="color:var(--bad)" data-rv="${u.user_id}" data-em="${esc(u.email)}">Remove</button>`}</td></tr>`).join('')}</table>`;
   $$('[data-rv]').forEach(b => b.onclick = async () => {
     if (!(await confirmBox('Remove access', `Remove access for ${b.dataset.em}? That device will stop working until access is given again.`, 'Remove', true))) return;
@@ -1397,11 +2240,11 @@ async function tabAccess() {
 function tabSettings() {
   const st = settings();
   const strict = [[0.42, 'Very strict'], [0.46, 'Strict'], [0.5, 'Normal (recommended)'], [0.55, 'Loose']];
-  $('#page').innerHTML = `<div class="card"><h2>Company and pay</h2>
+  $('#page').innerHTML = `<div class="card"><h2>Company and hours</h2>
     <label>Company name (shown on the clock)</label><input id="s-company" value="${esc(st.company)}">
     <div class="row"><div class="grow"><label>Weekly overtime after (hours)</label><input id="s-ot" type="number" min="0" step="0.5" value="${st.otWeekly}"></div>
-      <div class="grow"><label>Overtime pay multiplier</label><input id="s-mult" type="number" min="1" step="0.05" value="${st.otMultiplier}"></div>
-      <div class="grow"><label>Pay week starts on</label><select id="s-ws">${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].map((d, i) => `<option value="${i}" ${st.weekStart === i ? 'selected' : ''}>${d}</option>`).join('')}</select></div></div>
+      <div class="grow"><label>Week starts on</label><select id="s-ws">${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].map((d, i) => `<option value="${i}" ${st.weekStart === i ? 'selected' : ''}>${d}</option>`).join('')}</select></div></div>
+    <label class="chk" style="margin-top:12px"><input type="checkbox" id="s-lunch" ${st.autoLunch ? 'checked' : ''}> Automatic lunch: deduct <input id="s-lunchm" type="number" min="5" step="5" value="${st.autoLunchMinutes}" style="width:70px;margin:0 6px"> minutes on days worked over <input id="s-lunchh" type="number" min="1" step="0.5" value="${st.autoLunchAfterHours}" style="width:70px;margin:0 6px"> hours (breaks they clock count toward it)</label>
     <h3>Clock-in rules</h3>
     <div class="row"><div class="grow"><label>Face matching</label><select id="s-thr">${strict.map(([v, l]) => `<option value="${v}" ${Math.abs(st.matchThreshold - v) < 0.001 ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div class="grow"><label>Ignore the same person again for (seconds)</label><input id="s-cd" type="number" min="0" value="${st.cooldownSec}"></div>
@@ -1410,6 +2253,11 @@ function tabSettings() {
     <label class="chk"><input type="checkbox" id="s-photo" ${st.savePhotos ? 'checked' : ''}> Save a small photo with every punch</label>
     <div class="row"><label style="margin:0">Keep photos for</label><input id="s-pd" type="number" min="1" style="width:90px" value="${st.photoDays}"><span class="muted">days</span></div>
     <label class="chk"><input type="checkbox" id="s-gps" ${st.gps ? 'checked' : ''}> Record GPS location with punches</label>
+    <label class="chk"><input type="checkbox" id="s-reqloc" ${st.requireLocation ? 'checked' : ''}> Require location: block clock-ins when the iPad's Location Services are off, or when it's away from a site that has a location lock</label>
+    <h3>Face recognition consent</h3>
+    <p class="muted small">Employees sign this before their face is saved. Leave it empty to use the standard wording. Write {company} where your company name should go. Have your attorney review it for the states you work in.</p>
+    <textarea id="s-consent" rows="6" placeholder="(standard wording)">${esc(st.consentText || '')}</textarea>
+    <div class="row" style="margin-top:6px"><button type="button" class="ghost sm" id="s-consent-std">Show standard wording</button></div>
     <div class="err" id="s-err"></div>
     <div class="row" style="margin-top:14px"><button type="button" id="s-save">Save settings</button></div></div>
 
@@ -1421,6 +2269,7 @@ function tabSettings() {
     <div class="row"><button type="button" class="sec" id="s-backup">Download full backup (JSON)</button><button type="button" class="sec" id="s-purge">Delete old photos now</button><button type="button" class="sec" id="s-sql">Copy database setup script</button></div>
     <p class="muted small">All data lives in your Supabase database. Supabase also keeps daily backups on paid plans. FaceClock ${APP_VERSION}.</p></div>`;
   $('#s-copy').onclick = () => copyText(setupLink());
+  $('#s-consent-std').onclick = () => { $('#s-consent').value = DEFAULT_CONSENT; };
   $('#s-sql').onclick = () => copyText($('#setup-sql').textContent.trim());
   $('#s-purge').onclick = async () => { const r = await db().rpc('purge_old_photos', { p_days: settings().photoDays }); if (r.error) return toast(errMsg(r.error), 'bad'); toast(`Removed ${r.data} old photo(s)`, 'ok'); };
   $('#s-backup').onclick = async () => {
@@ -1431,7 +2280,7 @@ function tabSettings() {
   };
   $('#s-save').onclick = async () => {
     const n = (id, min) => { const v = Number($(id).value); return isFinite(v) && v >= min ? v : null; };
-    const data = { company: $('#s-company').value.trim(), otWeekly: n('#s-ot', 0), otMultiplier: n('#s-mult', 1), weekStart: Number($('#s-ws').value), matchThreshold: Number($('#s-thr').value), cooldownSec: n('#s-cd', 0), missedOutHours: n('#s-mo', 4), blinkCheck: $('#s-blink').checked, savePhotos: $('#s-photo').checked, photoDays: n('#s-pd', 1), gps: $('#s-gps').checked };
+    const data = { company: $('#s-company').value.trim(), otWeekly: n('#s-ot', 0), weekStart: Number($('#s-ws').value), matchThreshold: Number($('#s-thr').value), cooldownSec: n('#s-cd', 0), missedOutHours: n('#s-mo', 4), blinkCheck: $('#s-blink').checked, consentText: $('#s-consent').value.trim(), requireLocation: $('#s-reqloc').checked, autoLunch: $('#s-lunch').checked, autoLunchMinutes: n('#s-lunchm', 0), autoLunchAfterHours: n('#s-lunchh', 0), savePhotos: $('#s-photo').checked, photoDays: n('#s-pd', 1), gps: $('#s-gps').checked };
     if (Object.values(data).some(v => v === null)) return $('#s-err').textContent = 'Check the numbers: one of them is not valid.';
     const { error } = await db().from('settings').update({ data }).eq('id', 1);
     if (error) return $('#s-err').textContent = errMsg(error);

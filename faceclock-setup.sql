@@ -1,0 +1,494 @@
+-- =====================================================================
+-- FaceClock database setup (version 2)
+-- Paste this whole script into Supabase > SQL Editor and press Run.
+-- It is safe to run again later: it never deletes your data.
+-- =====================================================================
+
+create extension if not exists pgcrypto with schema extensions;
+
+-- ---------- Tables ----------------------------------------------------
+
+create table if not exists public.sites (
+  id          uuid primary key default gen_random_uuid(),
+  name        text not null,
+  active      boolean not null default true,
+  created_at  timestamptz not null default now()
+);
+
+create table if not exists public.jobs (
+  id          uuid primary key default gen_random_uuid(),
+  code        text not null,
+  name        text not null default '',
+  active      boolean not null default true,
+  created_at  timestamptz not null default now()
+);
+
+create table if not exists public.employees (
+  id                uuid primary key default gen_random_uuid(),
+  name              text not null,
+  emp_code          text,
+  pay_rate          numeric(10,2) not null default 0,
+  active            boolean not null default true,
+  face_descriptors  jsonb not null default '[]'::jsonb,
+  face_consent_at   timestamptz,
+  has_pin           boolean not null default false,
+  created_at        timestamptz not null default now()
+);
+
+-- PINs are stored hashed, in a table no app user can read directly.
+create table if not exists public.employee_pins (
+  employee_id  uuid primary key references public.employees(id) on delete cascade,
+  pin_hash     text not null
+);
+
+create table if not exists public.app_users (
+  user_id     uuid primary key references auth.users(id) on delete cascade,
+  email       text,
+  role        text not null check (role in ('admin','site')),
+  site_id     uuid references public.sites(id) on delete set null,
+  created_at  timestamptz not null default now()
+);
+
+create table if not exists public.punches (
+  id           uuid primary key default gen_random_uuid(),
+  client_id    text unique,
+  employee_id  uuid not null references public.employees(id) on delete cascade,
+  site_id      uuid references public.sites(id) on delete set null,
+  kind         text not null check (kind in ('in','out','break_start','break_end')),
+  ts           timestamptz not null,
+  method       text not null check (method in ('face','pin','admin')),
+  job_id       uuid references public.jobs(id) on delete set null,
+  photo        text,
+  lat          double precision,
+  lng          double precision,
+  note         text,
+  created_by   uuid default auth.uid(),
+  created_at   timestamptz not null default now()
+);
+create index if not exists punches_ts_idx     on public.punches (ts);
+create index if not exists punches_emp_ts_idx on public.punches (employee_id, ts);
+
+create table if not exists public.settings (
+  id    int primary key default 1 check (id = 1),
+  data  jsonb not null default '{}'::jsonb
+);
+insert into public.settings (id) values (1) on conflict (id) do nothing;
+
+-- Site location lock (added in version 2.2)
+alter table public.sites add column if not exists lat double precision;
+alter table public.sites add column if not exists lng double precision;
+alter table public.sites add column if not exists radius_m int not null default 300;
+
+-- ---------- Helper functions -----------------------------------------
+
+create or replace function public.fc_role() returns text
+language sql stable security definer set search_path = public as $$
+  select role from public.app_users where user_id = auth.uid()
+$$;
+
+create or replace function public.fc_is_admin() returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.app_users where user_id = auth.uid() and role = 'admin')
+$$;
+
+create or replace function public.fc_site() returns uuid
+language sql stable security definer set search_path = public as $$
+  select site_id from public.app_users where user_id = auth.uid()
+$$;
+
+create or replace function public.fc_has_access() returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.app_users where user_id = auth.uid())
+$$;
+
+-- Location rules (version 2.2)
+create or replace function public.fc_require_location() returns boolean
+language sql stable security definer set search_path = public as $$
+  select coalesce((select (data->>'requireLocation')::boolean from public.settings where id = 1), false)
+$$;
+create or replace function public.fc_within_site(p_site uuid, p_lat double precision, p_lng double precision) returns boolean
+language sql stable security definer set search_path = public as $$
+  select coalesce((
+    select case when s.lat is null or s.lng is null then true
+      else 2 * 6371000 * asin(sqrt(
+             power(sin(radians(p_lat - s.lat) / 2), 2) +
+             cos(radians(s.lat)) * cos(radians(p_lat)) * power(sin(radians(p_lng - s.lng) / 2), 2)
+           )) <= s.radius_m end
+    from public.sites s where s.id = p_site), true)
+$$;
+
+-- Is there an admin yet? (Lets the very first login become the admin.)
+create or replace function public.admin_exists() returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.app_users where role = 'admin')
+$$;
+
+-- The first signed-in person can make themselves the admin. Only works once.
+create or replace function public.claim_admin() returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if auth.uid() is null then raise exception 'Sign in first.'; end if;
+  perform pg_advisory_xact_lock(4242);
+  if exists (select 1 from public.app_users where role = 'admin') then
+    raise exception 'An admin already exists. Ask them to give you access.';
+  end if;
+  insert into public.app_users (user_id, email, role)
+  values (auth.uid(), (select email from auth.users where id = auth.uid()), 'admin')
+  on conflict (user_id) do update set role = 'admin', site_id = null;
+end $$;
+
+-- Admin: give a login access as a site iPad or as another admin.
+create or replace function public.grant_access(p_email text, p_role text, p_site uuid)
+returns void language plpgsql security definer set search_path = public as $$
+declare v_uid uuid;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_role not in ('admin','site') then raise exception 'Role must be admin or site.'; end if;
+  if p_role = 'site' and p_site is null then raise exception 'Pick a site for a site iPad login.'; end if;
+  select id into v_uid from auth.users where lower(email) = lower(trim(p_email));
+  if v_uid is null then
+    raise exception 'No login with that email. Create it first in Supabase > Authentication > Users.';
+  end if;
+  if v_uid = auth.uid() and p_role <> 'admin' then
+    raise exception 'You cannot remove your own admin access.';
+  end if;
+  insert into public.app_users (user_id, email, role, site_id)
+  values (v_uid, lower(trim(p_email)), p_role, case when p_role = 'site' then p_site end)
+  on conflict (user_id) do update
+    set email = excluded.email, role = excluded.role, site_id = excluded.site_id;
+end $$;
+
+create or replace function public.revoke_access(p_user uuid) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_user = auth.uid() then raise exception 'You cannot remove your own access.'; end if;
+  delete from public.app_users where user_id = p_user;
+end $$;
+
+-- Admin: set or clear an employee PIN (4 to 6 digits, must be unique).
+create or replace function public.set_pin(p_employee uuid, p_pin text) returns void
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_pin is null or p_pin = '' then
+    delete from public.employee_pins where employee_id = p_employee;
+    update public.employees set has_pin = false where id = p_employee;
+    return;
+  end if;
+  if p_pin !~ '^[0-9]{4,6}$' then raise exception 'PIN must be 4 to 6 digits.'; end if;
+  if exists (select 1 from public.employee_pins
+             where employee_id <> p_employee and pin_hash = crypt(p_pin, pin_hash)) then
+    raise exception 'Another employee already uses that PIN.';
+  end if;
+  insert into public.employee_pins (employee_id, pin_hash)
+  values (p_employee, crypt(p_pin, gen_salt('bf', 8)))
+  on conflict (employee_id) do update set pin_hash = excluded.pin_hash;
+  update public.employees set has_pin = true where id = p_employee;
+end $$;
+
+-- Site iPads and admins: find the active employee with this PIN.
+create or replace function public.pin_lookup(p_pin text) returns uuid
+language plpgsql stable security definer set search_path = public, extensions as $$
+declare v uuid;
+begin
+  if not public.fc_has_access() then raise exception 'No access.'; end if;
+  if p_pin is null or p_pin !~ '^[0-9]{4,6}$' then return null; end if;
+  select p.employee_id into v
+  from public.employee_pins p join public.employees e on e.id = p.employee_id
+  where e.active and p.pin_hash = crypt(p_pin, p.pin_hash)
+  limit 1;
+  return v;
+end $$;
+
+-- Admin: drop punch photos older than N days to save database space.
+create or replace function public.purge_old_photos(p_days int) returns int
+language plpgsql security definer set search_path = public as $$
+declare n int;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  update public.punches set photo = null
+  where photo is not null and ts < now() - make_interval(days => greatest(p_days, 1));
+  get diagnostics n = row_count;
+  return n;
+end $$;
+
+revoke all on function public.claim_admin()                   from public, anon;
+revoke all on function public.grant_access(text, text, uuid)  from public, anon;
+revoke all on function public.revoke_access(uuid)             from public, anon;
+revoke all on function public.set_pin(uuid, text)             from public, anon;
+revoke all on function public.pin_lookup(text)                from public, anon;
+revoke all on function public.purge_old_photos(int)           from public, anon;
+revoke all on function public.admin_exists()                  from public, anon;
+grant execute on function public.claim_admin()                  to authenticated;
+grant execute on function public.grant_access(text, text, uuid) to authenticated;
+grant execute on function public.revoke_access(uuid)            to authenticated;
+grant execute on function public.set_pin(uuid, text)            to authenticated;
+grant execute on function public.pin_lookup(text)               to authenticated;
+grant execute on function public.purge_old_photos(int)          to authenticated;
+grant execute on function public.admin_exists()                 to authenticated;
+
+-- ---------- Security rules (row level security) ----------------------
+
+alter table public.sites         enable row level security;
+alter table public.jobs          enable row level security;
+alter table public.employees     enable row level security;
+alter table public.employee_pins enable row level security;
+alter table public.app_users     enable row level security;
+alter table public.punches       enable row level security;
+alter table public.settings      enable row level security;
+
+revoke all on public.sites, public.jobs, public.employees, public.employee_pins,
+              public.app_users, public.punches, public.settings from anon;
+revoke all on public.employee_pins from authenticated;
+grant select, insert, update, delete on public.sites, public.jobs, public.employees,
+              public.punches, public.settings to authenticated;
+grant select on public.app_users to authenticated;
+
+-- sites, jobs, employees, settings: anyone with access reads, admins change
+do $$
+declare t text;
+begin
+  foreach t in array array['sites','jobs','employees','settings'] loop
+    execute format('drop policy if exists fc_read on public.%I', t);
+    execute format('drop policy if exists fc_admin_write on public.%I', t);
+    execute format('create policy fc_read on public.%I for select to authenticated using (public.fc_has_access())', t);
+    execute format('create policy fc_admin_write on public.%I for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin())', t);
+  end loop;
+end $$;
+
+-- app_users: you see your own row, admins see everyone (changes go through functions)
+drop policy if exists fc_read on public.app_users;
+create policy fc_read on public.app_users for select to authenticated
+  using (user_id = auth.uid() or public.fc_is_admin());
+
+-- punches
+drop policy if exists fc_read          on public.punches;
+drop policy if exists fc_admin_insert  on public.punches;
+drop policy if exists fc_site_insert   on public.punches;
+drop policy if exists fc_admin_update  on public.punches;
+drop policy if exists fc_admin_delete  on public.punches;
+
+-- Admins see all punches; site iPads only see the last 3 days (to know who is on the clock).
+create policy fc_read on public.punches for select to authenticated
+  using (public.fc_is_admin() or (public.fc_has_access() and ts > now() - interval '3 days'));
+
+create policy fc_admin_insert on public.punches for insert to authenticated
+  with check (public.fc_is_admin());
+
+-- A site iPad can only add face/PIN punches for its own site, for "now"
+-- (up to 7 days late, so punches saved during an internet outage can catch up).
+create policy fc_site_insert on public.punches for insert to authenticated
+  with check (
+    public.fc_role() = 'site'
+    and site_id = public.fc_site()
+    and method in ('face','pin')
+    and created_by = auth.uid()
+    and ts between now() - interval '7 days' and now() + interval '5 minutes'
+    and (not public.fc_require_location()
+         or (lat is not null and lng is not null and public.fc_within_site(site_id, lat, lng)))
+  );
+
+create policy fc_admin_update on public.punches for update to authenticated
+  using (public.fc_is_admin()) with check (public.fc_is_admin());
+create policy fc_admin_delete on public.punches for delete to authenticated
+  using (public.fc_is_admin());
+
+-- ---------- Signed consent for face recognition (added in version 2.1) ----------
+
+create table if not exists public.employee_consents (
+  id            uuid primary key default gen_random_uuid(),
+  employee_id   uuid not null references public.employees(id) on delete cascade,
+  signed_name   text not null,
+  signature     text not null,            -- PNG of the finger signature
+  consent_text  text not null,            -- exact wording the employee agreed to
+  signed_at     timestamptz not null default now(),
+  site_id       uuid references public.sites(id) on delete set null,
+  method        text not null default 'manager' check (method in ('manager','kiosk')),
+  created_by    uuid default auth.uid()
+);
+create index if not exists employee_consents_emp_idx on public.employee_consents (employee_id, signed_at);
+alter table public.employee_consents enable row level security;
+revoke all on public.employee_consents from anon;
+grant select, insert, delete on public.employee_consents to authenticated;
+drop policy if exists fc_admin_all on public.employee_consents;
+create policy fc_admin_all on public.employee_consents for all to authenticated
+  using (public.fc_is_admin()) with check (public.fc_is_admin());
+
+-- First-time setup at a site iPad: the employee proves who they are with their PIN,
+-- signs the consent, and their face is saved. Only works if they have no face on file yet,
+-- so nobody can replace someone else's face. Re-enrolling needs a manager.
+create or replace function public.self_enroll(p_pin text, p_descriptors jsonb, p_signed_name text,
+                                              p_signature text, p_consent_text text, p_site uuid)
+returns text language plpgsql security definer set search_path = public as $$
+declare v_emp uuid; v_name text; v_faces jsonb; v_site uuid; d jsonb;
+begin
+  if not public.fc_has_access() then raise exception 'No access.'; end if;
+  v_emp := public.pin_lookup(p_pin);
+  if v_emp is null then raise exception 'PIN not recognised.'; end if;
+  select name, face_descriptors into v_name, v_faces from public.employees where id = v_emp for update;
+  if jsonb_array_length(coalesce(v_faces, '[]'::jsonb)) > 0 then
+    raise exception 'Your face is already set up. Ask a manager if it needs to be redone.';
+  end if;
+  if coalesce(length(trim(p_signed_name)), 0) < 2 then raise exception 'Type your full name.'; end if;
+  if p_signature is null or p_signature not like 'data:image/png;base64,%' or length(p_signature) > 300000 then
+    raise exception 'Please sign with your finger.';
+  end if;
+  if jsonb_typeof(p_descriptors) <> 'array' or jsonb_array_length(p_descriptors) not between 3 and 10 then
+    raise exception 'Face scan incomplete. Try again.';
+  end if;
+  for d in select * from jsonb_array_elements(p_descriptors) loop
+    if jsonb_typeof(d) <> 'array' or jsonb_array_length(d) <> 128 then raise exception 'Face scan invalid. Try again.'; end if;
+  end loop;
+  v_site := case when public.fc_role() = 'site' then public.fc_site() else p_site end;
+  insert into public.employee_consents (employee_id, signed_name, signature, consent_text, site_id, method)
+  values (v_emp, trim(p_signed_name), p_signature, p_consent_text, v_site, 'kiosk');
+  update public.employees set face_descriptors = p_descriptors, face_consent_at = now() where id = v_emp;
+  return v_name;
+end $$;
+revoke all on function public.self_enroll(text, jsonb, text, text, text, uuid) from public, anon;
+grant execute on function public.self_enroll(text, jsonb, text, text, text, uuid) to authenticated;
+
+-- ---------- Phone clock-in for service techs (added in version 2.3) ----------
+
+alter table public.app_users add column if not exists employee_id uuid references public.employees(id) on delete cascade;
+alter table public.app_users drop constraint if exists app_users_role_check;
+alter table public.app_users add constraint app_users_role_check check (role in ('admin','site','mobile'));
+alter table public.punches drop constraint if exists punches_method_check;
+alter table public.punches add constraint punches_method_check check (method in ('face','pin','admin','mobile'));
+
+create or replace function public.fc_employee() returns uuid
+language sql stable security definer set search_path = public as $$
+  select employee_id from public.app_users where user_id = auth.uid()
+$$;
+
+-- Admin: let one employee clock in from their own phone with this login.
+create or replace function public.grant_mobile(p_email text, p_employee uuid) returns void
+language plpgsql security definer set search_path = public as $$
+declare v_uid uuid;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_employee is null then raise exception 'Pick the employee.'; end if;
+  select id into v_uid from auth.users where lower(email) = lower(trim(p_email));
+  if v_uid is null then
+    raise exception 'No login with that email. Create it first in Supabase > Authentication > Users.';
+  end if;
+  if v_uid = auth.uid() then raise exception 'You cannot change your own admin access.'; end if;
+  insert into public.app_users (user_id, email, role, site_id, employee_id)
+  values (v_uid, lower(trim(p_email)), 'mobile', null, p_employee)
+  on conflict (user_id) do update
+    set email = excluded.email, role = 'mobile', site_id = null, employee_id = excluded.employee_id;
+end $$;
+revoke all on function public.grant_mobile(text, uuid) from public, anon;
+grant execute on function public.grant_mobile(text, uuid) to authenticated;
+
+-- grant_access (admin / site) clears any phone link
+create or replace function public.grant_access(p_email text, p_role text, p_site uuid)
+returns void language plpgsql security definer set search_path = public as $$
+declare v_uid uuid;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_role not in ('admin','site') then raise exception 'Role must be admin or site.'; end if;
+  if p_role = 'site' and p_site is null then raise exception 'Pick a site for a site iPad login.'; end if;
+  select id into v_uid from auth.users where lower(email) = lower(trim(p_email));
+  if v_uid is null then
+    raise exception 'No login with that email. Create it first in Supabase > Authentication > Users.';
+  end if;
+  if v_uid = auth.uid() and p_role <> 'admin' then
+    raise exception 'You cannot remove your own admin access.';
+  end if;
+  insert into public.app_users (user_id, email, role, site_id, employee_id)
+  values (v_uid, lower(trim(p_email)), p_role, case when p_role = 'site' then p_site end, null)
+  on conflict (user_id) do update
+    set email = excluded.email, role = excluded.role, site_id = excluded.site_id, employee_id = null;
+end $$;
+
+-- PIN lookup is only for site iPads and admins
+create or replace function public.pin_lookup(p_pin text) returns uuid
+language plpgsql stable security definer set search_path = public, extensions as $$
+declare v uuid;
+begin
+  if coalesce(public.fc_role(), '') not in ('admin','site') then raise exception 'No access.'; end if;
+  if p_pin is null or p_pin !~ '^[0-9]{4,6}$' then return null; end if;
+  select p.employee_id into v
+  from public.employee_pins p join public.employees e on e.id = p.employee_id
+  where e.active and p.pin_hash = crypt(p_pin, p.pin_hash)
+  limit 1;
+  return v;
+end $$;
+
+-- A phone login only sees its own employee record
+drop policy if exists fc_read on public.employees;
+create policy fc_read on public.employees for select to authenticated
+  using (public.fc_role() in ('admin','site') or (public.fc_role() = 'mobile' and id = public.fc_employee()));
+
+-- Punches: admins see all; site iPads see the last 3 days; phones see only their own last 3 days
+drop policy if exists fc_read on public.punches;
+create policy fc_read on public.punches for select to authenticated
+  using (public.fc_is_admin()
+         or (public.fc_role() = 'site' and ts > now() - interval '3 days')
+         or (public.fc_role() = 'mobile' and employee_id = public.fc_employee() and ts > now() - interval '3 days'));
+
+-- A phone can only add its own employee's punches, for "now", always with a location
+drop policy if exists fc_mobile_insert on public.punches;
+create policy fc_mobile_insert on public.punches for insert to authenticated
+  with check (
+    public.fc_role() = 'mobile'
+    and employee_id = public.fc_employee()
+    and method = 'mobile'
+    and site_id is null
+    and created_by = auth.uid()
+    and lat is not null and lng is not null
+    and ts between now() - interval '7 days' and now() + interval '5 minutes'
+    and exists (select 1 from public.employees e where e.id = employee_id and e.active)
+  );
+
+-- ---------- Time-off requests (added in version 2.5) ----------
+
+create table if not exists public.leave_requests (
+  id             uuid primary key default gen_random_uuid(),
+  employee_id    uuid not null references public.employees(id) on delete cascade,
+  kind           text not null check (kind in ('sick','vacation','personal','other')),
+  start_date     date not null,
+  end_date       date not null,
+  hours_per_day  numeric(4,2) not null default 8 check (hours_per_day > 0 and hours_per_day <= 24),
+  note           text,
+  status         text not null default 'pending' check (status in ('pending','approved','denied')),
+  decision_note  text,
+  decided_by     uuid,
+  decided_at     timestamptz,
+  site_id        uuid references public.sites(id) on delete set null,
+  created_by     uuid default auth.uid(),
+  created_at     timestamptz not null default now(),
+  check (end_date >= start_date and end_date <= start_date + 31)
+);
+create index if not exists leave_requests_emp_idx on public.leave_requests (employee_id, start_date);
+alter table public.leave_requests enable row level security;
+revoke all on public.leave_requests from anon;
+grant select, insert, update, delete on public.leave_requests to authenticated;
+
+drop policy if exists fc_admin_all on public.leave_requests;
+drop policy if exists fc_site_read on public.leave_requests;
+drop policy if exists fc_site_insert on public.leave_requests;
+drop policy if exists fc_mobile_read on public.leave_requests;
+drop policy if exists fc_mobile_insert on public.leave_requests;
+create policy fc_admin_all on public.leave_requests for all to authenticated
+  using (public.fc_is_admin()) with check (public.fc_is_admin());
+-- site iPads: see recent requests (to show employees their status) and submit new pending ones
+create policy fc_site_read on public.leave_requests for select to authenticated
+  using (public.fc_role() = 'site' and created_at > now() - interval '60 days');
+create policy fc_site_insert on public.leave_requests for insert to authenticated
+  with check (public.fc_role() = 'site' and status = 'pending' and decided_by is null and decided_at is null
+              and created_by = auth.uid() and start_date >= current_date - 30);
+-- phones: only their own employee
+create policy fc_mobile_read on public.leave_requests for select to authenticated
+  using (public.fc_role() = 'mobile' and employee_id = public.fc_employee());
+create policy fc_mobile_insert on public.leave_requests for insert to authenticated
+  with check (public.fc_role() = 'mobile' and employee_id = public.fc_employee() and status = 'pending'
+              and decided_by is null and decided_at is null and created_by = auth.uid() and start_date >= current_date - 30);
+
+-- Lets the app check this script has been run (bump when the script changes)
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 5 $$;
+grant execute on function public.fc_schema_version() to authenticated;
+
+-- Done. Go back to FaceClock and connect.
