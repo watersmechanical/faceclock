@@ -758,7 +758,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.9';
+const APP_VERSION = '2.9.1';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -875,7 +875,7 @@ function makeClient(cfg, opts = {}) {
 async function loadData(db) {
   const [sites, emps, jobs, st] = await Promise.all([
     db.from('sites').select('*').order('name'),
-    db.from('employees').select('id,name,emp_code,pay_rate,active,face_descriptors,face_consent_at,has_pin,has_ssn4,clocks_in,created_at').order('name'),
+    db.from('employees').select('*').order('name'),
     db.from('jobs').select('*').order('code'),
     db.from('settings').select('data').eq('id', 1).maybeSingle()
   ]);
