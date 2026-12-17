@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>My hours · Waters Mechanical</title>
+<style>
+  :root { --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --soft:#f1f5f9; --brand:#1d4ed8; --ok:#15803d; --bad:#b91c1c; --warn:#b45309; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--soft); }
+  header { background:#0f172a; color:#fff; padding:14px 20px; display:flex; gap:12px; align-items:center; }
+  header b { font-size:18px; } header a { color:#cbd5e1; margin-left:auto; font-size:15px; }
+  main { max-width:640px; margin:24px auto; padding:0 16px 40px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:16px; }
+  h1 { font-size:24px; margin:0 0 4px; } h2 { font-size:18px; margin:0; }
+  label { display:block; font-weight:600; margin:14px 0 4px; font-size:15px; }
+  input, textarea { width:100%; font:inherit; padding:10px 12px; border:1px solid #cbd5e1; border-radius:10px; background:#fff; }
+  textarea { min-height:80px; resize:vertical; }
+  .row { display:flex; gap:12px; align-items:center; } .row > .grow { flex:1; }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:12px 18px; background:var(--brand); color:#fff; cursor:pointer; }
+  button.full { width:100%; margin-top:14px; } button.ok { background:var(--ok); } button.warn { background:#f59e0b; color:#111; } button.sec { background:#e2e8f0; color:var(--ink); }
+  button.nav { padding:8px 12px; background:#e2e8f0; color:var(--ink); }
+  button:disabled { opacity:.5; cursor:default; }
+  .muted { color:var(--muted); } .small { font-size:14px; }
+  .err { color:var(--bad); font-weight:600; margin-top:10px; min-height:1em; }
+  .wk td { padding:8px 6px; border-bottom:1px solid var(--line); }
+  .status { padding:10px 12px; border-radius:10px; font-weight:600; margin-top:12px; }
+  .status.approved { background:#dcfce7; color:var(--ok); } .status.disputed { background:#fef3c7; color:var(--warn); }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header><b>Waters Mechanical</b><span class="muted">My hours</span><a href="faq.html">FAQ</a></header>
+<main>
+  <div class="card" id="login">
+    <h1>Check and approve my hours</h1>
+    <p class="muted small" style="margin:0">Each pay week runs Monday to Sunday. On Sunday, look over your hours and approve them, or tell the office what's missing. Use the last 4 of your SSN and your time clock PIN.</p>
+    <form id="f" autocomplete="off">
+      <div class="row">
+        <div class="grow"><label for="code">Last 4 of SSN</label><input id="code" type="password" inputmode="numeric" maxlength="4" required></div>
+        <div class="grow"><label for="pin">PIN</label><input id="pin" type="password" inputmode="numeric" maxlength="6" required></div>
+      </div>
+      <div class="err" id="err"></div>
+      <button type="submit" class="full" id="go">Show my hours</button>
+    </form>
+  </div>
+  <div class="card" id="week" hidden>
+    <div class="row"><button type="button" class="nav" id="prev">‹</button><h2 class="grow" style="text-align:center" id="wtitle"></h2><button type="button" class="nav" id="next">›</button></div>
+    <div id="wbody" style="margin-top:12px"></div>
+    <div id="wstatus"></div>
+    <div id="wact">
+      <div id="miss" hidden><label for="note">What's missing or wrong? Give the day, the right times and the job.</label><textarea id="note" maxlength="500"></textarea></div>
+      <div class="err" id="werr"></div>
+      <div class="row" style="margin-top:12px"><button type="button" class="ok grow" id="okb">My hours are correct</button><button type="button" class="warn grow" id="badb">Something's missing</button></div>
+    </div>
+  </div>
+</main>
+<script>
+const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+function fmtTime(d) { return new Date(d).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }); }
+function hrs(min) { return (min / 60).toFixed(2); }
+function ymd(d) { d = new Date(d); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
+function parseYmd(s) { const [y, m, d] = s.split('-').map(Number); return new Date(y, m - 1, d); }
+function addDays(d, n) { const x = new Date(d); x.setDate(x.getDate() + n); return x; }
+function startOfDay(d) { const x = new Date(d); x.setHours(0, 0, 0, 0); return x; }
+function weekStartOf(d, ws) { const x = startOfDay(d); const diff = (x.getDay() - ws + 7) % 7; return addDays(x, -diff); }
+const KIND_LABEL = { in: 'Clock in', out: 'Clock out', break_start: 'Start break', break_end: 'End break' };
+/* ===================== hours math ===================== */
+// Builds shifts for ONE employee from punches sorted by time.
+function buildShifts(punches, nowMs = Date.now(), missedOutHours = 16) {
+  const shifts = []; let cur = null;
+  const T = p => new Date(p.ts).getTime();
+  const close = () => { shifts.push(cur); cur = null; };
+  for (const p of punches) {
+    if (p.kind === 'in') {
+      if (cur) { cur.issues.push('No clock-out'); cur.workMin = 0; close(); }
+      cur = { emp: p.employee_id, in: T(p), out: null, site: p.site_id, job: p.job_id, breakMin: 0, brk: null, workMin: 0, punches: [p], issues: [], open: false };
+      continue;
+    }
+    if (!cur) { shifts.push({ emp: p.employee_id, in: T(p), out: null, site: p.site_id, job: p.job_id, breakMin: 0, workMin: 0, punches: [p], issues: [KIND_LABEL[p.kind] + ' without clock-in'], open: false }); continue; }
+    cur.punches.push(p);
+    if (p.kind === 'break_start') { if (cur.brk != null) cur.issues.push('Two break starts'); else cur.brk = T(p); }
+    else if (p.kind === 'break_end') { if (cur.brk == null) cur.issues.push('Break end without start'); else { cur.breakMin += (T(p) - cur.brk) / 60000; cur.brk = null; } }
+    else if (p.kind === 'out') {
+      if (cur.brk != null) { cur.breakMin += (T(p) - cur.brk) / 60000; cur.brk = null; }
+      cur.out = T(p); cur.workMin = Math.max(0, (cur.out - cur.in) / 60000 - cur.breakMin);
+      if (cur.workMin > 16 * 60) cur.issues.push('Very long shift');
+      close();
+    }
+  }
+  if (cur) {
+    if (nowMs - cur.in < missedOutHours * 3600e3) {
+      let brk = cur.breakMin; if (cur.brk != null) brk += (nowMs - cur.brk) / 60000;
+      cur.open = true; cur.workMin = Math.max(0, (nowMs - cur.in) / 60000 - brk); cur.issues.push('Still clocked in');
+    } else { cur.issues.push('No clock-out'); cur.workMin = 0; }
+    shifts.push(cur);
+  }
+  return shifts;
+}
+
+// Auto lunch: on a day with more than N worked hours, make sure at least M minutes of break
+// were taken. Breaks already clocked that day count toward it; the rest is deducted.
+function applyAutoLunch(shifts, st) {
+  for (const s of shifts) s.lunchMin = 0;
+  if (!st.autoLunch) return;
+  const days = {};
+  for (const s of shifts) (days[ymd(s.in)] = days[ymd(s.in)] || []).push(s);
+  for (const day of Object.values(days)) {
+    const worked = day.reduce((a, s) => a + s.workMin, 0);
+    if (worked <= st.autoLunchAfterHours * 60) continue;
+    let need = Math.max(0, st.autoLunchMinutes - day.reduce((a, s) => a + s.breakMin, 0));
+    for (let i = day.length - 1; i >= 0 && need > 0; i--) {   // take it from the day's last shift first
+      const take = Math.min(need, day[i].workMin);
+      day[i].workMin -= take; day[i].lunchMin += take; need -= take;
+    }
+  }
+}
+
+// Returns per-employee totals for [fromDate, toDate] (local dates, inclusive).
+// `punches` should start at the beginning of fromDate's week so weekly overtime is right.
+function computeTimesheet(punches, employees, st, fromDate, toDate, nowMs = Date.now()) {
+  const from = startOfDay(fromDate).getTime(), to = addDays(startOfDay(toDate), 1).getTime();
+  const byEmp = {};
+  for (const p of punches) (byEmp[p.employee_id] = byEmp[p.employee_id] || []).push(p);
+  const out = [];
+  for (const emp of employees) {
+    const ps = (byEmp[emp.id] || []).slice().sort((a, b) => new Date(a.ts) - new Date(b.ts));
+    const shifts = buildShifts(ps, nowMs, st.missedOutHours);
+    applyAutoLunch(shifts, st);
+    const weekly = {};
+    for (const s of shifts) {
+      const wk = weekStartOf(new Date(s.in), st.weekStart).getTime();
+      const before = weekly[wk] || 0;
+      s.regMin = Math.min(s.workMin, Math.max(0, st.otWeekly * 60 - before));
+      s.otMin = s.workMin - s.regMin;
+      weekly[wk] = before + s.workMin;
+    }
+    const inRange = shifts.filter(s => s.in >= from && s.in < to);
+    if (!inRange.length && !emp.active) continue;
+    const t = { emp, shifts: inRange, regMin: 0, otMin: 0, workMin: 0, issues: 0, sites: {}, days: {}, jobs: {} };
+    for (const s of inRange) {
+      t.regMin += s.regMin; t.otMin += s.otMin; t.workMin += s.workMin; t.issues += s.issues.filter(i => i !== 'Still clocked in').length;
+      const sk = s.site || 'none'; t.sites[sk] = (t.sites[sk] || 0) + s.workMin;
+      const dk = ymd(s.in); t.days[dk] = (t.days[dk] || 0) + s.workMin;
+      const jk = s.job || 'none'; t.jobs[jk] = (t.jobs[jk] || 0) + s.workMin;
+    }
+    const rate = Number(emp.pay_rate) || 0;
+    t.gross = rate * (t.regMin / 60) + rate * st.otMultiplier * (t.otMin / 60);
+    out.push(t);
+  }
+  return out;
+}
+
+/* ===================== weekly time review (shared by the app and mytime.html) ===================== */
+const WK_LEAVE = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Time off' };
+const WK_DEFAULTS = { otWeekly: 40, weekStart: 1, missedOutHours: 16, autoLunch: true, autoLunchAfterHours: 6, autoLunchMinutes: 30 };
+
+// The week employees should review: on the last day of the pay week it's the current week, otherwise last week.
+function reviewWeekStart(weekStart, now = new Date()) {
+  const ws = weekStartOf(now, weekStart);
+  return now.getDay() === (weekStart + 6) % 7 ? ws : addDays(ws, -7);
+}
+
+// data = { name, settings, punches: [{ts, kind, site_id, job_id, site, job}], leave: [{kind, start_date, end_date, hours_per_day}], approval }
+function weekView(data, ws) {
+  const st = { ...WK_DEFAULTS, ...(data.settings || {}) };
+  const punches = (data.punches || []).map(p => ({ ...p, employee_id: 'me' }));
+  const [t] = computeTimesheet(punches, [{ id: 'me', name: data.name, active: true }], st, ws, addDays(ws, 6));
+  const siteName = {}, jobName = {};
+  for (const p of data.punches || []) { if (p.site_id && p.site) siteName[p.site_id] = p.site; if (p.job_id && p.job) jobName[p.job_id] = p.job; }
+  let leaveH = 0, issues = 0;
+  const rows = [];
+  for (let i = 0; i < 7; i++) {
+    const d = addDays(ws, i), dk = ymd(d);
+    const sh = t.shifts.filter(s => ymd(s.in) === dk);
+    const lv = (data.leave || []).filter(l => l.start_date <= dk && l.end_date >= dk);
+    const lines = sh.map(s => {
+      if (s.issues.some(x => x !== 'Still clocked in')) issues++;
+      const out = s.out ? fmtTime(s.out) : s.open ? 'still clocked in' : '<b style="color:#b91c1c">no clock-out</b>';
+      return `${fmtTime(s.in)} to ${out}${s.breakMin >= 1 ? ` · break ${Math.round(s.breakMin)} min` : ''}${s.lunchMin ? ` · lunch ${Math.round(s.lunchMin)} min` : ''}${siteName[s.site] ? ' · ' + esc(siteName[s.site]) : ''}${jobName[s.job] ? ' · job ' + esc(jobName[s.job]) : ''}`;
+    });
+    for (const l of lv) { leaveH += Number(l.hours_per_day); lines.push(`${esc(WK_LEAVE[l.kind] || 'Time off')}: ${Number(l.hours_per_day)} hrs`); }
+    const m = sh.reduce((a, s) => a + s.workMin, 0);
+    rows.push(`<tr><td style="white-space:nowrap;vertical-align:top"><b>${d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}</b></td>
+      <td style="font-size:14px">${lines.join('<br>') || '<span style="color:#94a3b8">nothing</span>'}</td><td style="text-align:right;vertical-align:top">${m ? hrs(m) : ''}</td></tr>`);
+  }
+  const html = `<table style="width:100%;border-collapse:collapse" class="wk">${rows.join('')}
+    <tr><td colspan="2" style="text-align:right"><b>Hours worked</b>${t.otMin ? ` <span style="font-size:13px">(${hrs(t.regMin)} regular + ${hrs(t.otMin)} overtime)</span>` : ''}</td><td style="text-align:right"><b>${hrs(t.workMin)}</b></td></tr>
+    ${leaveH ? `<tr><td colspan="2" style="text-align:right">Approved time off</td><td style="text-align:right">${leaveH.toFixed(2)}</td></tr>` : ''}</table>
+    ${st.autoLunch ? `<p style="font-size:13px;color:#64748b">A ${st.autoLunchMinutes}-minute lunch is taken out on days over ${st.autoLunchAfterHours} hours.</p>` : ''}
+    ${issues ? `<p style="color:#b91c1c;font-weight:600">${issues} shift${issues > 1 ? 's have' : ' has'} a missing punch. Tap "Something's missing" and tell the office the right time.</p>` : ''}`;
+  return { html, minutes: Math.round(t.workMin), t, empty: !t.shifts.length && !leaveH };
+}
+
+function approvalText(a) {
+  if (!a) return '';
+  const when = new Date(a.at).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  return a.status === 'approved' ? `You approved these hours on ${when}.` : `You told the office something is missing (${when}): "${esc(a.note || '')}"`;
+}
+
+/* app side: review modal on the site iPad or the phone. Calls back when closed. */
+function openWeekReview(emp, onDone) {
+  const ws = reviewWeekStart(settings().weekStart);
+  const m = openModal(`${modalHead('Your hours: week of ' + ws.toLocaleDateString([], { month: 'short', day: 'numeric' }))}<div id="wr-body" class="muted">Loading…</div>`, { sticky: true, onClose: () => onDone && onDone() });
+  if (S.view === 'kiosk') K.panel = m;
+  (async () => {
+    const r = await S.sb.rpc('kiosk_week', { p_employee: emp.id, p_week: ymd(ws) });
+    if (r.error) { $('#wr-body', m.el).innerHTML = `<div class="err">${esc(isNetErr(r.error) ? 'Needs internet. Try again later.' : errMsg(r.error))}</div><button type="button" data-close>Close</button>`; $$('[data-close]', m.el).forEach(b => b.onclick = () => m.close()); return; }
+    const v = weekView(r.data, ws);
+    $('#wr-body', m.el).classList.remove('muted');
+    $('#wr-body', m.el).innerHTML = `${v.html}<p class="small">${approvalText(r.data.approval)}</p>
+      <div id="wr-miss" hidden><label>What's missing or wrong? (day, time and job)</label><textarea id="wr-note" maxlength="500" style="width:100%;min-height:70px"></textarea></div>
+      <div class="err" id="wr-err"></div>
+      <div class="act-btns"><button type="button" class="ok" id="wr-ok">My hours are correct</button><button type="button" class="warn" id="wr-bad">Something's missing</button><button type="button" class="sec" data-close>Later</button></div>`;
+    $$('[data-close]', m.el).forEach(b => b.onclick = () => m.close());
+    const send = async ok => {
+      const note = ok ? '' : $('#wr-note', m.el).value.trim();
+      if (!ok && !note) { $('#wr-miss', m.el).hidden = false; $('#wr-bad', m.el).textContent = 'Send to the office'; $('#wr-note', m.el).focus(); return; }
+      const q = await S.sb.rpc('kiosk_approve_week', { p_employee: emp.id, p_week: ymd(ws), p_ok: ok, p_note: note, p_minutes: v.minutes });
+      if (q.error || (q.data && q.data.error)) { $('#wr-err', m.el).textContent = q.error ? errMsg(q.error) : q.data.error; return; }
+      toast(ok ? 'Thanks! Hours approved.' : 'Sent to the office.', 'ok', 4000); m.close();
+    };
+    $('#wr-ok', m.el).onclick = () => send(true);
+    $('#wr-bad', m.el).onclick = () => send(false);
+  })();
+  return m;
+}
+// Should we ask this person to review their hours? Resolves to true/false (false when offline).
+async function needsWeekReview(emp) {
+  if (emp.clocks_in === false) return false;
+  try {
+    const ws = reviewWeekStart(settings().weekStart);
+    const r = await S.sb.rpc('kiosk_week', { p_employee: emp.id, p_week: ymd(ws) });
+    if (r.error || r.data.approval) return false;
+    return !weekView(r.data, ws).empty;
+  } catch (e) { return false; }
+}
+
+const $ = id => document.getElementById(id);
+async function rpc(fn, args) {
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, { method: 'POST', headers: { apikey: SUPABASE_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify(args) });
+  const j = await r.json().catch(() => null);
+  if (!r.ok) throw new Error('The time clock system could not be reached. Try again later or call the office.');
+  if (j && j.error) throw new Error(j.error);
+  return j;
+}
+let C = null, WS = null, FIRST = null, VIEW = null;
+function creds() {
+  const code = $('code').value.trim(), pin = $('pin').value.trim();
+  if (!/^\d{4}$/.test(code)) throw new Error('Enter the last 4 digits of your SSN.');
+  if (!/^\d{4,6}$/.test(pin)) throw new Error('Your PIN is 4 to 6 digits.');
+  return { p_emp_code: code, p_pin: pin };
+}
+async function load() {
+  $('wbody').innerHTML = '<p class="muted">Loading…</p>'; $('werr').textContent = '';
+  const data = await rpc('web_my_week', { ...C, p_week: ymd(WS) });
+  if (!FIRST) { FIRST = reviewWeekStart((data.settings && data.settings.weekStart) || 1); if (ymd(FIRST) !== ymd(WS)) { WS = FIRST; return load(); } }
+  VIEW = weekView(data, WS);
+  $('wtitle').textContent = `${data.name}: ${WS.toLocaleDateString([], { month: 'short', day: 'numeric' })} to ${addDays(WS, 6).toLocaleDateString([], { month: 'short', day: 'numeric' })}`;
+  $('wbody').innerHTML = VIEW.html;
+  const a = data.approval;
+  $('wstatus').innerHTML = a ? `<div class="status ${a.status}">${approvalText(a)}</div>` : '';
+  const thisWeek = weekStartOf(new Date(), (data.settings && data.settings.weekStart) || 1);
+  const canAct = WS <= FIRST && !VIEW.empty;
+  $('wact').hidden = !canAct; $('miss').hidden = true; $('note').value = ''; $('badb').textContent = "Something's missing";
+  $('okb').textContent = a ? 'Change to: my hours are correct' : 'My hours are correct';
+  $('next').disabled = ymd(WS) >= ymd(thisWeek); $('prev').disabled = WS <= addDays(FIRST, -28);
+  if (VIEW.empty) $('wstatus').innerHTML += '<p class="muted">No hours this week.</p>';
+}
+async function busy(btn, errEl, fn) { errEl.textContent = ''; btn.disabled = true; try { await fn(); } catch (e) { errEl.textContent = e.message; } finally { btn.disabled = false; } }
+$('f').addEventListener('submit', ev => { ev.preventDefault(); busy($('go'), $('err'), async () => {
+  C = creds(); FIRST = null; WS = weekStartOf(new Date(), 1);
+  await load(); $('week').hidden = false; $('week').scrollIntoView({ behavior: 'smooth' });
+}); });
+$('prev').onclick = () => busy($('prev'), $('werr'), async () => { WS = addDays(WS, -7); await load(); });
+$('next').onclick = () => busy($('next'), $('werr'), async () => { WS = addDays(WS, 7); await load(); });
+async function send(ok) {
+  const note = ok ? '' : $('note').value.trim();
+  if (!ok && !note) { $('miss').hidden = false; $('badb').textContent = 'Send to the office'; $('note').focus(); return; }
+  await rpc('web_approve_week', { ...C, p_week: ymd(WS), p_ok: ok, p_note: note, p_minutes: VIEW.minutes });
+  await load();
+}
+$('okb').onclick = () => busy($('okb'), $('werr'), () => send(true));
+$('badb').onclick = () => busy($('badb'), $('werr'), () => send(false));
+</script>
+</body>
+</html>

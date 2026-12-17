@@ -682,8 +682,107 @@ end $$;
 revoke all on function public.web_change_pin(text, text, text) from public;
 grant execute on function public.web_change_pin(text, text, text) to anon, authenticated;
 
+-- ---------- Weekly hours approval by employees (added in version 2.11) ----------
+create table if not exists public.time_approvals (
+  employee_id  uuid not null references public.employees(id) on delete cascade,
+  week_start   date not null,
+  status       text not null check (status in ('approved', 'disputed')),
+  note         text,
+  minutes      numeric,
+  via          text,
+  at           timestamptz not null default now(),
+  primary key (employee_id, week_start)
+);
+alter table public.time_approvals enable row level security;
+revoke all on public.time_approvals from anon, authenticated;
+grant select, delete on public.time_approvals to authenticated;
+drop policy if exists fc_admin_read on public.time_approvals;
+create policy fc_admin_read on public.time_approvals for select to authenticated using (public.fc_is_admin());
+drop policy if exists fc_admin_delete on public.time_approvals;
+create policy fc_admin_delete on public.time_approvals for delete to authenticated using (public.fc_is_admin());
+
+-- One employee's punches around one pay week, plus approved time off and their approval. Internal only.
+create or replace function public.fc_week_data(p_emp uuid, p_week date) returns jsonb
+language sql stable security definer set search_path = public as $$
+  select jsonb_build_object(
+    'name', e.name, 'clocks_in', e.clocks_in,
+    'settings', (select data from public.settings where id = 1),
+    'punches', coalesce((select jsonb_agg(jsonb_build_object('ts', p.ts, 'kind', p.kind, 'site_id', p.site_id, 'job_id', p.job_id,
+                                                             'site', s.name, 'job', j.code) order by p.ts, p.id)
+                         from public.punches p left join public.sites s on s.id = p.site_id left join public.jobs j on j.id = p.job_id
+                         where p.employee_id = p_emp and p.ts >= p_week - interval '2 days' and p.ts < p_week + interval '9 days'), '[]'::jsonb),
+    'leave', coalesce((select jsonb_agg(jsonb_build_object('kind', l.kind, 'start_date', l.start_date, 'end_date', l.end_date, 'hours_per_day', l.hours_per_day))
+                       from public.leave_requests l where l.employee_id = p_emp and l.status = 'approved'
+                       and l.end_date >= p_week and l.start_date <= p_week + 6), '[]'::jsonb),
+    'approval', (select jsonb_build_object('status', a.status, 'note', a.note, 'at', a.at) from public.time_approvals a
+                 where a.employee_id = p_emp and a.week_start = p_week))
+  from public.employees e where e.id = p_emp;
+$$;
+revoke all on function public.fc_week_data(uuid, date) from public, anon, authenticated;
+
+create or replace function public.fc_save_approval(p_emp uuid, p_week date, p_ok boolean, p_note text, p_minutes numeric, p_via text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+begin
+  if p_week is null or p_week > current_date + 1 or p_week < current_date - 42 then
+    return jsonb_build_object('error', 'You can only approve the last few weeks.');
+  end if;
+  if not coalesce(p_ok, false) and coalesce(trim(p_note), '') = '' then
+    return jsonb_build_object('error', 'Tell the office what is missing or wrong.');
+  end if;
+  insert into public.time_approvals (employee_id, week_start, status, note, minutes, via)
+  values (p_emp, p_week, case when p_ok then 'approved' else 'disputed' end, nullif(left(trim(coalesce(p_note, '')), 500), ''), p_minutes, p_via)
+  on conflict (employee_id, week_start) do update set status = excluded.status, note = excluded.note,
+    minutes = excluded.minutes, via = excluded.via, at = now();
+  return jsonb_build_object('ok', true);
+end $$;
+revoke all on function public.fc_save_approval(uuid, date, boolean, text, numeric, text) from public, anon, authenticated;
+
+-- Website: last 4 of SSN + PIN
+create or replace function public.web_my_week(p_emp_code text, p_pin text, p_week date)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare c record;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  return public.fc_week_data(c.emp, p_week);
+end $$;
+create or replace function public.web_approve_week(p_emp_code text, p_pin text, p_week date, p_ok boolean, p_note text, p_minutes numeric)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare c record;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  return public.fc_save_approval(c.emp, p_week, p_ok, p_note, p_minutes, 'web');
+end $$;
+revoke all on function public.web_my_week(text, text, date) from public;
+revoke all on function public.web_approve_week(text, text, date, boolean, text, numeric) from public;
+grant execute on function public.web_my_week(text, text, date) to anon, authenticated;
+grant execute on function public.web_approve_week(text, text, date, boolean, text, numeric) to anon, authenticated;
+
+-- Site iPads and admins (any employee), phones (only their own person)
+create or replace function public.kiosk_week(p_employee uuid, p_week date) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not (public.fc_role() in ('site', 'admin') or (public.fc_role() = 'mobile' and p_employee = public.fc_employee())) then
+    raise exception 'Not allowed.';
+  end if;
+  return public.fc_week_data(p_employee, p_week);
+end $$;
+create or replace function public.kiosk_approve_week(p_employee uuid, p_week date, p_ok boolean, p_note text, p_minutes numeric)
+returns jsonb language plpgsql security definer set search_path = public as $$
+begin
+  if not (public.fc_role() in ('site', 'admin') or (public.fc_role() = 'mobile' and p_employee = public.fc_employee())) then
+    raise exception 'Not allowed.';
+  end if;
+  return public.fc_save_approval(p_employee, p_week, p_ok, p_note, p_minutes, public.fc_role());
+end $$;
+revoke all on function public.kiosk_week(uuid, date) from public, anon;
+revoke all on function public.kiosk_approve_week(uuid, date, boolean, text, numeric) from public, anon;
+grant execute on function public.kiosk_week(uuid, date) to authenticated;
+grant execute on function public.kiosk_approve_week(uuid, date, boolean, text, numeric) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 9 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 10 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

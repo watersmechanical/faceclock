@@ -788,8 +788,107 @@ end $$;
 revoke all on function public.web_change_pin(text, text, text) from public;
 grant execute on function public.web_change_pin(text, text, text) to anon, authenticated;
 
+-- ---------- Weekly hours approval by employees (added in version 2.11) ----------
+create table if not exists public.time_approvals (
+  employee_id  uuid not null references public.employees(id) on delete cascade,
+  week_start   date not null,
+  status       text not null check (status in ('approved', 'disputed')),
+  note         text,
+  minutes      numeric,
+  via          text,
+  at           timestamptz not null default now(),
+  primary key (employee_id, week_start)
+);
+alter table public.time_approvals enable row level security;
+revoke all on public.time_approvals from anon, authenticated;
+grant select, delete on public.time_approvals to authenticated;
+drop policy if exists fc_admin_read on public.time_approvals;
+create policy fc_admin_read on public.time_approvals for select to authenticated using (public.fc_is_admin());
+drop policy if exists fc_admin_delete on public.time_approvals;
+create policy fc_admin_delete on public.time_approvals for delete to authenticated using (public.fc_is_admin());
+
+-- One employee's punches around one pay week, plus approved time off and their approval. Internal only.
+create or replace function public.fc_week_data(p_emp uuid, p_week date) returns jsonb
+language sql stable security definer set search_path = public as $$
+  select jsonb_build_object(
+    'name', e.name, 'clocks_in', e.clocks_in,
+    'settings', (select data from public.settings where id = 1),
+    'punches', coalesce((select jsonb_agg(jsonb_build_object('ts', p.ts, 'kind', p.kind, 'site_id', p.site_id, 'job_id', p.job_id,
+                                                             'site', s.name, 'job', j.code) order by p.ts, p.id)
+                         from public.punches p left join public.sites s on s.id = p.site_id left join public.jobs j on j.id = p.job_id
+                         where p.employee_id = p_emp and p.ts >= p_week - interval '2 days' and p.ts < p_week + interval '9 days'), '[]'::jsonb),
+    'leave', coalesce((select jsonb_agg(jsonb_build_object('kind', l.kind, 'start_date', l.start_date, 'end_date', l.end_date, 'hours_per_day', l.hours_per_day))
+                       from public.leave_requests l where l.employee_id = p_emp and l.status = 'approved'
+                       and l.end_date >= p_week and l.start_date <= p_week + 6), '[]'::jsonb),
+    'approval', (select jsonb_build_object('status', a.status, 'note', a.note, 'at', a.at) from public.time_approvals a
+                 where a.employee_id = p_emp and a.week_start = p_week))
+  from public.employees e where e.id = p_emp;
+$$;
+revoke all on function public.fc_week_data(uuid, date) from public, anon, authenticated;
+
+create or replace function public.fc_save_approval(p_emp uuid, p_week date, p_ok boolean, p_note text, p_minutes numeric, p_via text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+begin
+  if p_week is null or p_week > current_date + 1 or p_week < current_date - 42 then
+    return jsonb_build_object('error', 'You can only approve the last few weeks.');
+  end if;
+  if not coalesce(p_ok, false) and coalesce(trim(p_note), '') = '' then
+    return jsonb_build_object('error', 'Tell the office what is missing or wrong.');
+  end if;
+  insert into public.time_approvals (employee_id, week_start, status, note, minutes, via)
+  values (p_emp, p_week, case when p_ok then 'approved' else 'disputed' end, nullif(left(trim(coalesce(p_note, '')), 500), ''), p_minutes, p_via)
+  on conflict (employee_id, week_start) do update set status = excluded.status, note = excluded.note,
+    minutes = excluded.minutes, via = excluded.via, at = now();
+  return jsonb_build_object('ok', true);
+end $$;
+revoke all on function public.fc_save_approval(uuid, date, boolean, text, numeric, text) from public, anon, authenticated;
+
+-- Website: last 4 of SSN + PIN
+create or replace function public.web_my_week(p_emp_code text, p_pin text, p_week date)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare c record;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  return public.fc_week_data(c.emp, p_week);
+end $$;
+create or replace function public.web_approve_week(p_emp_code text, p_pin text, p_week date, p_ok boolean, p_note text, p_minutes numeric)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare c record;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  return public.fc_save_approval(c.emp, p_week, p_ok, p_note, p_minutes, 'web');
+end $$;
+revoke all on function public.web_my_week(text, text, date) from public;
+revoke all on function public.web_approve_week(text, text, date, boolean, text, numeric) from public;
+grant execute on function public.web_my_week(text, text, date) to anon, authenticated;
+grant execute on function public.web_approve_week(text, text, date, boolean, text, numeric) to anon, authenticated;
+
+-- Site iPads and admins (any employee), phones (only their own person)
+create or replace function public.kiosk_week(p_employee uuid, p_week date) returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not (public.fc_role() in ('site', 'admin') or (public.fc_role() = 'mobile' and p_employee = public.fc_employee())) then
+    raise exception 'Not allowed.';
+  end if;
+  return public.fc_week_data(p_employee, p_week);
+end $$;
+create or replace function public.kiosk_approve_week(p_employee uuid, p_week date, p_ok boolean, p_note text, p_minutes numeric)
+returns jsonb language plpgsql security definer set search_path = public as $$
+begin
+  if not (public.fc_role() in ('site', 'admin') or (public.fc_role() = 'mobile' and p_employee = public.fc_employee())) then
+    raise exception 'Not allowed.';
+  end if;
+  return public.fc_save_approval(p_employee, p_week, p_ok, p_note, p_minutes, public.fc_role());
+end $$;
+revoke all on function public.kiosk_week(uuid, date) from public, anon;
+revoke all on function public.kiosk_approve_week(uuid, date, boolean, text, numeric) from public, anon;
+grant execute on function public.kiosk_week(uuid, date) to authenticated;
+grant execute on function public.kiosk_approve_week(uuid, date, boolean, text, numeric) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 9 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 10 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -798,7 +897,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.10.1';
+const APP_VERSION = '2.11';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -983,6 +1082,7 @@ async function boot() {
 function employeeLinksHTML() {
   return `<div class="card narrow" style="margin-top:14px"><h3 style="margin-top:0">Employees</h3>
     <div style="display:grid;gap:10px">
+      <a class="btn-link" href="mytime.html">Check &amp; approve my hours</a>
       <a class="btn-link" href="timeoff.html">Request sick leave or time off</a>
       <a class="btn-link sec" href="https://eaccess.foundationsoft.com/" target="_blank" rel="noopener">View my paystubs (eAccess)</a>
       <a class="btn-link sec" href="https://watersmechanical.net/employees/onboarding/" target="_blank" rel="noopener">New hire onboarding</a>
@@ -1451,11 +1551,16 @@ function openActionPanel(emp, method, photo) {
   K.panel = openModal(`<div class="row"><div class="grow"><div class="muted small">${method === 'pin' ? 'PIN' : 'Face'} match</div><div class="act-name">${esc(emp.name)}</div><div class="muted">${esc(status)}</div></div>
     ${photo && st.savePhotos ? `<img src="${photo}" style="width:96px;border-radius:12px;transform:scaleX(-1)">` : ''}</div>
     ${emp.clocks_in === false ? '' : warnStale + recentWarn + jobSel}
-    <div id="ap-leave"></div>
+    <div id="ap-wk"></div><div id="ap-leave"></div>
     <div class="act-btns">${btns}<button type="button" class="sec" id="ap-to">Request time off</button><button type="button" class="sec" data-close>Not me · Cancel <span id="ap-cd"></span></button></div>`,
     { sticky: true, onClose: () => { clearInterval(K.panelT); K.panel = null; K.cand = null; } });
   const panelRef = K.panel;
   $('#ap-to', K.panel.el).onclick = () => kioskLeave(emp);
+  needsWeekReview(emp).then(need => {
+    const d = K.panel === panelRef && $('#ap-wk', panelRef.el); if (!need || !d) return;
+    d.innerHTML = `<div class="pill warn" style="display:flex;gap:10px;align-items:center;margin-top:8px;padding:10px 12px"><span class="grow" style="font-size:16px">Please check and approve your hours for last week.</span><button type="button" class="sm" id="ap-wkgo">Review my hours</button></div>`;
+    $('#ap-wkgo', d).onclick = () => { panelRef.close(); openWeekReview(emp, () => openActionPanel(emp, method, photo)); };
+  });
   recentRequests(emp.id).then(list => { if (K.panel === panelRef) { const d = $('#ap-leave', panelRef.el); if (d) d.innerHTML = leaveStatusHTML(list); } });
   let left = 15; const cdEl = $('#ap-cd', K.panel.el);
   K.panelT = setInterval(() => { left--; if (cdEl) cdEl.textContent = `(${left})`; if (left <= 0 && K.panel) K.panel.close(); }, 1000);
@@ -1872,10 +1977,12 @@ function renderMobile() {
         <p class="small muted" style="margin-top:12px">Each punch records your location and a quick selfie. Location Services must be on.</p>
       </div>
       <div class="card" style="margin-top:12px"><h3 style="margin-top:0">Today</h3>${todayList(emp.id)}</div>
+      <div class="card" style="margin-top:12px" id="mb-wk" hidden><div class="row"><div class="grow"><b>Check your hours</b><div class="muted small">Please approve last week's hours, or tell the office what's missing.</div></div><button type="button" class="sm" id="mb-wkgo">Review</button></div></div>
       <div class="card" style="margin-top:12px"><div class="row"><h3 class="grow" style="margin:0">Time off</h3><button type="button" class="sec sm" id="mb-leave">Request time off</button></div><div id="mb-leave-list"></div></div>
     </div></div>`;
   $('#mb-out').onclick = signOutDevice;
   $('#mb-leave').onclick = () => mobileLeave(emp);
+  needsWeekReview(emp).then(need => { const c = $('#mb-wk'); if (c && need) { c.hidden = false; $('#mb-wkgo').onclick = () => openWeekReview(emp, renderMobile); } });
   recentRequests(emp.id).then(l => { const d = $('#mb-leave-list'); if (d) d.innerHTML = leaveStatusHTML(l) || '<p class="small muted">No recent requests.</p>'; });
   $$('[data-mk]').forEach(b => b.onclick = () => mobilePunch(emp, b.dataset.mk));
 }
@@ -1934,7 +2041,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 9;
+const SCHEMA_VERSION = 10;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -2094,6 +2201,91 @@ async function checkSchema() {
   const tb = $('.topbar'); if (tb) tb.after(d);
 }
 
+/* ===================== weekly time review (shared by the app and mytime.html) ===================== */
+const WK_LEAVE = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Time off' };
+const WK_DEFAULTS = { otWeekly: 40, weekStart: 1, missedOutHours: 16, autoLunch: true, autoLunchAfterHours: 6, autoLunchMinutes: 30 };
+
+// The week employees should review: on the last day of the pay week it's the current week, otherwise last week.
+function reviewWeekStart(weekStart, now = new Date()) {
+  const ws = weekStartOf(now, weekStart);
+  return now.getDay() === (weekStart + 6) % 7 ? ws : addDays(ws, -7);
+}
+
+// data = { name, settings, punches: [{ts, kind, site_id, job_id, site, job}], leave: [{kind, start_date, end_date, hours_per_day}], approval }
+function weekView(data, ws) {
+  const st = { ...WK_DEFAULTS, ...(data.settings || {}) };
+  const punches = (data.punches || []).map(p => ({ ...p, employee_id: 'me' }));
+  const [t] = computeTimesheet(punches, [{ id: 'me', name: data.name, active: true }], st, ws, addDays(ws, 6));
+  const siteName = {}, jobName = {};
+  for (const p of data.punches || []) { if (p.site_id && p.site) siteName[p.site_id] = p.site; if (p.job_id && p.job) jobName[p.job_id] = p.job; }
+  let leaveH = 0, issues = 0;
+  const rows = [];
+  for (let i = 0; i < 7; i++) {
+    const d = addDays(ws, i), dk = ymd(d);
+    const sh = t.shifts.filter(s => ymd(s.in) === dk);
+    const lv = (data.leave || []).filter(l => l.start_date <= dk && l.end_date >= dk);
+    const lines = sh.map(s => {
+      if (s.issues.some(x => x !== 'Still clocked in')) issues++;
+      const out = s.out ? fmtTime(s.out) : s.open ? 'still clocked in' : '<b style="color:#b91c1c">no clock-out</b>';
+      return `${fmtTime(s.in)} to ${out}${s.breakMin >= 1 ? ` · break ${Math.round(s.breakMin)} min` : ''}${s.lunchMin ? ` · lunch ${Math.round(s.lunchMin)} min` : ''}${siteName[s.site] ? ' · ' + esc(siteName[s.site]) : ''}${jobName[s.job] ? ' · job ' + esc(jobName[s.job]) : ''}`;
+    });
+    for (const l of lv) { leaveH += Number(l.hours_per_day); lines.push(`${esc(WK_LEAVE[l.kind] || 'Time off')}: ${Number(l.hours_per_day)} hrs`); }
+    const m = sh.reduce((a, s) => a + s.workMin, 0);
+    rows.push(`<tr><td style="white-space:nowrap;vertical-align:top"><b>${d.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' })}</b></td>
+      <td style="font-size:14px">${lines.join('<br>') || '<span style="color:#94a3b8">nothing</span>'}</td><td style="text-align:right;vertical-align:top">${m ? hrs(m) : ''}</td></tr>`);
+  }
+  const html = `<table style="width:100%;border-collapse:collapse" class="wk">${rows.join('')}
+    <tr><td colspan="2" style="text-align:right"><b>Hours worked</b>${t.otMin ? ` <span style="font-size:13px">(${hrs(t.regMin)} regular + ${hrs(t.otMin)} overtime)</span>` : ''}</td><td style="text-align:right"><b>${hrs(t.workMin)}</b></td></tr>
+    ${leaveH ? `<tr><td colspan="2" style="text-align:right">Approved time off</td><td style="text-align:right">${leaveH.toFixed(2)}</td></tr>` : ''}</table>
+    ${st.autoLunch ? `<p style="font-size:13px;color:#64748b">A ${st.autoLunchMinutes}-minute lunch is taken out on days over ${st.autoLunchAfterHours} hours.</p>` : ''}
+    ${issues ? `<p style="color:#b91c1c;font-weight:600">${issues} shift${issues > 1 ? 's have' : ' has'} a missing punch. Tap "Something's missing" and tell the office the right time.</p>` : ''}`;
+  return { html, minutes: Math.round(t.workMin), t, empty: !t.shifts.length && !leaveH };
+}
+
+function approvalText(a) {
+  if (!a) return '';
+  const when = new Date(a.at).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  return a.status === 'approved' ? `You approved these hours on ${when}.` : `You told the office something is missing (${when}): "${esc(a.note || '')}"`;
+}
+
+/* app side: review modal on the site iPad or the phone. Calls back when closed. */
+function openWeekReview(emp, onDone) {
+  const ws = reviewWeekStart(settings().weekStart);
+  const m = openModal(`${modalHead('Your hours: week of ' + ws.toLocaleDateString([], { month: 'short', day: 'numeric' }))}<div id="wr-body" class="muted">Loading…</div>`, { sticky: true, onClose: () => onDone && onDone() });
+  if (S.view === 'kiosk') K.panel = m;
+  (async () => {
+    const r = await S.sb.rpc('kiosk_week', { p_employee: emp.id, p_week: ymd(ws) });
+    if (r.error) { $('#wr-body', m.el).innerHTML = `<div class="err">${esc(isNetErr(r.error) ? 'Needs internet. Try again later.' : errMsg(r.error))}</div><button type="button" data-close>Close</button>`; $$('[data-close]', m.el).forEach(b => b.onclick = () => m.close()); return; }
+    const v = weekView(r.data, ws);
+    $('#wr-body', m.el).classList.remove('muted');
+    $('#wr-body', m.el).innerHTML = `${v.html}<p class="small">${approvalText(r.data.approval)}</p>
+      <div id="wr-miss" hidden><label>What's missing or wrong? (day, time and job)</label><textarea id="wr-note" maxlength="500" style="width:100%;min-height:70px"></textarea></div>
+      <div class="err" id="wr-err"></div>
+      <div class="act-btns"><button type="button" class="ok" id="wr-ok">My hours are correct</button><button type="button" class="warn" id="wr-bad">Something's missing</button><button type="button" class="sec" data-close>Later</button></div>`;
+    $$('[data-close]', m.el).forEach(b => b.onclick = () => m.close());
+    const send = async ok => {
+      const note = ok ? '' : $('#wr-note', m.el).value.trim();
+      if (!ok && !note) { $('#wr-miss', m.el).hidden = false; $('#wr-bad', m.el).textContent = 'Send to the office'; $('#wr-note', m.el).focus(); return; }
+      const q = await S.sb.rpc('kiosk_approve_week', { p_employee: emp.id, p_week: ymd(ws), p_ok: ok, p_note: note, p_minutes: v.minutes });
+      if (q.error || (q.data && q.data.error)) { $('#wr-err', m.el).textContent = q.error ? errMsg(q.error) : q.data.error; return; }
+      toast(ok ? 'Thanks! Hours approved.' : 'Sent to the office.', 'ok', 4000); m.close();
+    };
+    $('#wr-ok', m.el).onclick = () => send(true);
+    $('#wr-bad', m.el).onclick = () => send(false);
+  })();
+  return m;
+}
+// Should we ask this person to review their hours? Resolves to true/false (false when offline).
+async function needsWeekReview(emp) {
+  if (emp.clocks_in === false) return false;
+  try {
+    const ws = reviewWeekStart(settings().weekStart);
+    const r = await S.sb.rpc('kiosk_week', { p_employee: emp.id, p_week: ymd(ws) });
+    if (r.error || r.data.approval) return false;
+    return !weekView(r.data, ws).empty;
+  } catch (e) { return false; }
+}
+
 /* ===================== admin ===================== */
 const TABS = [['time', 'Timesheets'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['access', 'Access'], ['settings', 'Settings']];
 const A = { tab: 'time', idleT: null };
@@ -2190,6 +2382,8 @@ async function tabTime() {
   try {
     A.punches = await loadPunches(A.from, A.to);
     A.leave = await leaveHours(A.from, A.to);
+    const aq = await db().from('time_approvals').select('*').gte('week_start', ymd(addDays(parseYmd(A.from), -6))).lte('week_start', A.to);
+    A.appr = aq.error ? null : aq.data;
     ts = sheet();
   } catch (e) { $('#t-out').innerHTML = `<div class="err">${esc(errMsg(e))}</div>`; return; }
   if (st.savePhotos && !A.purged) { A.purged = true; db().rpc('purge_old_photos', { p_days: st.photoDays }).then(() => { }, () => { }); }
@@ -2197,16 +2391,31 @@ async function tabTime() {
   if (ts.some(t => t.sites.none)) siteCols.push({ id: 'none', name: 'Phone / no site' });
   $('#t-out').classList.remove('muted');
   $('#t-out').innerHTML = !ts.length ? '<p class="muted">No employees yet. Add them in the Employees tab.</p>' : `<table>
-    <tr><th>Employee</th><th class="num">Regular</th><th class="num">Overtime</th><th class="num">Total</th><th class="num">Sick</th><th class="num">Other time off</th>${siteCols.map(s => `<th class="num hide-sm">${esc(s.name)}</th>`).join('')}<th>Flags</th></tr>
+    <tr><th>Employee</th><th class="num">Regular</th><th class="num">Overtime</th><th class="num">Total</th><th class="num">Sick</th><th class="num">Other time off</th>${siteCols.map(s => `<th class="num hide-sm">${esc(s.name)}</th>`).join('')}<th>Employee OK'd</th><th>Flags</th></tr>
     ${ts.map(t => `<tr class="click" data-emp="${t.emp.id}"><td><b>${esc(t.emp.name)}</b>${t.emp.active ? '' : ' <span class="pill">inactive</span>'}</td>
       <td class="num">${hrs(t.regMin)}</td><td class="num">${t.otMin ? '<b>' + hrs(t.otMin) + '</b>' : '0.00'}</td><td class="num">${hrs(t.workMin)}</td><td class="num">${lv(t, 'sick')}</td><td class="num">${lv(t, 'other')}</td>
       ${siteCols.map(s => `<td class="num hide-sm">${t.sites[s.id] ? hrs(t.sites[s.id]) : ''}</td>`).join('')}
-      <td>${t.issues ? `<span class="pill warn">${t.issues} to fix</span>` : ''}${t.shifts.some(s => s.open) ? ' <span class="pill ok">on the clock</span>' : ''}</td></tr>`).join('')}
+      <td>${apprCell(t)}</td><td>${t.issues ? `<span class="pill warn">${t.issues} to fix</span>` : ''}${t.shifts.some(s => s.open) ? ' <span class="pill ok">on the clock</span>' : ''}</td></tr>`).join('')}
     <tr><td><b>Total</b></td><td class="num"><b>${hrs(sum(ts, 'regMin'))}</b></td><td class="num"><b>${hrs(sum(ts, 'otMin'))}</b></td><td class="num"><b>${hrs(sum(ts, 'workMin'))}</b></td><td class="num"><b>${ts.reduce((a, t) => a + ((A.leave[t.emp.id] || {}).sick || 0), 0).toFixed(2)}</b></td><td class="num"><b>${ts.reduce((a, t) => a + ((A.leave[t.emp.id] || {}).other || 0), 0).toFixed(2)}</b></td>${siteCols.map(s => `<td class="num hide-sm"><b>${hrs(ts.reduce((a, t) => a + (t.sites[s.id] || 0), 0))}</b></td>`).join('')}<td></td></tr>
   </table><p class="small muted">Click a person to see their days and punches, fix mistakes, or add missed punches. Overtime is weekly, over ${st.otWeekly} hours.${st.autoLunch ? ` A ${st.autoLunchMinutes}-minute lunch is taken out on days over ${st.autoLunchAfterHours} hours.` : ''} Shifts count on the day they started.${A.site ? ' Showing only shifts that started at ' + esc(siteName(A.site)) + '.' : ''}</p>`;
   $$('[data-emp]').forEach(r => r.onclick = () => openEmpSheet(r.dataset.emp));
   $('#t-csv1').onclick = () => exportSummary(ts, siteCols);
   $('#t-csv2').onclick = () => exportShifts(ts);
+}
+// Did the employee approve the pay week(s) in this range?
+function apprCell(t) {
+  if (!A.appr || t.emp.clocks_in === false) return '';
+  const st = settings(); const weeks = [];
+  for (let w = weekStartOf(parseYmd(A.from), st.weekStart); ymd(w) <= A.to; w = addDays(w, 7)) weeks.push(w);
+  const mine = weeks.map(w => A.appr.find(a => a.employee_id === t.emp.id && a.week_start === ymd(w)));
+  const bad = mine.filter(a => a && a.status === 'disputed');
+  if (bad.length) return bad.map(a => `<span class="pill warn" title="${esc(a.note || '')}">Says missing</span><div class="small" style="max-width:220px">${esc(a.note || '')}</div>`).join('');
+  if (mine.every(a => a)) {
+    const one = weeks.length === 1 && ymd(addDays(weeks[0], 6)) === A.to && A.from === ymd(weeks[0]);
+    const changed = one && Math.abs(Number(mine[0].minutes) - Math.round(t.workMin)) > 1;
+    return `<span class="pill ok">Approved</span>${changed ? ` <span class="pill" title="Hours were ${hrs(Number(mine[0].minutes))} when approved">changed after</span>` : ''}`;
+  }
+  return weeks.some(w => addDays(w, 6) <= startOfDay(new Date())) ? '<span class="muted small">not yet</span>' : '';
 }
 function lv(t, k) { const v = ((A.leave || {})[t.emp.id] || {})[k] || 0; return v ? v.toFixed(2) : ''; }
 function sum(a, k) { return a.reduce((x, t) => x + t[k], 0); }
@@ -2229,8 +2438,8 @@ function sheet() {
   return ts;
 }
 function exportSummary(ts, siteCols) {
-  const rows = [['Employee', 'Employee code', 'Regular hours', 'Overtime hours', 'Total hours', 'Sick hours', 'Other time off hours', ...S.data.sites.map(s => 'Hours at ' + s.name), 'Hours by phone / no site', 'Issues', 'From', 'To']];
-  for (const t of ts) rows.push([t.emp.name, t.emp.emp_code || '', hrs(t.regMin), hrs(t.otMin), hrs(t.workMin), lv(t, 'sick') || '0.00', lv(t, 'other') || '0.00', ...S.data.sites.map(s => hrs(t.sites[s.id] || 0)), hrs(t.sites.none || 0), t.issues, A.from, A.to]);
+  const rows = [['Employee', 'Employee code', 'Regular hours', 'Overtime hours', 'Total hours', 'Sick hours', 'Other time off hours', ...S.data.sites.map(s => 'Hours at ' + s.name), 'Hours by phone / no site', 'Issues', 'Employee approved', 'From', 'To']];
+  for (const t of ts) rows.push([t.emp.name, t.emp.emp_code || '', hrs(t.regMin), hrs(t.otMin), hrs(t.workMin), lv(t, 'sick') || '0.00', lv(t, 'other') || '0.00', ...S.data.sites.map(s => hrs(t.sites[s.id] || 0)), hrs(t.sites.none || 0), t.issues, apprCell(t).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), A.from, A.to]);
   download(`faceclock-summary-${A.from}-to-${A.to}.csv`, csv(rows));
 }
 function exportShifts(ts) {
