@@ -100,7 +100,7 @@ const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
 // Separate storage key and per-tab storage, so this page never signs an iPad out and the session ends when the tab closes.
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { storageKey: 'fc-forms-auth', storage: window.sessionStorage, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false } });
-const KIND = { w4: 'W-4 (federal tax)', g4: 'G-4 (Georgia tax)', i9: 'I-9 Section 1', direct_deposit: 'Direct deposit', info_change: 'Address & contact', handbook: 'Handbook acknowledgment' };
+const KIND = { w4: 'W-4 (federal tax)', g4: 'G-4 (Georgia tax)', i9: 'I-9 Section 1', documents: 'Base access documents', direct_deposit: 'Direct deposit', info_change: 'Address & contact', handbook: 'Handbook acknowledgment' };
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const show = id => ['login', 'enroll', 'mfa', 'app', 'setup'].forEach(x => $(x).hidden = x !== id);
@@ -148,7 +148,7 @@ $('out').onclick = async () => { await sb.auth.signOut(); location.reload(); };
 // ---------- list ----------
 async function openApp() {
   const v = await sb.rpc('fc_forms_version');
-  if (v.error || Number(v.data) < 2) return show('setup');
+  if (v.error || Number(v.data) < 3) return show('setup');
   show('app'); loadList();
 }
 document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { tab = b.dataset.tab; document.querySelectorAll('[data-tab]').forEach(x => x.classList.toggle('on', x === b)); loadList(); });
@@ -195,10 +195,10 @@ async function openPdf(id) {
 }
 async function buildPdf(r) {
   const { PDFDocument, StandardFonts, rgb } = PDFLib;
-  const tpl = { w4: 'forms/fw4-2026.pdf', g4: 'forms/g4.pdf', i9: 'forms/i9.pdf', direct_deposit: 'forms/direct-deposit.pdf', info_change: 'forms/employee-info-change.pdf' }[r.kind];
+  const tpl = { documents: null, handbook: null, w4: 'forms/fw4-2026.pdf', g4: 'forms/g4.pdf', i9: 'forms/i9.pdf', direct_deposit: 'forms/direct-deposit.pdf', info_change: 'forms/employee-info-change.pdf' }[r.kind];
   const pdf = tpl ? await PDFDocument.load(await (await fetch(tpl)).arrayBuffer()) : await PDFDocument.create();
-  if (!tpl) pdf.addPage([612, 792]);
   const form = pdf.getForm(), d = r.data || {};
+  if (!tpl) pdf.addPage([612, 792]);
   const font = await pdf.embedFont(StandardFonts.Helvetica), bold = await pdf.embedFont(StandardFonts.HelveticaBold);
   const sig = await pdf.embedPng(r.signature);
   const set = (name, v) => {
@@ -281,6 +281,14 @@ async function buildPdf(r) {
     form.flatten();
     drawSig(135, 121, 260, 22);
     for (let i = pdf.getPageCount() - 1; i >= 1; i--) pdf.removePage(i);
+  } else if (r.kind === 'documents') {
+    const name = r.employees ? r.employees.name : r.signed_name;
+    page1.drawText('Base access documents', { x: 50, y: 730, size: 20, font: bold });
+    page1.drawText(`Employee: ${name}`, { x: 50, y: 700, size: 12, font });
+    page1.drawText(`Uploaded: ${new Date(r.signed_at).toLocaleString('en-US')}`, { x: 50, y: 682, size: 12, font });
+    let yy = 650;
+    (r.attachments || []).forEach((a, i) => { page1.drawText(`${i + 1}. ${a.label}`, { x: 60, y: yy, size: 12, font }); yy -= 18; });
+    page1.drawText('Each document is on its own page after the signature record.', { x: 50, y: yy - 12, size: 10, font, color: rgb(0.3, 0.35, 0.45) });
   } else if (r.kind === 'i9') {
     // Section 1 is filled and locked. Section 2 stays fillable for the office.
     const mdy = iso => iso ? iso.replace(/^(\d{4})-(\d{2})-(\d{2})$/, '$2/$3/$1') : '';
@@ -329,6 +337,7 @@ async function buildPdf(r) {
   };
   line('Electronic signature record', { size: 16, bold: true, gap: 28 });
   line(`Form: ${KIND[r.kind]}${d.year ? ' (' + d.year + ')' : ''}${d.rev ? ' (Rev. ' + d.rev + ')' : ''}${d.edition ? ' (Edition ' + d.edition + ')' : ''}`);
+  if (r.kind === 'documents') line('Collected for military base access. Not for I-9 purposes: for the I-9 the employee chooses which acceptable documents to present.');
   if (r.kind === 'i9') line('The employee confirmed no preparer or translator helped complete Section 1. Section 2 is left for the employer to complete after examining documents.');
   line(`Employee: ${r.employees ? r.employees.name : ''}`);
   line(`Typed signature: ${r.signed_name}`);
@@ -341,6 +350,13 @@ async function buildPdf(r) {
   const s = Math.min(300 / sig.width, 80 / sig.height); y -= sig.height * s;
   pg.drawImage(sig, { x: 50, y, width: sig.width * s, height: sig.height * s }); y -= 24;
   line(`Device / browser: ${(r.user_agent || '').slice(0, 160)}`, { size: 8.5, gap: 30 });
+  for (const a of (r.attachments || [])) {
+    const img = await pdf.embedJpg(a.image), pg2 = pdf.addPage([612, 792]);
+    pg2.drawText(a.label, { x: 50, y: 740, size: 14, font: bold });
+    pg2.drawText(r.employees ? r.employees.name : r.signed_name, { x: 50, y: 722, size: 10, font });
+    const sc = Math.min(512 / img.width, 660 / img.height);
+    pg2.drawImage(img, { x: 50, y: 705 - img.height * sc, width: img.width * sc, height: img.height * sc });
+  }
   if (r.attachment) {
     const img = await pdf.embedJpg(r.attachment);
     const p3 = pdf.addPage([612, 792]);

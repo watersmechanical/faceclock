@@ -60,11 +60,12 @@
   <!-- Step 2: pick a form -->
   <div class="card" id="choose" hidden>
     <h2>Hi, <span id="who"></span>. Which form?</h2>
-    <p class="muted small" style="margin:0">New employees: please do all six.</p>
+    <p class="muted small" style="margin:0">New employees: please do all seven as soon as you accept the job. The base access documents must be approved before you can start.</p>
     <div class="pick">
       <button type="button" data-kind="w4"><b>Federal tax (W-4)</b><span>How much federal income tax to withhold</span></button>
       <button type="button" data-kind="g4"><b>Georgia tax (G-4)</b><span>How much Georgia income tax to withhold</span></button>
       <button type="button" data-kind="i9"><b>I-9, Section 1</b><span>Proof you can work in the U.S. (new hires)</span></button>
+      <button type="button" data-kind="documents"><b>Base access documents</b><span>Driver's license and birth certificate</span></button>
       <button type="button" data-kind="direct_deposit"><b>Direct deposit</b><span>Where your paycheck goes</span></button>
       <button type="button" data-kind="info_change"><b>Address &amp; contact</b><span>Address, phone, emergency contact</span></button>
       <button type="button" data-kind="handbook"><b>Employee handbook</b><span>Read it and sign that you did (new hires)</span></button>
@@ -175,6 +176,16 @@
         <div class="legal" data-jurat>I am aware that federal law provides for imprisonment and/or fines for false statements, or the use of false documents, in connection with the completion of this form. I attest, under penalty of perjury, that this information, including my selection of the box attesting to my citizenship or immigration status, is true and correct.</div>
       </div>
 
+      <!-- Document uploads -->
+      <div data-form="documents">
+        <h2>Base access documents</h2>
+        <p class="muted small" style="margin:0">To work on military bases, you must be approved before you start. The base requires your <b>driver's license (front and back)</b> and your <b>birth certificate</b>. Take clear photos of the originals with all four corners showing and no glare.</p>
+        <p class="muted small" style="margin:8px 0 0">These are for base access only. For your I-9, you choose which acceptable documents to show the office.</p>
+        <div id="docrows"></div>
+        <button type="button" class="sec" id="adddoc" style="width:auto;margin-top:10px;padding:8px 16px">+ Add another photo</button>
+        <div class="legal" data-jurat>I certify that these are true, unaltered photos of my own documents. I authorize Waters Mechanical, Inc. to use them to request access for me to job sites, including military installations.</div>
+      </div>
+
       <!-- Direct deposit -->
       <div data-form="direct_deposit">
         <h2>Direct deposit</h2>
@@ -235,15 +246,15 @@
   </form>
 
   <div class="card done" id="ok" hidden></div>
-  <p class="muted small" style="text-align:center">Your forms go straight to the office and can't be viewed from this page. Questions? Call (912) 789-4127.</p>
+  <p class="muted small" style="text-align:center">Your forms go straight to the office and can't be viewed from this page. Questions? Call (912) 654-2829.</p>
 </main>
 <script>
 const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
-const TITLES = { w4: 'Form W-4', g4: 'Form G-4', i9: 'Form I-9 Section 1', direct_deposit: 'direct deposit form', info_change: 'address and contact form', handbook: 'employee handbook acknowledgment' };
+const TITLES = { w4: 'Form W-4', g4: 'Form G-4', i9: 'Form I-9 Section 1', documents: 'ID documents', direct_deposit: 'direct deposit form', info_change: 'address and contact form', handbook: 'employee handbook acknowledgment' };
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-let creds = null, kind = null, photo = null;
+let creds = null, kind = null, photo = null, docPayload = null;
 
 async function rpc(fn, args) {
   const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, {
@@ -379,6 +390,17 @@ function collect() {
     d.state = d.state.toUpperCase();
     return d;
   }
+  if (k === 'documents') {
+    const list = docs.filter(d => d && d.image).map(d => ({ label: d.label === 'Other' ? ('Other: ' + (d.other || 'document')).slice(0, 100) : d.label, image: d.image }));
+    if (!list.length) throw new Error('Add at least one photo.');
+    const need = ["Driver's license (front)", "Driver's license (back)", 'Birth certificate'].filter(n => !list.some(d => d.label === n));
+    if (need.length) throw new Error('The base requires: ' + need.join(', ') + '.');
+    if (docs.some(d => d && !d.image)) throw new Error('Add a photo for each document, or remove the empty ones.');
+    const total = list.reduce((n, d) => n + d.image.length, 0);
+    if (total > 7500000) throw new Error('The photos are too large together. Send them in two batches.');
+    docPayload = list;
+    return { count: list.length, labels: list.map(d => d.label) };
+  }
   if (k === 'direct_deposit') {
     const d = { bank1: val(k, 'bank1'), type1: val(k, 'type1'), routing1: val(k, 'routing1'), account1: val(k, 'account1').replace(/\s/g, ''), amount1: 'ALL' };
     if (!d.bank1) throw new Error('Enter your bank name.');
@@ -417,7 +439,9 @@ $('ff').addEventListener('submit', ev => { ev.preventDefault(); busy($('fgo'), $
   data.jurat = panel(kind).querySelector('[data-jurat]').textContent.trim();
   data.signed_local = new Date().toLocaleString('en-US');
   const r = await rpc('web_submit_form', { ...creds, p_kind: kind, p_data: data, p_signed_name: signed, p_signature: pad.png(),
-    p_user_agent: navigator.userAgent, p_attachment: kind === 'direct_deposit' ? photo : null });
+    p_user_agent: navigator.userAgent, p_attachment: kind === 'direct_deposit' ? photo : null,
+    p_attachments: kind === 'documents' ? docPayload : null });
+  if (kind === 'documents') { resetDocs(); docPayload = null; }
   panel(kind).querySelectorAll('input,select').forEach(i => { if (i.type === 'checkbox' || i.type === 'radio') i.checked = false; else if (i.type !== 'file' && i.name !== 'state' && i.type !== 'number') i.value = ''; });
   photo = null; $('photo').value = ''; $('photoPrev').hidden = true;
   $('ok').innerHTML = `<h2>Sent</h2><p style="margin:0">Thanks, ${esc(r.name)}. Your ${TITLES[kind]} was signed and sent to the office.</p><button type="button" id="more">Fill out another form</button><button type="button" class="sec" id="bye">I'm done</button>`;
@@ -425,6 +449,39 @@ $('ff').addEventListener('submit', ev => { ev.preventDefault(); busy($('fgo'), $
   $('more').onclick = () => show('choose');
   $('bye').onclick = () => $('signout').onclick();
 }); });
+
+
+// ---------- document uploads ----------
+const DOC_TYPES = ["Driver's license (front)", "Driver's license (back)", 'U.S. passport or passport card', 'Social Security card', 'Birth certificate', 'Permanent resident card (front)', 'Permanent resident card (back)', 'State ID card (front)', 'State ID card (back)', 'Military ID', 'Other'];
+let docs = [];
+async function shrink(file, max = 1600, q = 0.75) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = url; });
+    const s = Math.min(1, max / Math.max(img.width, img.height));
+    const c = document.createElement('canvas'); c.width = Math.round(img.width * s); c.height = Math.round(img.height * s);
+    const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(img, 0, 0, c.width, c.height);
+    return c.toDataURL('image/jpeg', q);
+  } finally { URL.revokeObjectURL(url); }
+}
+function addDocRow(type) {
+  const i = docs.length; docs.push({ label: type || DOC_TYPES[0], image: null, other: '' });
+  const row = document.createElement('div'); row.className = 'card'; row.style.cssText = 'padding:14px;margin:12px 0 0';
+  row.innerHTML = `<label style="margin-top:0">Document</label><select>${DOC_TYPES.map(t => `<option${t === docs[i].label ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select>
+    <input placeholder="What is it?" maxlength="60" hidden style="margin-top:8px">
+    <label>Photo</label><input type="file" accept="image/*"><img class="preview" hidden alt="">
+    <button type="button" class="sec" style="width:auto;margin-top:8px;padding:6px 12px">Remove</button>`;
+  const [sel, other, file, img, rm] = [row.querySelector('select'), row.querySelector('input[maxlength]'), row.querySelector('input[type=file]'), row.querySelector('img'), row.querySelector('button')];
+  sel.onchange = () => { docs[i].label = sel.value; other.hidden = sel.value !== 'Other'; };
+  other.oninput = () => { docs[i].other = other.value.trim(); };
+  file.onchange = async () => { docs[i].image = null; img.hidden = true; const f = file.files[0]; if (!f) return;
+    try { docs[i].image = await shrink(f); img.src = docs[i].image; img.hidden = false; } catch (e) { $('ferr').textContent = 'That photo could not be opened. Try another one.'; } };
+  rm.onclick = () => { docs[i] = null; row.remove(); };
+  $('docrows').appendChild(row);
+}
+function resetDocs() { docs = []; $('docrows').innerHTML = ''; addDocRow("Driver's license (front)"); addDocRow("Driver's license (back)"); addDocRow('Birth certificate'); }
+$('adddoc').onclick = () => addDocRow('Other');
+resetDocs();
 
 // ---------- signature pad ----------
 const pad = (() => {
