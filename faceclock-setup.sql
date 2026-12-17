@@ -276,6 +276,15 @@ create policy fc_read on public.punches for select to authenticated
 create policy fc_admin_insert on public.punches for insert to authenticated
   with check (public.fc_is_admin());
 
+-- Face required (added in version 2.12): PIN punches only for employees the office marks as an exception.
+alter table public.employees add column if not exists face_exempt boolean not null default false;
+create or replace function public.fc_require_face() returns boolean
+language sql stable security definer set search_path = public as $$
+  select coalesce((select (data->>'requireFace')::boolean from public.settings where id = 1), true)
+$$;
+grant execute on function public.fc_require_face() to authenticated;
+drop policy if exists fc_site_insert on public.punches;
+
 -- A site iPad can only add face/PIN punches for its own site, for "now"
 -- (up to 7 days late, so punches saved during an internet outage can catch up).
 create policy fc_site_insert on public.punches for insert to authenticated
@@ -283,6 +292,8 @@ create policy fc_site_insert on public.punches for insert to authenticated
     public.fc_role() = 'site'
     and site_id = public.fc_site()
     and method in ('face','pin')
+    and (method = 'face' or not public.fc_require_face()
+         or exists (select 1 from public.employees e where e.id = employee_id and e.face_exempt))
     and created_by = auth.uid()
     and ts between now() - interval '7 days' and now() + interval '5 minutes'
     and (not public.fc_require_location()
@@ -782,7 +793,7 @@ grant execute on function public.kiosk_week(uuid, date) to authenticated;
 grant execute on function public.kiosk_approve_week(uuid, date, boolean, text, numeric) to authenticated;
 
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 10 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 11 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

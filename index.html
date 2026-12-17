@@ -382,6 +382,15 @@ create policy fc_read on public.punches for select to authenticated
 create policy fc_admin_insert on public.punches for insert to authenticated
   with check (public.fc_is_admin());
 
+-- Face required (added in version 2.12): PIN punches only for employees the office marks as an exception.
+alter table public.employees add column if not exists face_exempt boolean not null default false;
+create or replace function public.fc_require_face() returns boolean
+language sql stable security definer set search_path = public as $$
+  select coalesce((select (data->>'requireFace')::boolean from public.settings where id = 1), true)
+$$;
+grant execute on function public.fc_require_face() to authenticated;
+drop policy if exists fc_site_insert on public.punches;
+
 -- A site iPad can only add face/PIN punches for its own site, for "now"
 -- (up to 7 days late, so punches saved during an internet outage can catch up).
 create policy fc_site_insert on public.punches for insert to authenticated
@@ -389,6 +398,8 @@ create policy fc_site_insert on public.punches for insert to authenticated
     public.fc_role() = 'site'
     and site_id = public.fc_site()
     and method in ('face','pin')
+    and (method = 'face' or not public.fc_require_face()
+         or exists (select 1 from public.employees e where e.id = employee_id and e.face_exempt))
     and created_by = auth.uid()
     and ts between now() - interval '7 days' and now() + interval '5 minutes'
     and (not public.fc_require_location()
@@ -888,7 +899,7 @@ grant execute on function public.kiosk_week(uuid, date) to authenticated;
 grant execute on function public.kiosk_approve_week(uuid, date, boolean, text, numeric) to authenticated;
 
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 10 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 11 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -897,12 +908,12 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.11.1';
+const APP_VERSION = '2.12';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
   company: '', otWeekly: 40, otMultiplier: 1.5, weekStart: 1, matchThreshold: 0.5,
-  blinkCheck: false, savePhotos: true, photoDays: 60, gps: false, requireLocation: false, autoLunch: true, autoLunchAfterHours: 6, autoLunchMinutes: 30, cooldownSec: 60, missedOutHours: 16
+  blinkCheck: false, requireFace: true, savePhotos: true, photoDays: 60, gps: false, requireLocation: false, autoLunch: true, autoLunchAfterHours: 6, autoLunchMinutes: 30, cooldownSec: 60, missedOutHours: 16
 };
 
 /* ---------- small helpers ---------- */
@@ -1011,6 +1022,7 @@ function makeClient(cfg, opts = {}) {
   });
 }
 
+function pinPunchOK(emp) { return !settings().requireFace || !!emp.face_exempt; }
 async function loadData(db) {
   const [sites, emps, jobs, st] = await Promise.all([
     db.from('sites').select('*').order('name'),
@@ -1392,7 +1404,7 @@ async function startKiosk(siteId) {
       <div class="k-cam"><video id="k-video" playsinline muted></video><div class="ring" id="k-ring"></div><div class="msg" id="k-msg">Starting camera…</div></div>
       <div class="k-side">
         <div class="k-box" style="flex:1;display:flex;flex-direction:column"><h3>On the clock now</h3><div class="k-list" id="k-list"></div></div>
-        <button type="button" class="k-big k-pin" id="k-pinbtn">Use PIN instead</button>
+        <button type="button" class="k-big k-pin" id="k-pinbtn">${settings().requireFace ? 'First time? Use your PIN' : 'Use PIN instead'}</button>
         <div class="small" style="color:#94a3b8;text-align:center;margin-top:8px">Time off &amp; questions from your phone:<br><b style="color:#cbd5e1">${esc(location.host + '/timeoff')}</b></div>
       </div>
     </div></div>`;
@@ -1569,7 +1581,7 @@ function openActionPanel(emp, method, photo) {
     const jobId = jobEl ? (jobEl.value || null) : (s.state !== 'off' ? s.job : null);
     if (jobEl) { const lj = LS.get('fc.lastJob', {}); lj[emp.id] = jobEl.value; LS.set('fc.lastJob', lj); }
     const kind = b.dataset.k; K.panel.close();
-    recordPunch(emp, kind, method, jobId, st.savePhotos ? photo : null);
+    recordPunch(emp, kind, method, jobId, st.savePhotos || method === 'pin' ? photo : null);   // PIN punches always keep a photo
   });
 }
 
@@ -1609,8 +1621,14 @@ function openPinPad() {
       if (r.error) throw r.error;
       const emp = r.data && empById(r.data);
       if (!emp) { pin = ''; show(); $('#pp-err', el).textContent = 'PIN not recognised'; busy = false; return; }
+      const enrolled = emp.face_descriptors && emp.face_descriptors.length;
+      if (!pinPunchOK(emp)) {
+        if (enrolled) { pin = ''; show(); $('#pp-err', el).textContent = 'Clock in with your face: look at the camera. If it keeps failing, see the office.'; busy = false; return; }
+        if (!Face.ready) { $('#pp-err', el).textContent = 'Face scan is still loading. Try again in a moment.'; busy = false; return; }
+        K.panel.close(); kioskSelfEnroll(emp, pin); return;
+      }
       K.panel.close();
-      if (!(emp.face_descriptors && emp.face_descriptors.length) && Face.ready && !(Date.now() - (LS.get('fc.declined', {})[emp.id] || 0) < 14 * 864e5)) kioskSelfEnroll(emp, pin);
+      if (!enrolled && Face.ready && !(Date.now() - (LS.get('fc.declined', {})[emp.id] || 0) < 14 * 864e5)) kioskSelfEnroll(emp, pin);
       else openActionPanel(emp, 'pin', snapPhoto(K.video));
     } catch (e) { busy = false; $('#pp-err', el).textContent = isNetErr(e) ? 'PIN needs internet. Use your face, or try again.' : errMsg(e); }
   });
@@ -1897,14 +1915,15 @@ function kioskSelfEnroll(emp, pin) {
   let running = true;
   K.panel = openModal(`${modalHead('Set up face clock-in · ' + emp.name)}<div id="se-step1">${consentFormHTML(emp, 'Please read, then sign below. This takes about a minute and you only do it once.')}
       <div class="err" id="se-err"></div>
-      <div class="row" style="margin-top:12px"><button type="button" class="sec" id="se-no">No thanks, I'll use my PIN</button><span class="grow"></span><button type="button" class="ok" id="se-agree">I agree · Sign</button></div></div>
+      <div class="row" style="margin-top:12px"><button type="button" class="sec" id="se-no">${pinPunchOK(emp) ? "No thanks, I'll use my PIN" : 'Not now'}</button><span class="grow"></span><button type="button" class="ok" id="se-agree">I agree · Sign</button></div></div>
     <div id="se-step2" class="hidden"><p style="font-size:22px;font-weight:700;text-align:center" id="se-msg">Look at the camera</p>
       <div style="height:10px;background:#e2e8f0;border-radius:5px"><div id="se-bar" style="height:10px;width:0;background:var(--ok);border-radius:5px;transition:width .3s"></div></div>
       <div class="err" id="se-err2"></div><div class="row" style="margin-top:12px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button></div></div>`,
     { sticky: true, onClose: () => { running = false; K.panel = null; K.paused = false; K.cand = null; } });
   const el = K.panel.el;
   const getConsent = wireConsent(el, $('#se-err', el));
-  $('#se-no', el).onclick = () => { const dl = LS.get('fc.declined', {}); dl[emp.id] = Date.now(); LS.set('fc.declined', dl); const p = K.panel; p.close(); openActionPanel(emp, 'pin', snapPhoto(K.video), true); };
+  if (!pinPunchOK(emp)) $('#se-no', el).onclick = () => { K.panel.close(); toast('You need face clock-in to use the time clock. Talk to the office if you have questions.', 'bad', 6000); };
+  else $('#se-no', el).onclick = () => { const dl = LS.get('fc.declined', {}); dl[emp.id] = Date.now(); LS.set('fc.declined', dl); const p = K.panel; p.close(); openActionPanel(emp, 'pin', snapPhoto(K.video), true); };
   $('#se-agree', el).onclick = async () => {
     const c = getConsent(); if (!c) return;
     if (!Face.ready) { $('#se-err', el).textContent = 'Face recognition is still loading. Try again in a moment.'; return; }
@@ -1919,7 +1938,7 @@ function kioskSelfEnroll(emp, pin) {
     await loadData(S.sb).catch(() => { });
     const p = K.panel; p.close();
     toast('Face clock-in is set up. Next time, just look at the camera.', 'ok', 5000);
-    openActionPanel(empById(emp.id) || emp, 'pin', snapPhoto(K.video), true);
+    openActionPanel(empById(emp.id) || emp, 'face', snapPhoto(K.video), true);   // the face was just scanned
   };
 }
 
@@ -2041,7 +2060,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -2402,7 +2421,7 @@ async function tabTime() {
     ${ts.map(t => `<tr class="click" data-emp="${t.emp.id}"><td><b>${esc(t.emp.name)}</b>${t.emp.active ? '' : ' <span class="pill">inactive</span>'}</td>
       <td class="num">${hrs(t.regMin)}</td><td class="num">${t.otMin ? '<b>' + hrs(t.otMin) + '</b>' : '0.00'}</td><td class="num">${hrs(t.workMin)}</td><td class="num">${lv(t, 'sick')}</td><td class="num">${lv(t, 'other')}</td>
       ${siteCols.map(s => `<td class="num hide-sm">${t.sites[s.id] ? hrs(t.sites[s.id]) : ''}</td>`).join('')}
-      <td>${apprCell(t)}</td><td>${t.issues ? `<span class="pill warn">${t.issues} to fix</span>` : ''}${t.shifts.some(s => s.open) ? ' <span class="pill ok">on the clock</span>' : ''}</td></tr>`).join('')}
+      <td>${apprCell(t)}</td><td>${t.issues ? `<span class="pill warn">${t.issues} to fix</span>` : ''}${(n => n ? ` <span class="pill" title="Punches made with a PIN, not a face. Each has a photo.">${n} PIN punch${n > 1 ? 'es' : ''}</span>` : '')(t.shifts.reduce((a, s) => a + s.punches.filter(p => p.method === 'pin').length, 0))}${t.shifts.some(s => s.open) ? ' <span class="pill ok">on the clock</span>' : ''}</td></tr>`).join('')}
     <tr><td><b>Total</b></td><td class="num"><b>${hrs(sum(ts, 'regMin'))}</b></td><td class="num"><b>${hrs(sum(ts, 'otMin'))}</b></td><td class="num"><b>${hrs(sum(ts, 'workMin'))}</b></td><td class="num"><b>${ts.reduce((a, t) => a + ((A.leave[t.emp.id] || {}).sick || 0), 0).toFixed(2)}</b></td><td class="num"><b>${ts.reduce((a, t) => a + ((A.leave[t.emp.id] || {}).other || 0), 0).toFixed(2)}</b></td>${siteCols.map(s => `<td class="num hide-sm"><b>${hrs(ts.reduce((a, t) => a + (t.sites[s.id] || 0), 0))}</b></td>`).join('')}<td></td></tr>
   </table><p class="small muted">Click a person to see their days and punches, fix mistakes, or add missed punches. Overtime is weekly, over ${st.otWeekly} hours.${st.autoLunch ? ` A ${st.autoLunchMinutes}-minute lunch is taken out on days over ${st.autoLunchAfterHours} hours.` : ''} Shifts count on the day they started.${A.site ? ' Showing only shifts that started at ' + esc(siteName(A.site)) + '.' : ''}</p>`;
   $$('[data-emp]').forEach(r => r.onclick = () => openEmpSheet(r.dataset.emp));
@@ -2521,7 +2540,7 @@ function tabEmployees() {
     <div class="tablewrap"><table style="margin-top:10px"><tr><th>Name</th><th class="hide-sm">Employee #</th><th>Face</th><th>PIN</th><th>Status</th><th></th></tr>
     ${list.map(e => `<tr><td><b>${esc(e.name)}</b></td><td class="hide-sm">${esc(e.emp_code || '')}</td>
       <td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Enrolled</span>' : '<span class="pill">Not enrolled</span>'}${e.face_consent_at ? ` <button type="button" class="ghost sm" data-consent="${e.id}">Consent</button>` : ''}</td>
-      <td>${e.has_pin ? '<span class="pill blue">Set</span>' : '<span class="muted small">none</span>'}${e.has_ssn4 ? '' : ' <span class="muted small" title="No SSN digits, so they can\'t use the time-off website">· no SSN</span>'}</td>
+      <td>${e.has_pin ? '<span class="pill blue">Set</span>' : '<span class="muted small">none</span>'}${e.face_exempt ? ' <span class="pill warn" title="May clock in with PIN instead of face">PIN OK</span>' : ''}${e.has_ssn4 ? '' : ' <span class="muted small" title="No SSN digits, so they can\'t use the time-off website">· no SSN</span>'}</td>
       <td>${e.active ? (e.clocks_in === false ? '<span class="pill">Doesn\'t clock in</span>' : 'Active') : '<span class="muted">Inactive</span>'}</td>
       <td style="white-space:nowrap"><button type="button" class="sm" data-enroll="${e.id}">${e.face_descriptors && e.face_descriptors.length ? 'Re-enroll' : 'Enroll face'}</button> <button type="button" class="sm sec" data-edit="${e.id}">Edit</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted">No employees yet.</td></tr>'}
     </table></div></div>`;
@@ -2607,6 +2626,7 @@ function empForm(e) {
     ${e && e.has_pin ? '<label class="chk"><input type="checkbox" id="ef-pclear"> Remove PIN</label>' : ''}
     <label>Last 4 of SSN, for requesting time off on the website (${e && e.has_ssn4 ? 'saved, leave empty to keep it' : 'optional'})</label><input id="ef-s" inputmode="numeric" maxlength="4" autocomplete="off">
     ${e ? `<label class="chk"><input type="checkbox" id="ef-a" ${e.active ? 'checked' : ''}> Active (still works here)</label>` : ''}
+    <label class="chk"><input type="checkbox" id="ef-fx" ${e && e.face_exempt ? 'checked' : ''}> May clock in with PIN instead of face (exception, e.g. a medical or religious accommodation)</label>
     <label class="chk"><input type="checkbox" id="ef-ci" ${!e || e.clocks_in !== false ? 'checked' : ''}> Uses the time clock</label>
     <div class="muted small">Untick for owners or salaried staff. They won't show on timesheets unless they have time off, and they can still request time off.</div>
     <div class="err" id="ef-err"></div>
@@ -2621,6 +2641,7 @@ function empForm(e) {
     const row = { name, emp_code: $('#ef-c', m.el).value.trim() || null };
     if (e) row.active = $('#ef-a', m.el).checked;
     row.clocks_in = $('#ef-ci', m.el).checked;
+    row.face_exempt = $('#ef-fx', m.el).checked;
     const erasing = e && e.active && !row.active && e.face_descriptors && e.face_descriptors.length;
     if (erasing) { row.face_descriptors = []; row.face_consent_at = null; }
     const r = isNew ? await db().from('employees').insert(row).select('id').single() : await db().from('employees').update(row).eq('id', e.id).select('id').single();
@@ -2789,6 +2810,7 @@ function tabSettings() {
     <label class="chk"><input type="checkbox" id="s-photo" ${st.savePhotos ? 'checked' : ''}> Save a small photo with every punch</label>
     <div class="row"><label style="margin:0">Keep photos for</label><input id="s-pd" type="number" min="1" style="width:90px" value="${st.photoDays}"><span class="muted">days</span></div>
     <label class="chk"><input type="checkbox" id="s-gps" ${st.gps ? 'checked' : ''}> Record GPS location with punches</label>
+    <label class="chk"><input type="checkbox" id="s-reqface" ${st.requireFace ? 'checked' : ''}> Require face to clock in. PINs only work the first time (to set up their face), and for employees you mark as an exception. Stops people clocking in for each other.</label>
     <label class="chk"><input type="checkbox" id="s-reqloc" ${st.requireLocation ? 'checked' : ''}> Require location: block clock-ins when the iPad's Location Services are off, or when it's away from a site that has a location lock</label>
     <h3>Face recognition consent</h3>
     <p class="muted small">Employees sign this before their face is saved. Leave it empty to use the standard wording. Write {company} where your company name should go. Have your attorney review it for the states you work in.</p>
@@ -2816,7 +2838,7 @@ function tabSettings() {
   };
   $('#s-save').onclick = async () => {
     const n = (id, min) => { const v = Number($(id).value); return isFinite(v) && v >= min ? v : null; };
-    const data = { company: $('#s-company').value.trim(), otWeekly: n('#s-ot', 0), weekStart: Number($('#s-ws').value), matchThreshold: Number($('#s-thr').value), cooldownSec: n('#s-cd', 0), missedOutHours: n('#s-mo', 4), blinkCheck: $('#s-blink').checked, consentText: $('#s-consent').value.trim(), requireLocation: $('#s-reqloc').checked, autoLunch: $('#s-lunch').checked, autoLunchMinutes: n('#s-lunchm', 0), autoLunchAfterHours: n('#s-lunchh', 0), savePhotos: $('#s-photo').checked, photoDays: n('#s-pd', 1), gps: $('#s-gps').checked };
+    const data = { company: $('#s-company').value.trim(), otWeekly: n('#s-ot', 0), weekStart: Number($('#s-ws').value), matchThreshold: Number($('#s-thr').value), cooldownSec: n('#s-cd', 0), missedOutHours: n('#s-mo', 4), blinkCheck: $('#s-blink').checked, consentText: $('#s-consent').value.trim(), requireLocation: $('#s-reqloc').checked, requireFace: $('#s-reqface').checked, autoLunch: $('#s-lunch').checked, autoLunchMinutes: n('#s-lunchm', 0), autoLunchAfterHours: n('#s-lunchh', 0), savePhotos: $('#s-photo').checked, photoDays: n('#s-pd', 1), gps: $('#s-gps').checked };
     if (Object.values(data).some(v => v === null)) return $('#s-err').textContent = 'Check the numbers: one of them is not valid.';
     const { error } = await db().from('settings').update({ data }).eq('id', 1);
     if (error) return $('#s-err').textContent = errMsg(error);
