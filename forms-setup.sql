@@ -1,6 +1,6 @@
 -- =====================================================================
--- FaceClock: e-signed employee forms (W-4, G-4, I-9 Section 1, direct deposit, info change)
--- and document uploads (photos of ID and other papers)
+-- FaceClock: e-signed employee forms (W-4, G-4, I-9 Section 1, direct deposit, info change,
+--           employee handbook acknowledgment) and document uploads (photos of ID and other papers)
 -- Run this in Supabase > SQL Editor AFTER faceclock-setup.sql (version 7 or later).
 -- Safe to run again: it never deletes your data.
 --
@@ -18,7 +18,7 @@
 create table if not exists public.employee_forms (
   id            uuid primary key default gen_random_uuid(),
   employee_id   uuid not null references public.employees(id) on delete cascade,
-  kind          text not null check (kind in ('w4','g4','i9','direct_deposit','info_change','documents')),
+  kind          text not null check (kind in ('w4','g4','i9','direct_deposit','info_change','documents','handbook')),
   data          jsonb not null,
   signed_name   text not null,
   signature     text not null,            -- PNG data URL of the finger signature
@@ -30,7 +30,7 @@ create table if not exists public.employee_forms (
   entered_by    uuid references auth.users(id) on delete set null
 );
 alter table public.employee_forms drop constraint if exists employee_forms_kind_check;
-alter table public.employee_forms add constraint employee_forms_kind_check check (kind in ('w4','g4','i9','direct_deposit','info_change','documents'));
+alter table public.employee_forms add constraint employee_forms_kind_check check (kind in ('w4','g4','i9','direct_deposit','info_change','documents','handbook'));
 create index if not exists employee_forms_new on public.employee_forms (status, signed_at desc);
 
 alter table public.employee_forms enable row level security;
@@ -64,7 +64,7 @@ declare c record; v_name text; v_item jsonb;
 begin
   select * into c from public.web_check_employee(p_emp_code, p_pin);
   if c.err is not null then return jsonb_build_object('error', c.err); end if;
-  if p_kind is null or p_kind not in ('w4','g4','i9','direct_deposit','info_change','documents') then
+  if p_kind is null or p_kind not in ('w4','g4','i9','direct_deposit','info_change','documents','handbook') then
     return jsonb_build_object('error', 'Pick a form.'); end if;
   if p_data is null or jsonb_typeof(p_data) <> 'object' or length(p_data::text) > 20000 then
     return jsonb_build_object('error', 'The form could not be read. Try again.'); end if;
@@ -100,7 +100,7 @@ grant execute on function public.web_forms_login(text, text) to anon, authentica
 grant execute on function public.web_submit_form(text, text, text, jsonb, text, text, text, text, jsonb) to anon, authenticated;
 
 -- Lets the forms admin page check this script has been run.
-create or replace function public.fc_forms_version() returns int language sql immutable as $$ select 2 $$;
+create or replace function public.fc_forms_version() returns int language sql immutable as $$ select 3 $$;
 grant execute on function public.fc_forms_version() to authenticated;
 
 -- Done.

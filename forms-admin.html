@@ -100,7 +100,7 @@ const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
 // Separate storage key and per-tab storage, so this page never signs an iPad out and the session ends when the tab closes.
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { storageKey: 'fc-forms-auth', storage: window.sessionStorage, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false } });
-const KIND = { w4: 'W-4 (federal tax)', g4: 'G-4 (Georgia tax)', i9: 'I-9 Section 1', documents: 'Base access documents', direct_deposit: 'Direct deposit', info_change: 'Address & contact' };
+const KIND = { w4: 'W-4 (federal tax)', g4: 'G-4 (Georgia tax)', i9: 'I-9 Section 1', documents: 'Base access documents', direct_deposit: 'Direct deposit', info_change: 'Address & contact', handbook: 'Handbook acknowledgment' };
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const show = id => ['login', 'enroll', 'mfa', 'app', 'setup'].forEach(x => $(x).hidden = x !== id);
@@ -148,7 +148,7 @@ $('out').onclick = async () => { await sb.auth.signOut(); location.reload(); };
 // ---------- list ----------
 async function openApp() {
   const v = await sb.rpc('fc_forms_version');
-  if (v.error) return show('setup');
+  if (v.error || Number(v.data) < 3) return show('setup');
   show('app'); loadList();
 }
 document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { tab = b.dataset.tab; document.querySelectorAll('[data-tab]').forEach(x => x.classList.toggle('on', x === b)); loadList(); });
@@ -195,10 +195,10 @@ async function openPdf(id) {
 }
 async function buildPdf(r) {
   const { PDFDocument, StandardFonts, rgb } = PDFLib;
-  const tpl = { documents: null, w4: 'forms/fw4-2026.pdf', g4: 'forms/g4.pdf', i9: 'forms/i9.pdf', direct_deposit: 'forms/direct-deposit.pdf', info_change: 'forms/employee-info-change.pdf' }[r.kind];
+  const tpl = { documents: null, handbook: null, w4: 'forms/fw4-2026.pdf', g4: 'forms/g4.pdf', i9: 'forms/i9.pdf', direct_deposit: 'forms/direct-deposit.pdf', info_change: 'forms/employee-info-change.pdf' }[r.kind];
   const pdf = tpl ? await PDFDocument.load(await (await fetch(tpl)).arrayBuffer()) : await PDFDocument.create();
   const form = pdf.getForm(), d = r.data || {};
-  if (r.kind === 'documents') pdf.addPage([612, 792]);
+  if (!tpl) pdf.addPage([612, 792]);
   const font = await pdf.embedFont(StandardFonts.Helvetica), bold = await pdf.embedFont(StandardFonts.HelveticaBold);
   const sig = await pdf.embedPng(r.signature);
   const set = (name, v) => {
@@ -212,7 +212,35 @@ async function buildPdf(r) {
   const drawSig = (x, y, w, h) => { const s = Math.min(w / sig.width, h / sig.height); page1.drawImage(sig, { x, y, width: sig.width * s, height: sig.height * s }); };
   const erName = $('er_name').value.trim(), erEin = $('er_ein').value.trim(), erWh = $('er_wh').value.trim();
 
-  if (r.kind === 'w4') {
+  if (r.kind === 'handbook') {
+    // Signed acknowledgment page, laid out like the paper Handbook Signature Page
+    const name = r.employees ? r.employees.name : r.signed_name;
+    let y = 730;
+    const para = (t, size = 11, f = font, gap = 12) => {
+      let cur = '';
+      const out = l => { page1.drawText(l, { x: 60, y, size, font: f, color: rgb(0.06, 0.09, 0.16) }); y -= size + 5; };
+      for (const w of String(t).split(/\s+/)) { const tryL = cur ? cur + ' ' + w : w; if (f.widthOfTextAtSize(tryL, size) > 492 && cur) { out(cur); cur = w; } else cur = tryL; }
+      if (cur) out(cur); y -= gap;
+    };
+    para('Waters Mechanical, Inc.', 13, bold, 2);
+    para('Employee Handbook Acknowledgment', 16, bold, 18);
+    para(`Employee: ${name}`, 11, bold, 4);
+    para(`Handbook: ${d.handbook || 'Employee Handbook'}, revised ${d.revised || ''}`, 10.5, font, 4);
+    para('The employee checked: "I have read the entire Employee Handbook, including Appendix A and Appendix B."', 10.5, font, 16);
+    (d.jurat || '').split(/ (?=This handbook contains|By signing below|I understand that policies|I also understand)/).forEach(p => para(p, 11));
+    y -= 6;
+    const sw = Math.min(260 / sig.width, 50 / sig.height);
+    page1.drawImage(sig, { x: 60, y: y - sig.height * sw, width: sig.width * sw, height: sig.height * sw });
+    y -= 56;
+    page1.drawLine({ start: { x: 60, y }, end: { x: 330, y }, thickness: 0.8 }); y -= 13;
+    page1.drawText('Employee Signature', { x: 60, y, size: 9, font }); y -= 34;
+    page1.drawText(r.signed_name, { x: 60, y: y + 4, size: 11, font });
+    page1.drawLine({ start: { x: 60, y }, end: { x: 330, y }, thickness: 0.8 }); y -= 13;
+    page1.drawText('Employee Name (Print)', { x: 60, y, size: 9, font }); y -= 34;
+    page1.drawText(signedDate(r), { x: 60, y: y + 4, size: 11, font });
+    page1.drawLine({ start: { x: 60, y }, end: { x: 330, y }, thickness: 0.8 }); y -= 13;
+    page1.drawText('Date', { x: 60, y, size: 9, font });
+  } else if (r.kind === 'w4') {
     const P = 'topmostSubform[0].Page1[0].';
     set(P + 'Step1a[0].f1_01[0]', d.first); set(P + 'Step1a[0].f1_02[0]', d.last);
     set(P + 'Step1a[0].f1_03[0]', d.address); set(P + 'Step1a[0].f1_04[0]', d.citystatezip);

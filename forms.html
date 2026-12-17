@@ -60,7 +60,7 @@
   <!-- Step 2: pick a form -->
   <div class="card" id="choose" hidden>
     <h2>Hi, <span id="who"></span>. Which form?</h2>
-    <p class="muted small" style="margin:0">New employees: please do all six as soon as you accept the job. The base access documents must be approved before you can start.</p>
+    <p class="muted small" style="margin:0">New employees: please do all seven as soon as you accept the job. The base access documents must be approved before you can start.</p>
     <div class="pick">
       <button type="button" data-kind="w4"><b>Federal tax (W-4)</b><span>How much federal income tax to withhold</span></button>
       <button type="button" data-kind="g4"><b>Georgia tax (G-4)</b><span>How much Georgia income tax to withhold</span></button>
@@ -68,6 +68,7 @@
       <button type="button" data-kind="documents"><b>Base access documents</b><span>Driver's license and birth certificate</span></button>
       <button type="button" data-kind="direct_deposit"><b>Direct deposit</b><span>Where your paycheck goes</span></button>
       <button type="button" data-kind="info_change"><b>Address &amp; contact</b><span>Address, phone, emergency contact</span></button>
+      <button type="button" data-kind="handbook"><b>Employee handbook</b><span>Read it and sign that you did (new hires)</span></button>
     </div>
     <button type="button" class="sec" id="signout">Sign out</button>
   </div>
@@ -207,6 +208,15 @@
         <div class="legal" data-jurat>I authorize Waters Mechanical, Inc. to deposit my pay into the account(s) above, and to correct any deposit made in error. This stays in effect until I give the office a new form.</div>
       </div>
 
+      <!-- Employee handbook acknowledgment -->
+      <div data-form="handbook">
+        <h2>Employee handbook acknowledgment</h2>
+        <p class="muted small" style="margin:0">Read the whole handbook first, including the Construction Safety Program (Appendix A) and the Driver Safety Program (Appendix B). Then sign below.</p>
+        <p><a href="forms/employee-handbook.pdf" target="_blank" rel="noopener" id="hbLink"><b>Open the Employee Handbook (PDF)</b></a></p>
+        <label class="inline"><input type="checkbox" name="read"> I have read the entire Employee Handbook, including Appendix A and Appendix B.</label>
+        <div class="legal" data-jurat>I acknowledge that I have received and read a copy of the Employee Handbook for Waters Mechanical, Inc., revised April 30, 2026, including Appendix A (Construction Safety Program) and Appendix B (Driver Safety Program). This handbook contains important information regarding company policies and procedures. I understand that I am responsible for reviewing its contents and that I should consult the President or Human Resources with any questions not addressed within the handbook. By signing below, I acknowledge that this handbook outlines the policies and procedures of Waters Mechanical, Inc., and I agree to comply with all rules, policies, and procedures described in it. I further acknowledge and agree that this acknowledgment applies to the Employee Handbook in its entirety, including all attachments and referenced materials, specifically Appendix A and Appendix B. I understand that policies and procedures may be updated from time to time, and that any such changes will be communicated by the President of Waters Mechanical, Inc. I also understand that nothing in this handbook constitutes a guarantee of employment. My employment with Waters Mechanical, Inc. is at-will, meaning that either I or the company may terminate the employment relationship at any time, with or without cause or notice. By signing below, I acknowledge that it is my responsibility to read, understand, and comply with all policies, procedures, and expectations outlined in this handbook and its appendices.</div>
+      </div>
+
       <!-- Info change -->
       <div data-form="info_change">
         <h2>Address &amp; contact information</h2>
@@ -241,7 +251,7 @@
 <script>
 const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
-const TITLES = { w4: 'Form W-4', g4: 'Form G-4', i9: 'Form I-9 Section 1', documents: 'ID documents', direct_deposit: 'direct deposit form', info_change: 'address and contact form' };
+const TITLES = { w4: 'Form W-4', g4: 'Form G-4', i9: 'Form I-9 Section 1', documents: 'ID documents', direct_deposit: 'direct deposit form', info_change: 'address and contact form', handbook: 'employee handbook acknowledgment' };
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 let creds = null, kind = null, photo = null, docPayload = null;
@@ -407,6 +417,10 @@ function collect() {
     }
     if (!photo) throw new Error('Add a photo of a voided check or a letter from your bank.');
     return d;
+  }
+  if (k === 'handbook') {
+    if (!val(k, 'read')) throw new Error('Read the handbook, then check the box saying you read it.');
+    return { handbook: 'Employee Handbook, Safety Program and Driver Safety Program', revised: 'April 30, 2026', read: true };
   }
   const names = ['street', 'apt', 'city', 'state', 'zip', 'phone', 'email', 'ec_name', 'ec_rel', 'ec_phone'];
   const d = {}; names.forEach(n => d[n] = val(k, n));
