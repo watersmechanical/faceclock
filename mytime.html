@@ -25,7 +25,7 @@
   .err { color:var(--bad); font-weight:600; margin-top:10px; min-height:1em; }
   .wk td { padding:8px 6px; border-bottom:1px solid var(--line); }
   .status { padding:10px 12px; border-radius:10px; font-weight:600; margin-top:12px; }
-  .status.approved { background:#dcfce7; color:var(--ok); } .status.disputed { background:#fef3c7; color:var(--warn); }
+  .status.approved { background:#dcfce7; color:var(--ok); } .status.disputed, .status.due { background:#fef3c7; color:var(--warn); }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -34,7 +34,7 @@
 <main>
   <div class="card" id="login">
     <h1>Check and approve my hours</h1>
-    <p class="muted small" style="margin:0">Each pay week runs Monday to Sunday. On Sunday, look over your hours and approve them, or tell the office what's missing. Use the last 4 of your SSN and your time clock PIN.</p>
+    <p class="muted small" style="margin:0">Each pay week runs Monday to Sunday. On Sunday, look over your hours and approve them, or tell the office what's missing, <b>by Monday at 9 AM</b>. Use the last 4 of your SSN and your time clock PIN.</p>
     <form id="f" autocomplete="off">
       <div class="row">
         <div class="grow"><label for="code">Last 4 of SSN</label><input id="code" type="password" inputmode="numeric" maxlength="4" required></div>
@@ -163,6 +163,13 @@ function reviewWeekStart(weekStart, now = new Date()) {
   return now.getDay() === (weekStart + 6) % 7 ? ws : addDays(ws, -7);
 }
 
+// Hours are due by 9 AM the day after the pay week ends (Monday 9 AM for a Monday-Sunday week).
+function approvalDue(ws) { const d = addDays(ws, 7); d.setHours(9, 0, 0, 0); return d; }
+function dueText(ws) {
+  const d = approvalDue(ws), late = Date.now() > d.getTime();
+  return `${late ? 'Was due' : 'Due'} by ${d.toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' })} at 9 AM`;
+}
+
 // data = { name, settings, punches: [{ts, kind, site_id, job_id, site, job}], leave: [{kind, start_date, end_date, hours_per_day}], approval }
 function weekView(data, ws) {
   const st = { ...WK_DEFAULTS, ...(data.settings || {}) };
@@ -210,7 +217,7 @@ function openWeekReview(emp, onDone) {
     if (r.error) { $('#wr-body', m.el).innerHTML = `<div class="err">${esc(isNetErr(r.error) ? 'Needs internet. Try again later.' : errMsg(r.error))}</div><button type="button" data-close>Close</button>`; $$('[data-close]', m.el).forEach(b => b.onclick = () => m.close()); return; }
     const v = weekView(r.data, ws);
     $('#wr-body', m.el).classList.remove('muted');
-    $('#wr-body', m.el).innerHTML = `${v.html}<p class="small">${approvalText(r.data.approval)}</p>
+    $('#wr-body', m.el).innerHTML = `${r.data.approval ? '' : `<p style="font-weight:600;color:var(--warn)">${dueText(ws)}</p>`}${v.html}<p class="small">${approvalText(r.data.approval)}</p>
       <div id="wr-miss" hidden><label>What's missing or wrong? (day, time and job)</label><textarea id="wr-note" maxlength="500" style="width:100%;min-height:70px"></textarea></div>
       <div class="err" id="wr-err"></div>
       <div class="act-btns"><button type="button" class="ok" id="wr-ok">My hours are correct</button><button type="button" class="warn" id="wr-bad">Something's missing</button><button type="button" class="sec" data-close>Later</button></div>`;
@@ -261,7 +268,7 @@ async function load() {
   $('wtitle').textContent = `${data.name}: ${WS.toLocaleDateString([], { month: 'short', day: 'numeric' })} to ${addDays(WS, 6).toLocaleDateString([], { month: 'short', day: 'numeric' })}`;
   $('wbody').innerHTML = VIEW.html;
   const a = data.approval;
-  $('wstatus').innerHTML = a ? `<div class="status ${a.status}">${approvalText(a)}</div>` : '';
+  $('wstatus').innerHTML = a ? `<div class="status ${a.status}">${approvalText(a)}</div>` : (WS <= FIRST ? `<div class="status due">${dueText(WS)}</div>` : '');
   const thisWeek = weekStartOf(new Date(), (data.settings && data.settings.weekStart) || 1);
   const canAct = WS <= FIRST && !VIEW.empty;
   $('wact').hidden = !canAct; $('miss').hidden = true; $('note').value = ''; $('badb').textContent = "Something's missing";

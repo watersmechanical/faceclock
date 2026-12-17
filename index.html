@@ -897,7 +897,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.11';
+const APP_VERSION = '2.11.1';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -1558,7 +1558,7 @@ function openActionPanel(emp, method, photo) {
   $('#ap-to', K.panel.el).onclick = () => kioskLeave(emp);
   needsWeekReview(emp).then(need => {
     const d = K.panel === panelRef && $('#ap-wk', panelRef.el); if (!need || !d) return;
-    d.innerHTML = `<div class="pill warn" style="display:flex;gap:10px;align-items:center;margin-top:8px;padding:10px 12px"><span class="grow" style="font-size:16px">Please check and approve your hours for last week.</span><button type="button" class="sm" id="ap-wkgo">Review my hours</button></div>`;
+    d.innerHTML = `<div class="pill warn" style="display:flex;gap:10px;align-items:center;margin-top:8px;padding:10px 12px"><span class="grow" style="font-size:16px">Please check and approve your hours. ${esc(dueText(reviewWeekStart(settings().weekStart)))}.</span><button type="button" class="sm" id="ap-wkgo">Review my hours</button></div>`;
     $('#ap-wkgo', d).onclick = () => { panelRef.close(); openWeekReview(emp, () => openActionPanel(emp, method, photo)); };
   });
   recentRequests(emp.id).then(list => { if (K.panel === panelRef) { const d = $('#ap-leave', panelRef.el); if (d) d.innerHTML = leaveStatusHTML(list); } });
@@ -1977,7 +1977,7 @@ function renderMobile() {
         <p class="small muted" style="margin-top:12px">Each punch records your location and a quick selfie. Location Services must be on.</p>
       </div>
       <div class="card" style="margin-top:12px"><h3 style="margin-top:0">Today</h3>${todayList(emp.id)}</div>
-      <div class="card" style="margin-top:12px" id="mb-wk" hidden><div class="row"><div class="grow"><b>Check your hours</b><div class="muted small">Please approve last week's hours, or tell the office what's missing.</div></div><button type="button" class="sm" id="mb-wkgo">Review</button></div></div>
+      <div class="card" style="margin-top:12px" id="mb-wk" hidden><div class="row"><div class="grow"><b>Check your hours</b><div class="muted small">Please approve last week's hours, or tell the office what's missing. ${esc(dueText(reviewWeekStart(settings().weekStart)))}.</div></div><button type="button" class="sm" id="mb-wkgo">Review</button></div></div>
       <div class="card" style="margin-top:12px"><div class="row"><h3 class="grow" style="margin:0">Time off</h3><button type="button" class="sec sm" id="mb-leave">Request time off</button></div><div id="mb-leave-list"></div></div>
     </div></div>`;
   $('#mb-out').onclick = signOutDevice;
@@ -2211,6 +2211,13 @@ function reviewWeekStart(weekStart, now = new Date()) {
   return now.getDay() === (weekStart + 6) % 7 ? ws : addDays(ws, -7);
 }
 
+// Hours are due by 9 AM the day after the pay week ends (Monday 9 AM for a Monday-Sunday week).
+function approvalDue(ws) { const d = addDays(ws, 7); d.setHours(9, 0, 0, 0); return d; }
+function dueText(ws) {
+  const d = approvalDue(ws), late = Date.now() > d.getTime();
+  return `${late ? 'Was due' : 'Due'} by ${d.toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' })} at 9 AM`;
+}
+
 // data = { name, settings, punches: [{ts, kind, site_id, job_id, site, job}], leave: [{kind, start_date, end_date, hours_per_day}], approval }
 function weekView(data, ws) {
   const st = { ...WK_DEFAULTS, ...(data.settings || {}) };
@@ -2258,7 +2265,7 @@ function openWeekReview(emp, onDone) {
     if (r.error) { $('#wr-body', m.el).innerHTML = `<div class="err">${esc(isNetErr(r.error) ? 'Needs internet. Try again later.' : errMsg(r.error))}</div><button type="button" data-close>Close</button>`; $$('[data-close]', m.el).forEach(b => b.onclick = () => m.close()); return; }
     const v = weekView(r.data, ws);
     $('#wr-body', m.el).classList.remove('muted');
-    $('#wr-body', m.el).innerHTML = `${v.html}<p class="small">${approvalText(r.data.approval)}</p>
+    $('#wr-body', m.el).innerHTML = `${r.data.approval ? '' : `<p style="font-weight:600;color:var(--warn)">${dueText(ws)}</p>`}${v.html}<p class="small">${approvalText(r.data.approval)}</p>
       <div id="wr-miss" hidden><label>What's missing or wrong? (day, time and job)</label><textarea id="wr-note" maxlength="500" style="width:100%;min-height:70px"></textarea></div>
       <div class="err" id="wr-err"></div>
       <div class="act-btns"><button type="button" class="ok" id="wr-ok">My hours are correct</button><button type="button" class="warn" id="wr-bad">Something's missing</button><button type="button" class="sec" data-close>Later</button></div>`;
@@ -2413,8 +2420,10 @@ function apprCell(t) {
   if (mine.every(a => a)) {
     const one = weeks.length === 1 && ymd(addDays(weeks[0], 6)) === A.to && A.from === ymd(weeks[0]);
     const changed = one && Math.abs(Number(mine[0].minutes) - Math.round(t.workMin)) > 1;
-    return `<span class="pill ok">Approved</span>${changed ? ` <span class="pill" title="Hours were ${hrs(Number(mine[0].minutes))} when approved">changed after</span>` : ''}`;
+    const late = mine.some((a, i) => new Date(a.at) > approvalDue(weeks[i]));
+    return `<span class="pill ok">Approved</span>${late ? ' <span class="muted small">late</span>' : ''}${changed ? ` <span class="pill" title="Hours were ${hrs(Number(mine[0].minutes))} when approved">changed after</span>` : ''}`;
   }
+  if (weeks.some((w, i) => !mine[i] && Date.now() > approvalDue(w).getTime())) return '<span class="pill warn">Missed deadline</span>';
   return weeks.some(w => addDays(w, 6) <= startOfDay(new Date())) ? '<span class="muted small">not yet</span>' : '';
 }
 function lv(t, k) { const v = ((A.leave || {})[t.emp.id] || {})[k] || 0; return v ? v.toFixed(2) : ''; }
