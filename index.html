@@ -384,6 +384,7 @@ create policy fc_admin_insert on public.punches for insert to authenticated
 
 -- Face required (added in version 2.12): PIN punches only for employees the office marks as an exception.
 alter table public.employees add column if not exists face_exempt boolean not null default false;
+alter table public.employees add column if not exists pending boolean not null default false;   -- new hire signed up online, not yet approved
 create or replace function public.fc_require_face() returns boolean
 language sql stable security definer set search_path = public as $$
   select coalesce((select (data->>'requireFace')::boolean from public.settings where id = 1), true)
@@ -398,6 +399,7 @@ create policy fc_site_insert on public.punches for insert to authenticated
     public.fc_role() = 'site'
     and site_id = public.fc_site()
     and method in ('face','pin')
+    and not exists (select 1 from public.employees e where e.id = employee_id and e.pending)
     and (method = 'face' or not public.fc_require_face()
          or exists (select 1 from public.employees e where e.id = employee_id and e.face_exempt))
     and created_by = auth.uid()
@@ -560,7 +562,7 @@ create policy fc_mobile_insert on public.punches for insert to authenticated
     and created_by = auth.uid()
     and lat is not null and lng is not null
     and ts between now() - interval '7 days' and now() + interval '5 minutes'
-    and exists (select 1 from public.employees e where e.id = employee_id and e.active and e.clocks_in)
+    and exists (select 1 from public.employees e where e.id = employee_id and e.active and e.clocks_in and not e.pending)
   );
 
 -- ---------- Time-off requests (added in version 2.5) ----------
@@ -898,8 +900,66 @@ revoke all on function public.kiosk_approve_week(uuid, date, boolean, text, nume
 grant execute on function public.kiosk_week(uuid, date) to authenticated;
 grant execute on function public.kiosk_approve_week(uuid, date, boolean, text, numeric) to authenticated;
 
+-- ---------- New hires sign themselves up (added in version 2.13) ----------
+-- They need the code you set in Settings. They start as "pending": they can use the website (onboarding forms,
+-- time off) but can't clock in until you approve them in Employees.
+create table if not exists public.employee_contacts (
+  employee_id  uuid primary key references public.employees(id) on delete cascade,
+  phone        text,
+  email        text,
+  created_at   timestamptz not null default now()
+);
+alter table public.employee_contacts enable row level security;
+revoke all on public.employee_contacts from anon, authenticated;
+grant select, insert, update, delete on public.employee_contacts to authenticated;
+drop policy if exists fc_admin_all on public.employee_contacts;
+create policy fc_admin_all on public.employee_contacts for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin());
+
+create or replace function public.web_new_hire(p_code text, p_name text, p_phone text, p_email text, p_ssn4 text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare v_code text; v_name text := regexp_replace(trim(coalesce(p_name, '')), '\s+', ' ', 'g');
+        v_phone text := regexp_replace(coalesce(p_phone, ''), '[^0-9]', '', 'g'); v_emp uuid; v_pin text; d text[]; tries int := 0;
+begin
+  select nullif(trim(data->>'newHireCode'), '') into v_code from public.settings where id = 1;
+  if v_code is null then return jsonb_build_object('error', 'Online sign-up is turned off. Ask the office.'); end if;
+  if (select count(*) from public.web_attempts where emp_code = 'newhire-code' and not ok and at > now() - interval '1 hour') >= 10 then
+    return jsonb_build_object('error', 'Too many wrong tries. Try again in an hour, or ask the office.');
+  end if;
+  if upper(trim(coalesce(p_code, ''))) <> upper(v_code) then
+    insert into public.web_attempts (emp_code, ok) values ('newhire-code', false);
+    return jsonb_build_object('error', 'That company code is wrong. Ask the office for it.');
+  end if;
+  if (select count(*) from public.web_attempts where emp_code = 'newhire' and at > now() - interval '1 day') >= 25 then
+    return jsonb_build_object('error', 'Too many sign-ups today. Ask the office.');
+  end if;
+  if length(v_name) < 3 or length(v_name) > 80 or v_name !~ ' ' then return jsonb_build_object('error', 'Enter your first and last name.'); end if;
+  if length(v_phone) = 11 and left(v_phone, 1) = '1' then v_phone := substr(v_phone, 2); end if;
+  if length(v_phone) <> 10 then return jsonb_build_object('error', 'Enter your 10-digit cell phone number.'); end if;
+  if coalesce(p_email, '') <> '' and p_email !~ '^[^@\s]+@[^@\s]+\.[^@\s]+$' then return jsonb_build_object('error', 'Check your email address.'); end if;
+  if coalesce(p_ssn4, '') !~ '^[0-9]{4}$' then return jsonb_build_object('error', 'Enter the last 4 digits of your SSN.'); end if;
+  if exists (select 1 from public.employees e join public.employee_contacts c on c.employee_id = e.id where e.pending and c.phone = v_phone) then
+    return jsonb_build_object('error', 'You already signed up with this phone number. Ask the office for your PIN.');
+  end if;
+  insert into public.web_attempts (emp_code, ok) values ('newhire', true);
+  loop   -- a random 5-digit PIN nobody else has, not an easy pattern
+    tries := tries + 1; if tries > 50 then raise exception 'Could not make a PIN. Try again.'; end if;
+    v_pin := lpad((floor(random() * 100000))::int::text, 5, '0');
+    d := regexp_split_to_array(v_pin, '');
+    continue when (select count(distinct x) from unnest(d) x) < 3;
+    continue when exists (select 1 from public.employee_pins where pin_hash = crypt(v_pin, pin_hash));
+    exit;
+  end loop;
+  insert into public.employees (name, active, pending, clocks_in, has_pin, has_ssn4) values (v_name, true, true, true, true, true) returning id into v_emp;
+  insert into public.employee_pins (employee_id, pin_hash) values (v_emp, crypt(v_pin, gen_salt('bf', 8)));
+  insert into public.employee_ssn4 (employee_id, ssn4_hash) values (v_emp, crypt(p_ssn4, gen_salt('bf', 8)));
+  insert into public.employee_contacts (employee_id, phone, email) values (v_emp, v_phone, nullif(lower(trim(coalesce(p_email, ''))), ''));
+  return jsonb_build_object('name', v_name, 'pin', v_pin);
+end $$;
+revoke all on function public.web_new_hire(text, text, text, text, text) from public;
+grant execute on function public.web_new_hire(text, text, text, text, text) to anon, authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 11 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 12 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -908,12 +968,12 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.12.1';
+const APP_VERSION = '2.13';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
   company: '', otWeekly: 40, otMultiplier: 1.5, weekStart: 1, matchThreshold: 0.5,
-  blinkCheck: false, requireFace: true, savePhotos: true, photoDays: 60, gps: false, requireLocation: false, autoLunch: true, autoLunchAfterHours: 6, autoLunchMinutes: 30, cooldownSec: 60, missedOutHours: 16
+  blinkCheck: false, requireFace: true, newHireCode: '', savePhotos: true, photoDays: 60, gps: false, requireLocation: false, autoLunch: true, autoLunchAfterHours: 6, autoLunchMinutes: 30, cooldownSec: 60, missedOutHours: 16
 };
 
 /* ---------- small helpers ---------- */
@@ -1096,6 +1156,7 @@ function employeeLinksHTML() {
   return `<div class="card narrow" style="margin-top:14px"><h3 style="margin-top:0">Employees</h3>
     <div style="display:grid;gap:10px">
       <a class="btn-link" href="mytime.html">Check &amp; approve my hours</a>
+      <a class="btn-link sec" href="newhire.html">New hire? Sign up here</a>
       <a class="btn-link" href="timeoff.html">Request sick leave or time off</a>
       <a class="btn-link sec" href="https://eaccess.foundationsoft.com/" target="_blank" rel="noopener">View my paystubs (eAccess)</a>
       <a class="btn-link sec" href="https://watersmechanical.net/employees/onboarding/" target="_blank" rel="noopener">New hire onboarding</a>
@@ -1559,6 +1620,7 @@ function openActionPanel(emp, method, photo) {
   else btns = `<button type="button" class="ok" data-k="break_end">End break</button><button type="button" class="danger" data-k="out">Clock out</button>`;
   let status = 'Not clocked in';
   if (emp.clocks_in === false) { btns = ''; status = "You don't need to clock in. You can still request time off here."; }
+  if (emp.pending) { btns = ''; status = 'The office is still finishing your setup. You can clock in once they approve you.'; }
   if (s.state === 'working') status = `Clocked in since ${fmtTime(s.since || s.last.ts)}${s.site ? ' at ' + siteName(s.site) : ''}`;
   if (s.state === 'break') status = `On break since ${fmtTime(s.last.ts)}`;
   const warnStale = s.stale && s.last.kind !== 'out' ? `<p class="pill warn" style="display:block;margin-top:8px">Your last shift (${fmtDT(s.last.ts)}) has no clock-out. A manager will fix it.</p>` : '';
@@ -2065,7 +2127,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 11;
+const SCHEMA_VERSION = 12;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -2541,16 +2603,29 @@ function punchForm(p, emp, done) {
 function tabEmployees() {
   const list = S.data.employees;
   $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Employees</h2><button type="button" class="sec" id="e-pins">Random PINs…</button><button type="button" class="sec" id="e-imp">Import from file</button><button type="button" id="e-add">+ Add employee</button></div>
+    ${(p => p.length ? `<div class="card" style="border-left:4px solid var(--warn);margin:10px 0"><h3 style="margin-top:0">New hire sign-ups waiting for you (${p.length})</h3>
+      <p class="small muted">They signed themselves up online and can fill out onboarding forms. They can't clock in until you approve them. Add their Foundation employee # when you approve.</p>
+      <div class="tablewrap"><table><tr><th>Name</th><th>Phone</th><th>Email</th><th>Signed up</th><th></th></tr>${p.map(e => `<tr><td><b>${esc(e.name)}</b></td><td data-ph="${e.id}"></td><td data-em="${e.id}"></td><td>${fmtDT(e.created_at)}</td>
+      <td style="white-space:nowrap"><button type="button" class="sm ok" data-appr="${e.id}">Approve</button> <button type="button" class="sm sec" data-edit="${e.id}">Edit</button></td></tr>`).join('')}</table></div></div>` : '')(list.filter(e => e.pending))}
     <p class="muted small">Employees with a PIN can set up their own face at any site iPad. The first time they use their PIN, the iPad asks them to sign the consent and scans their face.</p>
     <div class="tablewrap"><table style="margin-top:10px"><tr><th>Name</th><th class="hide-sm">Employee #</th><th>Face</th><th>PIN</th><th>Status</th><th></th></tr>
     ${list.map(e => `<tr><td><b>${esc(e.name)}</b></td><td class="hide-sm">${esc(e.emp_code || '')}</td>
       <td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Enrolled</span>' : '<span class="pill">Not enrolled</span>'}${e.face_consent_at ? ` <button type="button" class="ghost sm" data-consent="${e.id}">Consent</button>` : ''}</td>
       <td>${e.has_pin ? '<span class="pill blue">Set</span>' : '<span class="muted small">none</span>'}${e.face_exempt ? ' <span class="pill warn" title="May clock in with PIN instead of face">PIN OK</span>' : ''}${e.has_ssn4 ? '' : ' <span class="muted small" title="No SSN digits, so they can\'t use the time-off website">· no SSN</span>'}</td>
-      <td>${e.active ? (e.clocks_in === false ? '<span class="pill">Doesn\'t clock in</span>' : 'Active') : '<span class="muted">Inactive</span>'}</td>
+      <td>${e.pending ? '<span class="pill warn">New sign-up</span>' : e.active ? (e.clocks_in === false ? '<span class="pill">Doesn\'t clock in</span>' : 'Active') : '<span class="muted">Inactive</span>'}</td>
       <td style="white-space:nowrap"><button type="button" class="sm" data-enroll="${e.id}">${e.face_descriptors && e.face_descriptors.length ? 'Re-enroll' : 'Enroll face'}</button> <button type="button" class="sm sec" data-edit="${e.id}">Edit</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted">No employees yet.</td></tr>'}
     </table></div></div>`;
   $('#e-add').onclick = () => empForm(null);
   $('#e-imp').onclick = importEmployees;
+  if (list.some(e => e.pending)) db().from('employee_contacts').select('*').then(r => { for (const c of r.data || []) { const a = $(`[data-ph="${c.employee_id}"]`), b = $(`[data-em="${c.employee_id}"]`); if (a) a.textContent = c.phone ? c.phone.replace(/(\d{3})(\d{3})(\d{4})/, '($1) $2-$3') : ''; if (b) b.textContent = c.email || ''; } });
+  $$('[data-appr]').forEach(b => b.onclick = async () => {
+    const e = empById(b.dataset.appr);
+    const code = await askNote('Approve ' + e.name, 'Foundation employee # (you can add it later)');
+    if (code === null) return;
+    const u = await db().from('employees').update({ pending: false, ...(code ? { emp_code: code } : {}) }).eq('id', e.id);
+    if (u.error) return toast(errMsg(u.error), 'bad');
+    await refreshData(); tabEmployees(); toast(e.name + ' can now clock in', 'ok');
+  });
   $('#e-pins').onclick = randomPins;
   $$('[data-consent]').forEach(b => b.onclick = () => showConsents(empById(b.dataset.consent)));
   $$('[data-edit]').forEach(b => b.onclick = () => empForm(empById(b.dataset.edit)));
@@ -2815,6 +2890,8 @@ function tabSettings() {
     <label class="chk"><input type="checkbox" id="s-photo" ${st.savePhotos ? 'checked' : ''}> Save a small photo with every punch</label>
     <div class="row"><label style="margin:0">Keep photos for</label><input id="s-pd" type="number" min="1" style="width:90px" value="${st.photoDays}"><span class="muted">days</span></div>
     <label class="chk"><input type="checkbox" id="s-gps" ${st.gps ? 'checked' : ''}> Record GPS location with punches</label>
+    <label>New hire sign-up code</label><input id="s-nhc" value="${esc(st.newHireCode || '')}" maxlength="30" placeholder="Leave empty to turn online sign-up off">
+    <p class="small muted" style="margin-top:4px">Give this code to new hires with the link <b>${esc(location.host)}/newhire</b>. They sign up, get a PIN, and can do onboarding. They show under Employees for you to approve before they can clock in.</p>
     <label class="chk"><input type="checkbox" id="s-reqface" ${st.requireFace ? 'checked' : ''}> Require face to clock in. PINs only work the first time (to set up their face), and for employees you mark as an exception. Stops people clocking in for each other.</label>
     <label class="chk"><input type="checkbox" id="s-reqloc" ${st.requireLocation ? 'checked' : ''}> Require location: block clock-ins when the iPad's Location Services are off, or when it's away from a site that has a location lock</label>
     <h3>Face recognition consent</h3>
@@ -2843,7 +2920,7 @@ function tabSettings() {
   };
   $('#s-save').onclick = async () => {
     const n = (id, min) => { const v = Number($(id).value); return isFinite(v) && v >= min ? v : null; };
-    const data = { company: $('#s-company').value.trim(), otWeekly: n('#s-ot', 0), weekStart: Number($('#s-ws').value), matchThreshold: Number($('#s-thr').value), cooldownSec: n('#s-cd', 0), missedOutHours: n('#s-mo', 4), blinkCheck: $('#s-blink').checked, consentText: $('#s-consent').value.trim(), requireLocation: $('#s-reqloc').checked, requireFace: $('#s-reqface').checked, autoLunch: $('#s-lunch').checked, autoLunchMinutes: n('#s-lunchm', 0), autoLunchAfterHours: n('#s-lunchh', 0), savePhotos: $('#s-photo').checked, photoDays: n('#s-pd', 1), gps: $('#s-gps').checked };
+    const data = { company: $('#s-company').value.trim(), otWeekly: n('#s-ot', 0), weekStart: Number($('#s-ws').value), matchThreshold: Number($('#s-thr').value), cooldownSec: n('#s-cd', 0), missedOutHours: n('#s-mo', 4), blinkCheck: $('#s-blink').checked, consentText: $('#s-consent').value.trim(), requireLocation: $('#s-reqloc').checked, requireFace: $('#s-reqface').checked, newHireCode: $('#s-nhc').value.trim(), autoLunch: $('#s-lunch').checked, autoLunchMinutes: n('#s-lunchm', 0), autoLunchAfterHours: n('#s-lunchh', 0), savePhotos: $('#s-photo').checked, photoDays: n('#s-pd', 1), gps: $('#s-gps').checked };
     if (Object.values(data).some(v => v === null)) return $('#s-err').textContent = 'Check the numbers: one of them is not valid.';
     const { error } = await db().from('settings').update({ data }).eq('id', 1);
     if (error) return $('#s-err').textContent = errMsg(error);

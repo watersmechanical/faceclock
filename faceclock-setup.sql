@@ -278,6 +278,7 @@ create policy fc_admin_insert on public.punches for insert to authenticated
 
 -- Face required (added in version 2.12): PIN punches only for employees the office marks as an exception.
 alter table public.employees add column if not exists face_exempt boolean not null default false;
+alter table public.employees add column if not exists pending boolean not null default false;   -- new hire signed up online, not yet approved
 create or replace function public.fc_require_face() returns boolean
 language sql stable security definer set search_path = public as $$
   select coalesce((select (data->>'requireFace')::boolean from public.settings where id = 1), true)
@@ -292,6 +293,7 @@ create policy fc_site_insert on public.punches for insert to authenticated
     public.fc_role() = 'site'
     and site_id = public.fc_site()
     and method in ('face','pin')
+    and not exists (select 1 from public.employees e where e.id = employee_id and e.pending)
     and (method = 'face' or not public.fc_require_face()
          or exists (select 1 from public.employees e where e.id = employee_id and e.face_exempt))
     and created_by = auth.uid()
@@ -454,7 +456,7 @@ create policy fc_mobile_insert on public.punches for insert to authenticated
     and created_by = auth.uid()
     and lat is not null and lng is not null
     and ts between now() - interval '7 days' and now() + interval '5 minutes'
-    and exists (select 1 from public.employees e where e.id = employee_id and e.active and e.clocks_in)
+    and exists (select 1 from public.employees e where e.id = employee_id and e.active and e.clocks_in and not e.pending)
   );
 
 -- ---------- Time-off requests (added in version 2.5) ----------
@@ -792,8 +794,66 @@ revoke all on function public.kiosk_approve_week(uuid, date, boolean, text, nume
 grant execute on function public.kiosk_week(uuid, date) to authenticated;
 grant execute on function public.kiosk_approve_week(uuid, date, boolean, text, numeric) to authenticated;
 
+-- ---------- New hires sign themselves up (added in version 2.13) ----------
+-- They need the code you set in Settings. They start as "pending": they can use the website (onboarding forms,
+-- time off) but can't clock in until you approve them in Employees.
+create table if not exists public.employee_contacts (
+  employee_id  uuid primary key references public.employees(id) on delete cascade,
+  phone        text,
+  email        text,
+  created_at   timestamptz not null default now()
+);
+alter table public.employee_contacts enable row level security;
+revoke all on public.employee_contacts from anon, authenticated;
+grant select, insert, update, delete on public.employee_contacts to authenticated;
+drop policy if exists fc_admin_all on public.employee_contacts;
+create policy fc_admin_all on public.employee_contacts for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin());
+
+create or replace function public.web_new_hire(p_code text, p_name text, p_phone text, p_email text, p_ssn4 text)
+returns jsonb language plpgsql security definer set search_path = public, extensions as $$
+declare v_code text; v_name text := regexp_replace(trim(coalesce(p_name, '')), '\s+', ' ', 'g');
+        v_phone text := regexp_replace(coalesce(p_phone, ''), '[^0-9]', '', 'g'); v_emp uuid; v_pin text; d text[]; tries int := 0;
+begin
+  select nullif(trim(data->>'newHireCode'), '') into v_code from public.settings where id = 1;
+  if v_code is null then return jsonb_build_object('error', 'Online sign-up is turned off. Ask the office.'); end if;
+  if (select count(*) from public.web_attempts where emp_code = 'newhire-code' and not ok and at > now() - interval '1 hour') >= 10 then
+    return jsonb_build_object('error', 'Too many wrong tries. Try again in an hour, or ask the office.');
+  end if;
+  if upper(trim(coalesce(p_code, ''))) <> upper(v_code) then
+    insert into public.web_attempts (emp_code, ok) values ('newhire-code', false);
+    return jsonb_build_object('error', 'That company code is wrong. Ask the office for it.');
+  end if;
+  if (select count(*) from public.web_attempts where emp_code = 'newhire' and at > now() - interval '1 day') >= 25 then
+    return jsonb_build_object('error', 'Too many sign-ups today. Ask the office.');
+  end if;
+  if length(v_name) < 3 or length(v_name) > 80 or v_name !~ ' ' then return jsonb_build_object('error', 'Enter your first and last name.'); end if;
+  if length(v_phone) = 11 and left(v_phone, 1) = '1' then v_phone := substr(v_phone, 2); end if;
+  if length(v_phone) <> 10 then return jsonb_build_object('error', 'Enter your 10-digit cell phone number.'); end if;
+  if coalesce(p_email, '') <> '' and p_email !~ '^[^@\s]+@[^@\s]+\.[^@\s]+$' then return jsonb_build_object('error', 'Check your email address.'); end if;
+  if coalesce(p_ssn4, '') !~ '^[0-9]{4}$' then return jsonb_build_object('error', 'Enter the last 4 digits of your SSN.'); end if;
+  if exists (select 1 from public.employees e join public.employee_contacts c on c.employee_id = e.id where e.pending and c.phone = v_phone) then
+    return jsonb_build_object('error', 'You already signed up with this phone number. Ask the office for your PIN.');
+  end if;
+  insert into public.web_attempts (emp_code, ok) values ('newhire', true);
+  loop   -- a random 5-digit PIN nobody else has, not an easy pattern
+    tries := tries + 1; if tries > 50 then raise exception 'Could not make a PIN. Try again.'; end if;
+    v_pin := lpad((floor(random() * 100000))::int::text, 5, '0');
+    d := regexp_split_to_array(v_pin, '');
+    continue when (select count(distinct x) from unnest(d) x) < 3;
+    continue when exists (select 1 from public.employee_pins where pin_hash = crypt(v_pin, pin_hash));
+    exit;
+  end loop;
+  insert into public.employees (name, active, pending, clocks_in, has_pin, has_ssn4) values (v_name, true, true, true, true, true) returning id into v_emp;
+  insert into public.employee_pins (employee_id, pin_hash) values (v_emp, crypt(v_pin, gen_salt('bf', 8)));
+  insert into public.employee_ssn4 (employee_id, ssn4_hash) values (v_emp, crypt(p_ssn4, gen_salt('bf', 8)));
+  insert into public.employee_contacts (employee_id, phone, email) values (v_emp, v_phone, nullif(lower(trim(coalesce(p_email, ''))), ''));
+  return jsonb_build_object('name', v_name, 'pin', v_pin);
+end $$;
+revoke all on function public.web_new_hire(text, text, text, text, text) from public;
+grant execute on function public.web_new_hire(text, text, text, text, text) to anon, authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 11 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 12 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
