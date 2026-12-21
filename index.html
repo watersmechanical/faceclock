@@ -971,7 +971,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.14';
+const APP_VERSION = '2.14.1';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -2651,15 +2651,19 @@ function randomPins() {
   const m = openModal(`${modalHead('Give employees a random PIN')}
     <p>Makes a 5-digit PIN for each person and opens slips you can print, cut and hand out. Each person gets a different PIN.</p>
     <label class="chk"><input type="radio" name="rp" value="new" checked> Only people without a PIN (${noPin.length})</label>
+    <label class="chk"><input type="radio" name="rp" value="pick"> Only the people I pick. <b>Replaces their current PIN.</b></label>
+    <div id="rp-pick" class="tablewrap" style="max-height:220px;overflow:auto;margin:4px 0 8px 28px;display:none">${act.slice().sort((a, b) => a.name.localeCompare(b.name)).map(e => `<label class="chk" style="margin:2px 0"><input type="checkbox" data-pick="${e.id}"> ${esc(e.name)}${e.has_pin ? '' : ' <span class="muted small">(no PIN yet)</span>'}</label>`).join('')}</div>
     <label class="chk"><input type="radio" name="rp" value="all"> Everyone active (${act.length}). <b>Replaces PINs people already use.</b></label>
     <p class="muted small">PINs are stored scrambled, so this is the only time you'll see them. Print the slips before closing.</p>
     <div class="err" id="rp-err"></div><div id="rp-out"></div>
     <div class="row" style="margin-top:14px"><span class="grow"></span><button type="button" class="sec" data-close>Close</button><button type="button" id="rp-go">Make PINs and print slips</button></div>`);
   const err = t => $('#rp-err', m.el).textContent = t;
+  $$('[name=rp]', m.el).forEach(r => r.onchange = () => { $('#rp-pick', m.el).style.display = $('[name=rp]:checked', m.el).value === 'pick' ? 'block' : 'none'; });
   $('#rp-go', m.el).onclick = async () => {
-    const all = $('[name=rp]:checked', m.el).value === 'all';
-    const list = (all ? act : noPin).slice().sort((a, b) => a.name.localeCompare(b.name));
-    if (!list.length) return err('Everyone active already has a PIN.');
+    const mode = $('[name=rp]:checked', m.el).value, all = mode === 'all';
+    const picked = new Set($$('[data-pick]:checked', m.el).map(c => c.dataset.pick));
+    const list = (all ? act : mode === 'pick' ? act.filter(e => picked.has(e.id)) : noPin).slice().sort((a, b) => a.name.localeCompare(b.name));
+    if (!list.length) return err(mode === 'pick' ? 'Tick at least one person.' : 'Everyone active already has a PIN.');
     if (all && !confirmBox()) return;
     const w = window.open('', '_blank');
     if (w) w.document.write('<p style="font-family:sans-serif">Making PINs…</p>');
