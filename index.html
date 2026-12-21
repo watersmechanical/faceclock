@@ -974,7 +974,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.15';
+const APP_VERSION = '2.16';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -1050,6 +1050,23 @@ async function copyText(t) {
 }
 
 /* ---------- modals ---------- */
+let _leaflet = null;
+function loadLeaflet() {
+  if (window.L && window.L.map) return Promise.resolve();
+  if (_leaflet) return _leaflet;
+  _leaflet = new Promise((res, rej) => {
+    const css = document.createElement('link'); css.rel = 'stylesheet';
+    css.href = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css';
+    css.integrity = 'sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY='; css.crossOrigin = '';
+    document.head.appendChild(css);
+    const js = document.createElement('script');
+    js.src = 'https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js';
+    js.integrity = 'sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo='; js.crossOrigin = '';
+    js.onload = () => res(); js.onerror = () => { _leaflet = null; rej(new Error('map failed to load')); };
+    document.head.appendChild(js);
+  });
+  return _leaflet;
+}
 function openModal(html, opts = {}) {
   const bg = document.createElement('div'); bg.className = 'modal-bg';
   bg.innerHTML = `<div class="modal ${opts.wide ? 'wide' : ''}">${html}</div>`;
@@ -2828,13 +2845,15 @@ function simpleList(table, title, fields, help) {
       ${table === 'sites' ? `<h3>Location lock (optional)</h3><p class="muted small">Stand at the job site with this device and tap the button, or type the coordinates from Google Maps. Leave empty to allow clock-ins anywhere.</p>
         <div class="row"><div class="grow"><label>Latitude</label><input id="sl-lat" inputmode="decimal" value="${r && r.lat != null ? r.lat : ''}"></div><div class="grow"><label>Longitude</label><input id="sl-lng" inputmode="decimal" value="${r && r.lng != null ? r.lng : ''}"></div>
         <div><label>Allowed distance (feet)</label><input id="sl-rad" type="number" min="150" step="50" value="${Math.round(((r && r.radius_m) || 300) * 3.28)}" style="width:120px"></div></div>
-        <div class="row" style="margin-top:8px"><button type="button" class="sec sm" id="sl-addr">Find from address</button><button type="button" class="sec sm" id="sl-here">Use this device's location</button><button type="button" class="ghost sm" id="sl-unlock">Remove lock</button><span class="small muted" id="sl-geo"></span></div>` : ''}
+        <div class="row" style="margin-top:8px"><button type="button" class="sec sm" id="sl-addr">Find from address</button><button type="button" class="sec sm" id="sl-here">Use this device's location</button><button type="button" class="ghost sm" id="sl-unlock">Remove lock</button><span class="small muted" id="sl-geo"></span></div>
+        <div class="row" style="margin-top:10px;align-items:center"><span class="small muted grow" id="sl-maphint">Preview of where clock-ins are allowed. Click the map or drag the pin to adjust.</span><button type="button" class="ghost sm" id="sl-layer">Satellite</button></div>
+        <div id="sl-map" style="height:260px;border-radius:12px;border:1px solid var(--line);margin-top:6px;background:#e2e8f0"></div>` : ''}
       ${r ? `<label class="chk"><input type="checkbox" id="sl-a" ${r.active ? 'checked' : ''}> Active</label>` : ''}<div class="err" id="sl-err"></div>
       <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="sl-go">Save</button></div>`);
     if (table === 'sites') {
       $('#sl-here', m.el).onclick = async () => {
         $('#sl-geo', m.el).textContent = 'Getting location…';
-        try { const p = await getPosition(); $('#sl-lat', m.el).value = p.lat.toFixed(6); $('#sl-lng', m.el).value = p.lng.toFixed(6); $('#sl-geo', m.el).textContent = `Got it (accurate to about ${Math.round(p.acc * 3.28)} ft)`; }
+        try { const p = await getPosition(); $('#sl-lat', m.el).value = p.lat.toFixed(6); $('#sl-lng', m.el).value = p.lng.toFixed(6); $('#sl-geo', m.el).textContent = `Got it (accurate to about ${Math.round(p.acc * 3.28)} ft)`; mapUpd(); }
         catch (e) { $('#sl-geo', m.el).textContent = errMsg(e); }
       };
       $('#sl-addr', m.el).onclick = async () => {
@@ -2844,10 +2863,46 @@ function simpleList(table, title, fields, help) {
           const r = await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=us&q=' + encodeURIComponent(q)).then(x => x.json());
           if (!r.length) return $('#sl-geo', m.el).textContent = "Couldn't find that address. Use the device's location at the site, or copy the numbers from Google Maps.";
           $('#sl-lat', m.el).value = (+r[0].lat).toFixed(6); $('#sl-lng', m.el).value = (+r[0].lon).toFixed(6);
-          $('#sl-geo', m.el).textContent = 'Found: ' + r[0].display_name.split(',').slice(0, 3).join(',');
+          $('#sl-geo', m.el).textContent = 'Found: ' + r[0].display_name.split(',').slice(0, 3).join(','); mapUpd();
         } catch (e) { $('#sl-geo', m.el).textContent = "Couldn't look it up right now."; }
       };
-      $('#sl-unlock', m.el).onclick = () => { $('#sl-lat', m.el).value = ''; $('#sl-lng', m.el).value = ''; };
+      $('#sl-unlock', m.el).onclick = () => { $('#sl-lat', m.el).value = ''; $('#sl-lng', m.el).value = ''; mapUpd(); };
+      // live map preview of the allowed clock-in radius
+      let map = null, pin = null, ring = null, base = null, sat = null, onSat = false;
+      const mapUpd = (fit = true) => {
+        if (!map) return;
+        const la = parseFloat($('#sl-lat', m.el).value), ln = parseFloat($('#sl-lng', m.el).value);
+        const rad = Math.max(45, Math.round((Number($('#sl-rad', m.el).value) || 1000) / 3.28));
+        if (!isFinite(la) || !isFinite(ln) || Math.abs(la) > 90 || Math.abs(ln) > 180) {
+          if (pin) { map.removeLayer(pin); map.removeLayer(ring); pin = ring = null; }
+          $('#sl-maphint', m.el).textContent = 'No location lock. Click the map to place the job site, or use the buttons above.';
+          return;
+        }
+        if (!pin) {
+          pin = L.marker([la, ln], { draggable: true }).addTo(map);
+          ring = L.circle([la, ln], { radius: rad, color: '#1d4ed8', weight: 2, fillColor: '#3b82f6', fillOpacity: 0.18 }).addTo(map);
+          pin.on('drag', e => ring.setLatLng(e.target.getLatLng()));
+          pin.on('dragend', e => { const g = e.target.getLatLng(); setPoint(g.lat, g.lng, false); });
+        } else { pin.setLatLng([la, ln]); ring.setLatLng([la, ln]); ring.setRadius(rad); }
+        $('#sl-maphint', m.el).textContent = `Blue circle = where clock-ins are allowed (${Math.round(rad * 3.28)} ft from the pin). Click the map or drag the pin to adjust.`;
+        if (fit) map.fitBounds(ring.getBounds(), { padding: [24, 24], maxZoom: 18 });
+      };
+      const setPoint = (la, ln, fit) => { $('#sl-lat', m.el).value = la.toFixed(6); $('#sl-lng', m.el).value = ln.toFixed(6); mapUpd(fit); };
+      loadLeaflet().then(() => {
+        if (!document.body.contains($('#sl-map', m.el))) return;
+        map = L.map($('#sl-map', m.el), { scrollWheelZoom: false }).setView([32.4, -83.2], 6);
+        base = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+        sat = L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19, attribution: 'Imagery &copy; Esri' });
+        map.on('click', e => setPoint(e.latlng.lat, e.latlng.lng, false));
+        setTimeout(() => { map.invalidateSize(); mapUpd(); }, 60);
+      }).catch(() => { $('#sl-maphint', m.el).textContent = "The map preview couldn't load (no internet?). The location lock still works."; $('#sl-map', m.el).style.display = 'none'; });
+      $('#sl-layer', m.el).onclick = () => {
+        if (!map) return; onSat = !onSat;
+        if (onSat) { map.removeLayer(base); sat.addTo(map); } else { map.removeLayer(sat); base.addTo(map); }
+        $('#sl-layer', m.el).textContent = onSat ? 'Map' : 'Satellite';
+      };
+      ['#sl-lat', '#sl-lng'].forEach(id => $(id, m.el).addEventListener('change', () => mapUpd()));
+      $('#sl-rad', m.el).addEventListener('input', () => mapUpd());
     }
     $('#sl-go', m.el).onclick = async () => {
       const row = {}; $$('[data-f]', m.el).forEach(i => row[i.dataset.f] = i.value.trim());
