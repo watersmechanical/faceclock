@@ -971,7 +971,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.14.1';
+const APP_VERSION = '2.14.2';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -1120,7 +1120,10 @@ async function boot() {
   readSetupLink();
   S.cfg = LS.get('fc.cfg', null);
   if (!S.cfg) return sessionStorage.getItem('fc.mgrSetup') ? renderSetup() : renderLanding();
-  if (!S.sb) S.sb = makeClient(S.cfg);
+  if (!S.sb) {
+    S.sb = makeClient(S.cfg);
+    S.sb.auth.onAuthStateChange(ev => { if (ev === 'SIGNED_OUT' && !S.signingOut && S.view !== 'login') setTimeout(boot, 0); });
+  }
   let session = null;
   try { session = (await S.sb.auth.getSession()).data.session; } catch (e) { }
   if (!session) return renderLogin();
@@ -1268,7 +1271,9 @@ async function signOutDevice() {
   const q = LS.get('fc.queue', []);
   if (q.length && !(await confirmBox('Unsent punches', `${q.length} punch(es) on this iPad have not reached the database yet. Signing out now keeps them on this iPad and sends them when someone signs in again here. Sign out anyway?`, 'Sign out', true))) return;
   stopKiosk();
-  try { await S.sb.auth.signOut(); } catch (e) { }
+  S.signingOut = true;
+  try { await S.sb.auth.signOut({ scope: 'local' }); } catch (e) { }
+  S.signingOut = false;
   LS.del('fc.me'); LS.del('fc.adminKioskSite'); S.me = null; S.admin = null;
   boot();
 }
@@ -1723,7 +1728,7 @@ function managerLogin() {
       if (error) throw error;
       const r = await db.from('app_users').select('role').eq('user_id', data.user.id).maybeSingle();
       if (r.error) throw r.error;
-      if (!r.data || r.data.role !== 'admin') { await db.auth.signOut(); throw new Error('That login is not an admin.'); }
+      if (!r.data || r.data.role !== 'admin') { await db.auth.signOut({ scope: 'local' }); throw new Error('That login is not an admin.'); }
       await loadData(db);
       const site = K.siteId;
       K.panel.close();
@@ -2416,7 +2421,7 @@ async function backToClock() {
   clearTimeout(A.idleT);
   $('#modals').innerHTML = '';
   const site = S.admin.returnSite;
-  try { await S.admin.db.auth.signOut(); } catch (e) { }
+  try { await S.admin.db.auth.signOut({ scope: 'local' }); } catch (e) { }
   S.admin = null;
   try { await loadData(S.sb); } catch (e) { }
   if (site) startKiosk(site); else boot();
