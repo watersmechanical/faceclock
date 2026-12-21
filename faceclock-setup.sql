@@ -852,8 +852,11 @@ end $$;
 revoke all on function public.web_new_hire(text, text, text, text, text) from public;
 grant execute on function public.web_new_hire(text, text, text, text, text) to anon, authenticated;
 
+-- Job address for each site (added in version 2.14)
+alter table public.sites add column if not exists address text;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 12 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 13 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

@@ -958,8 +958,11 @@ end $$;
 revoke all on function public.web_new_hire(text, text, text, text, text) from public;
 grant execute on function public.web_new_hire(text, text, text, text, text) to anon, authenticated;
 
+-- Job address for each site (added in version 2.14)
+alter table public.sites add column if not exists address text;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 12 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 13 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -968,7 +971,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.13';
+const APP_VERSION = '2.14';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -2127,7 +2130,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 12;
+const SCHEMA_VERSION = 13;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -2795,7 +2798,7 @@ function enrollFace(emp) {
 }
 
 /* ---------- sites + jobs ---------- */
-function tabSites() { simpleList('sites', 'Sites', [['name', 'Site name']], 'Each iPad belongs to one site. Every punch records the site it was made at. Lock a site to its location so its iPad only works at that address (turn on "Require location" in Settings).'); }
+function tabSites() { simpleList('sites', 'Sites', [['name', 'Site name'], ['address', 'Job address']], 'Each iPad belongs to one site. Every punch records the site it was made at. Lock a site to its location so its iPad only works at that address (turn on "Require location" in Settings).'); }
 function tabJobs() { simpleList('jobs', 'Jobs', [['code', 'Job / cost code'], ['name', 'Description']], 'Optional. If you add jobs, employees pick one when they clock in, and timesheets show hours per job.'); }
 function simpleList(table, title, fields, help) {
   const rows = S.data[table];
@@ -2807,7 +2810,7 @@ function simpleList(table, title, fields, help) {
       ${table === 'sites' ? `<h3>Location lock (optional)</h3><p class="muted small">Stand at the job site with this device and tap the button, or type the coordinates from Google Maps. Leave empty to allow clock-ins anywhere.</p>
         <div class="row"><div class="grow"><label>Latitude</label><input id="sl-lat" inputmode="decimal" value="${r && r.lat != null ? r.lat : ''}"></div><div class="grow"><label>Longitude</label><input id="sl-lng" inputmode="decimal" value="${r && r.lng != null ? r.lng : ''}"></div>
         <div><label>Allowed distance (feet)</label><input id="sl-rad" type="number" min="150" step="50" value="${Math.round(((r && r.radius_m) || 300) * 3.28)}" style="width:120px"></div></div>
-        <div class="row" style="margin-top:8px"><button type="button" class="sec sm" id="sl-here">Use this device's location</button><button type="button" class="ghost sm" id="sl-unlock">Remove lock</button><span class="small muted" id="sl-geo"></span></div>` : ''}
+        <div class="row" style="margin-top:8px"><button type="button" class="sec sm" id="sl-addr">Find from address</button><button type="button" class="sec sm" id="sl-here">Use this device's location</button><button type="button" class="ghost sm" id="sl-unlock">Remove lock</button><span class="small muted" id="sl-geo"></span></div>` : ''}
       ${r ? `<label class="chk"><input type="checkbox" id="sl-a" ${r.active ? 'checked' : ''}> Active</label>` : ''}<div class="err" id="sl-err"></div>
       <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="sl-go">Save</button></div>`);
     if (table === 'sites') {
@@ -2815,6 +2818,16 @@ function simpleList(table, title, fields, help) {
         $('#sl-geo', m.el).textContent = 'Getting location…';
         try { const p = await getPosition(); $('#sl-lat', m.el).value = p.lat.toFixed(6); $('#sl-lng', m.el).value = p.lng.toFixed(6); $('#sl-geo', m.el).textContent = `Got it (accurate to about ${Math.round(p.acc * 3.28)} ft)`; }
         catch (e) { $('#sl-geo', m.el).textContent = errMsg(e); }
+      };
+      $('#sl-addr', m.el).onclick = async () => {
+        const q = $('[data-f=address]', m.el).value.trim(); if (!q) return $('#sl-geo', m.el).textContent = 'Type the job address first.';
+        $('#sl-geo', m.el).textContent = 'Looking up…';
+        try {
+          const r = await fetch('https://nominatim.openstreetmap.org/search?format=json&limit=1&countrycodes=us&q=' + encodeURIComponent(q)).then(x => x.json());
+          if (!r.length) return $('#sl-geo', m.el).textContent = "Couldn't find that address. Use the device's location at the site, or copy the numbers from Google Maps.";
+          $('#sl-lat', m.el).value = (+r[0].lat).toFixed(6); $('#sl-lng', m.el).value = (+r[0].lon).toFixed(6);
+          $('#sl-geo', m.el).textContent = 'Found: ' + r[0].display_name.split(',').slice(0, 3).join(',');
+        } catch (e) { $('#sl-geo', m.el).textContent = "Couldn't look it up right now."; }
       };
       $('#sl-unlock', m.el).onclick = () => { $('#sl-lat', m.el).value = ''; $('#sl-lng', m.el).value = ''; };
     }
