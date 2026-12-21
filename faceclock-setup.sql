@@ -855,8 +855,11 @@ grant execute on function public.web_new_hire(text, text, text, text, text) to a
 -- Job address for each site (added in version 2.14)
 alter table public.sites add column if not exists address text;
 
+-- Jobs can belong to a site, so that site's iPad asks which one (added in version 2.15)
+alter table public.jobs add column if not exists site_id uuid references public.sites(id) on delete set null;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 13 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 14 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
