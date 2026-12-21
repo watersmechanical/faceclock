@@ -35,6 +35,7 @@ create index if not exists employee_forms_new on public.employee_forms (status, 
 
 alter table public.employee_forms enable row level security;
 revoke all on public.employee_forms from anon;
+grant select, update, delete on public.employee_forms to authenticated;   -- admins only, via the policy below
 drop policy if exists fc_admin_all on public.employee_forms;
 create policy fc_admin_all on public.employee_forms for all to authenticated
   using (public.fc_is_admin() and coalesce(auth.jwt() ->> 'aal', '') = 'aal2')
