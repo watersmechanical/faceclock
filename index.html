@@ -1047,8 +1047,26 @@ create policy fc_mobile_insert on public.punches for insert to authenticated
     and (kind <> 'in' or (job_id is not null and public.fc_job_in_reach(job_id, lat, lng)))
   );
 
+-- Employees who may clock in by phone from anywhere (added in version 2.27)
+alter table public.employees add column if not exists any_location boolean not null default false;
+drop policy if exists fc_mobile_insert on public.punches;
+create policy fc_mobile_insert on public.punches for insert to authenticated
+  with check (
+    public.fc_role() = 'mobile'
+    and employee_id = public.fc_employee()
+    and method = 'mobile'
+    and (site_id is null or site_id = (select j.site_id from public.jobs j where j.id = job_id))
+    and created_by = auth.uid()
+    and lat is not null and lng is not null
+    and ts between now() - interval '7 days' and now() + interval '5 minutes'
+    and exists (select 1 from public.employees e where e.id = employee_id and e.active and e.clocks_in and not e.pending)
+    and (kind <> 'in'
+         or (job_id is not null and public.fc_job_in_reach(job_id, lat, lng))
+         or exists (select 1 from public.employees e where e.id = employee_id and e.any_location))
+  );
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 18 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 19 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -1057,7 +1075,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.26';
+const APP_VERSION = '2.27';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -2193,6 +2211,17 @@ function renderMobile() {
 // Phone: list only the jobs whose site the person is standing at.
 async function nearbyJobs(fresh) {
   const sel = $('#mb-job'), hint = $('#mb-jobhint'); if (!sel) return;
+  const me = empById(S.me.employee_id);
+  if (me && me.any_location) {
+    const keep0 = M.pickJob || LS.get('fc.mobileJob', '');
+    const o2 = j => `<option value="${j.id}" ${j.id === keep0 ? 'selected' : ''}>${esc(j.code)} · ${esc(j.name)}</option>`;
+    const closed = S.data.jobs.filter(j => !j.active && jobPlace(j));
+    sel.innerHTML = `<option value="">— Choose job —</option><optgroup label="Open jobs">${S.data.jobs.filter(j => j.active).map(o2).join('')}</optgroup>${closed.length ? `<optgroup label="Closed jobs (warranty)">${closed.map(o2).join('')}</optgroup>` : ''}`;
+    if (keep0) sel.value = keep0;
+    hint.textContent = 'You can clock in from anywhere. Your location is still saved with each punch.';
+    if ($('#mb-loc')) $('#mb-loc').hidden = true;
+    return;
+  }
   if (fresh || !M.pos || Date.now() - M.pos.at > 90000) {
     if (fresh) { sel.innerHTML = '<option value="">Finding your location…</option>'; }
     try { M.pos = await getPosition(20000); }
@@ -2242,7 +2271,7 @@ async function mobilePunch(emp, kind) {
   try { pos = await getPosition(20000); }
   catch (e) { return fail('Location is required. Turn on Location Services (Settings → Privacy & Security → Location Services) and allow it for this website, then try again.'); }
   if (!running) return;
-  if (kind === 'in') {
+  if (kind === 'in' && !emp.any_location) {
     const site = jobPlace(empJob(jobId));
     if (!site) return fail("This job doesn't have a location set yet, so you can't clock in to it by phone. Call the office.");
     const d = meters(pos, site);
@@ -2278,7 +2307,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 18;
+const SCHEMA_VERSION = 19;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -3061,7 +3090,7 @@ function tabEmployees() {
       <option value="all" ${A.empShow === 'all' ? 'selected' : ''}>Everyone (${list.length})</option></select></div></div>
     <div class="tablewrap"><table style="margin-top:10px"><tr><th>Name</th><th class="hide-sm">Employee #</th><th>Face</th><th>PIN</th><th>Status</th><th></th></tr>
     ${shown.length ? '' : `<tr><td colspan="6" class="muted">${A.empShow === 'inactive' ? 'No inactive employees.' : 'No employees to show.'}</td></tr>`}
-    ${shown.map(e => `<tr><td><b>${esc(e.name)}</b>${e.trade ? `<div class="muted small">${esc(e.trade)}</div>` : ''}</td><td class="hide-sm">${esc(e.emp_code || '')}</td>
+    ${shown.map(e => `<tr><td><b>${esc(e.name)}</b>${e.trade ? `<div class="muted small">${esc(e.trade)}</div>` : ''}${e.any_location ? ' <span class="pill warn">Clocks in anywhere</span>' : ''}</td><td class="hide-sm">${esc(e.emp_code || '')}</td>
       <td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Enrolled</span>' : '<span class="pill">Not enrolled</span>'}${e.face_consent_at ? ` <button type="button" class="ghost sm" data-consent="${e.id}">Consent</button>` : ''}</td>
       <td>${e.has_pin ? '<span class="pill blue">Set</span>' : '<span class="muted small">none</span>'}${e.face_exempt ? ' <span class="pill warn" title="May clock in with PIN instead of face">PIN OK</span>' : ''}${e.has_ssn4 ? '' : ' <span class="muted small" title="No SSN digits, so they can\'t use the time-off website">· no SSN</span>'}</td>
       <td>${e.pending ? '<span class="pill warn">New sign-up</span>' : e.active ? (e.clocks_in === false ? '<span class="pill">Doesn\'t clock in</span>' : 'Active') : '<span class="muted">Inactive</span>'}</td>
@@ -3182,6 +3211,7 @@ function empForm(e) {
     ${e ? `<label class="chk"><input type="checkbox" id="ef-a" ${e.active ? 'checked' : ''}> Active (still works here)</label>` : ''}
     <label class="chk"><input type="checkbox" id="ef-fx" ${e && e.face_exempt ? 'checked' : ''}> May clock in with PIN instead of face (exception, e.g. a medical or religious accommodation)</label>
     <label class="chk"><input type="checkbox" id="ef-ci" ${!e || e.clocks_in !== false ? 'checked' : ''}> Uses the time clock</label>
+    <label class="chk"><input type="checkbox" id="ef-any" ${e && e.any_location ? 'checked' : ''}> May clock in by phone from anywhere (not just at the job site)</label>
     <div class="muted small">Untick for owners or salaried staff. They won't show on timesheets unless they have time off, and they can still request time off.</div>
     <div class="err" id="ef-err"></div>
     <div class="row" style="margin-top:14px">${e ? `<button type="button" class="ghost" style="color:var(--bad)" id="ef-del">Delete…</button>${e.face_descriptors && e.face_descriptors.length ? '<button type="button" class="ghost" id="ef-face">Erase face data</button>' : ''}` : ''}<span class="grow"></span><button type="button" class="sec" data-close>Cancel</button><button type="button" id="ef-go">Save</button></div>`);
@@ -3201,6 +3231,7 @@ function empForm(e) {
     if (e) row.active = $('#ef-a', m.el).checked;
     row.clocks_in = $('#ef-ci', m.el).checked;
     row.face_exempt = $('#ef-fx', m.el).checked;
+    if ($('#ef-any', m.el).checked || (e && 'any_location' in e)) row.any_location = $('#ef-any', m.el).checked;
     const erasing = e && e.active && !row.active && e.face_descriptors && e.face_descriptors.length;
     if (erasing) { row.face_descriptors = []; row.face_consent_at = null; }
     const r = isNew ? await db().from('employees').insert(row).select('id').single() : await db().from('employees').update(row).eq('id', e.id).select('id').single();

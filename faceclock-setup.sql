@@ -941,8 +941,26 @@ create policy fc_mobile_insert on public.punches for insert to authenticated
     and (kind <> 'in' or (job_id is not null and public.fc_job_in_reach(job_id, lat, lng)))
   );
 
+-- Employees who may clock in by phone from anywhere (added in version 2.27)
+alter table public.employees add column if not exists any_location boolean not null default false;
+drop policy if exists fc_mobile_insert on public.punches;
+create policy fc_mobile_insert on public.punches for insert to authenticated
+  with check (
+    public.fc_role() = 'mobile'
+    and employee_id = public.fc_employee()
+    and method = 'mobile'
+    and (site_id is null or site_id = (select j.site_id from public.jobs j where j.id = job_id))
+    and created_by = auth.uid()
+    and lat is not null and lng is not null
+    and ts between now() - interval '7 days' and now() + interval '5 minutes'
+    and exists (select 1 from public.employees e where e.id = employee_id and e.active and e.clocks_in and not e.pending)
+    and (kind <> 'in'
+         or (job_id is not null and public.fc_job_in_reach(job_id, lat, lng))
+         or exists (select 1 from public.employees e where e.id = employee_id and e.any_location))
+  );
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 18 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 19 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
