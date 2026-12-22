@@ -1386,7 +1386,7 @@ const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15
 const DEFAULT_SETTINGS = {
   company: '', otWeekly: 40, otMultiplier: 1.5, weekStart: 1, matchThreshold: 0.5,
   blinkCheck: false, requireFace: true, newHireCode: '', savePhotos: true, photoDays: 60, gps: false, requireLocation: false, autoLunch: true, autoLunchAfterHours: 6, autoLunchMinutes: 30, cooldownSec: 60, missedOutHours: 16,
-  otWarn: 32, fdnReg: '1', fdnOt: '2', fdnCC: '1'
+  otWarn: 32, fdnReg: 'REG', fdnOt: 'OT', fdnCC: '1'
 };
 
 /* ---------- small helpers ---------- */
@@ -1501,7 +1501,11 @@ const S = {
   view: null,
   admin: null           // {db, email, temp:boolean}
 };
-function settings() { return { ...DEFAULT_SETTINGS, ...(S.data.settings || {}) }; }
+function settings() {
+  const st = { ...DEFAULT_SETTINGS, ...(S.data.settings || {}) };
+  if (st.fdnReg === '1' && st.fdnOt === '2') { st.fdnReg = 'REG'; st.fdnOt = 'OT'; }   // old defaults from 2.28
+  return st;
+}
 function siteName(id) { const s = S.data.sites.find(x => x.id === id); return s ? s.name : (id ? 'Unknown site' : '—'); }
 function jobLabel(id) { const j = S.data.jobs.find(x => x.id === id); return j ? (j.code + (j.name ? ' · ' + j.name : '')) : ''; }
 function empById(id) { return S.data.employees.find(e => e.id === id); }
@@ -4016,7 +4020,7 @@ function tabSettings() {
   };
   $('#s-save').onclick = async () => {
     const n = (id, min) => { const v = Number($(id).value); return isFinite(v) && v >= min ? v : null; };
-    const data = { company: $('#s-company').value.trim(), otWeekly: n('#s-ot', 0), weekStart: Number($('#s-ws').value), matchThreshold: Number($('#s-thr').value), cooldownSec: n('#s-cd', 0), missedOutHours: n('#s-mo', 4), blinkCheck: $('#s-blink').checked, consentText: $('#s-consent').value.trim(), requireLocation: $('#s-reqloc').checked, requireFace: $('#s-reqface').checked, newHireCode: $('#s-nhc').value.trim(), autoLunch: $('#s-lunch').checked, autoLunchMinutes: n('#s-lunchm', 0), autoLunchAfterHours: n('#s-lunchh', 0), savePhotos: $('#s-photo').checked, photoDays: n('#s-pd', 1), gps: $('#s-gps').checked, otWarn: n('#s-otw', 0), fdnReg: $('#s-fr').value.trim() || '1', fdnOt: $('#s-fo').value.trim() || '2', fdnCC: $('#s-fcc').value.trim() };
+    const data = { company: $('#s-company').value.trim(), otWeekly: n('#s-ot', 0), weekStart: Number($('#s-ws').value), matchThreshold: Number($('#s-thr').value), cooldownSec: n('#s-cd', 0), missedOutHours: n('#s-mo', 4), blinkCheck: $('#s-blink').checked, consentText: $('#s-consent').value.trim(), requireLocation: $('#s-reqloc').checked, requireFace: $('#s-reqface').checked, newHireCode: $('#s-nhc').value.trim(), autoLunch: $('#s-lunch').checked, autoLunchMinutes: n('#s-lunchm', 0), autoLunchAfterHours: n('#s-lunchh', 0), savePhotos: $('#s-photo').checked, photoDays: n('#s-pd', 1), gps: $('#s-gps').checked, otWarn: n('#s-otw', 0), fdnReg: $('#s-fr').value.trim() || 'REG', fdnOt: $('#s-fo').value.trim() || 'OT', fdnCC: $('#s-fcc').value.trim() };
     if (Object.values(data).some(v => v === null)) return $('#s-err').textContent = 'Check the numbers: one of them is not valid.';
     const { error } = await db().from('settings').update({ data }).eq('id', 1);
     if (error) return $('#s-err').textContent = errMsg(error);
