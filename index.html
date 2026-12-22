@@ -1380,7 +1380,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.29';
+const APP_VERSION = '2.30';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -2016,25 +2016,37 @@ async function kioskLoop() {
 function handleDetection(det) {
   if (!K.active || K.panel || K.paused) return;
   const st = settings();
-  if (!det) { K.cand = null; K.unknown = 0; K.blink = null; setRing(''); setMsg('Look at the camera'); return; }
+  const graceMs = 1500;   // a brief miss (blinking, turning the head, dim light) keeps the match
+  if (!det) {
+    if (K.cand && Date.now() - K.cand.seen < graceMs) return;
+    K.cand = null; K.unknown = 0; K.blink = null; setRing(''); setMsg('Look at the camera'); return;
+  }
   const m = bestMatch(det.descriptor);
   if (!m || m.dist >= st.matchThreshold) {
+    if (K.cand && Date.now() - K.cand.seen < graceMs) return;
     K.cand = null; setRing('seen');
     if (++K.unknown >= 4) setMsg(S.data.employees.some(e => e.face_descriptors && e.face_descriptors.length) ? 'Face not recognised. Use your PIN or ask a manager.' : 'No faces enrolled yet. A manager can enroll employees.');
     else setMsg('Hold still…');
     return;
   }
   K.unknown = 0;
-  if (!K.cand || K.cand.id !== m.emp.id) { K.cand = { id: m.emp.id, n: 0 }; K.blink = { open: false, closed: false, done: false }; }
-  K.cand.n++;
+  if (!K.cand || K.cand.id !== m.emp.id) { K.cand = { id: m.emp.id, n: 0, seen: Date.now() }; K.blink = { open: false, closed: false, done: false, max: 0, start: Date.now() }; }
+  K.cand.n++; K.cand.seen = Date.now();
   setRing('match');
   const first = m.emp.name.split(' ')[0];
   if (st.blinkCheck) {
     const ear = (eyeAR(det.landmarks.getLeftEye()) + eyeAR(det.landmarks.getRightEye())) / 2;
     const b = K.blink;
-    if (ear > 0.26) { if (b.closed) b.done = true; b.open = true; }
-    else if (ear < 0.21 && b.open) b.closed = true;
-    if (!b.done) { setMsg(`Hi ${first}, please blink`); return; }
+    // Judge the blink against this person's own open-eye size, so glasses and dim light still work
+    b.max = Math.max(b.max * 0.995, ear);
+    const openNow = ear > 0.24 || (b.max > 0 && ear > b.max * 0.88);
+    const shut = ear < 0.21 || (b.max > 0.15 && ear < b.max * 0.75);
+    if (openNow) { if (b.closed) b.done = true; b.open = true; }
+    else if (shut && b.open) b.closed = true;
+    if (!b.done) {
+      setMsg(Date.now() - b.start > 5000 ? `${first}, blink once slowly, or tap PIN` : `Hi ${first}, please blink`);
+      return;
+    }
   }
   if (K.cand.n < 2) { setMsg(`Hi ${first}…`); return; }
   const cd = K.cooldown[m.emp.id];
