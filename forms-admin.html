@@ -154,15 +154,16 @@ async function openApp() {
 document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { tab = b.dataset.tab; document.querySelectorAll('[data-tab]').forEach(x => x.classList.toggle('on', x === b)); loadList(); });
 async function loadList() {
   $('aerr').textContent = '';
-  const { data, error } = await sb.from('employee_forms').select('id, kind, signed_at, status, entered_at, signed_name, employees(name)')
+  const { data, error } = await sb.from('employee_forms').select('id, kind, signed_at, status, entered_at, signed_name, employee_id, employees(name)')
     .eq('status', tab).order('signed_at', { ascending: false }).limit(200);
   if (error) { $('aerr').textContent = error.message; return; }
   $('list').innerHTML = data.length ? `<table><tr><th>Employee</th><th>Form</th><th>Signed</th><th></th></tr>${data.map(r => `
     <tr><td><b>${esc(r.employees ? r.employees.name : r.signed_name)}</b></td><td>${esc(KIND[r.kind] || r.kind)}</td>
     <td>${new Date(r.signed_at).toLocaleString()}${r.entered_at ? `<div class="small muted">Entered ${new Date(r.entered_at).toLocaleDateString()}</div>` : ''}</td>
-    <td style="white-space:nowrap"><button class="sm" data-open="${r.id}">Open PDF</button>${r.status === 'new' ? `<button class="sm sec" data-enter="${r.id}">Mark entered</button>` : ''}<button class="sm bad" data-del="${r.id}">Delete</button></td></tr>`).join('')}</table>`
+    <td style="white-space:nowrap"><button class="sm" data-open="${r.id}">Open PDF</button><button class="sm sec" data-all="${esc(r.employee_id || '')}" data-name="${esc(r.signed_name || '')}" title="Every form this person has, in one PDF">All their forms</button>${r.status === 'new' ? `<button class="sm sec" data-enter="${r.id}">Mark entered</button>` : ''}<button class="sm bad" data-del="${r.id}">Delete</button></td></tr>`).join('')}</table>`
     : `<p class="muted">No ${tab === 'new' ? 'new' : 'entered'} forms.</p>`;
   $('list').querySelectorAll('[data-open]').forEach(b => b.onclick = () => busy(b, $('aerr'), () => openPdf(b.dataset.open)));
+  $('list').querySelectorAll('[data-all]').forEach(b => b.onclick = () => busy(b, $('aerr'), () => allForms(b.dataset.all, b.dataset.name, b)));
   $('list').querySelectorAll('[data-enter]').forEach(b => b.onclick = () => busy(b, $('aerr'), async () => {
     const { data: { user } } = await sb.auth.getUser();
     const { error } = await sb.from('employee_forms').update({ status: 'entered', entered_at: new Date().toISOString(), entered_by: user.id }).eq('id', b.dataset.enter);
@@ -191,6 +192,29 @@ async function openPdf(id) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a'); a.href = url; a.target = '_blank';
   a.download = `${(r.employees ? r.employees.name : r.signed_name).replace(/[^\w ]+/g, '')} - ${KIND[r.kind].replace(/[^\w ]+/g, '')} - ${signedDate(r).replace(/\//g, '-')}.pdf`;
+  document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+// Every form one employee has (new and entered), oldest first, in one PDF.
+async function allForms(empId, name, btn) {
+  let q = sb.from('employee_forms').select('*, employees(name)').order('signed_at', { ascending: true });
+  q = empId ? q.eq('employee_id', empId) : q.eq('signed_name', name);
+  const { data, error } = await q;
+  if (error) throw error;
+  if (!data.length) throw new Error('No forms found for this person.');
+  const { PDFDocument } = PDFLib;
+  const out = await PDFDocument.create();
+  const label = btn.textContent;
+  for (let i = 0; i < data.length; i++) {
+    btn.textContent = `Building ${i + 1} of ${data.length}…`;
+    const one = await PDFDocument.load(await buildPdf(data[i]));
+    (await out.copyPages(one, one.getPageIndices())).forEach(p => out.addPage(p));
+  }
+  btn.textContent = label;
+  const who = (data[0].employees ? data[0].employees.name : data[0].signed_name) || 'Employee';
+  const blob = new Blob([await out.save()], { type: 'application/pdf' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a'); a.href = url; a.target = '_blank';
+  a.download = `${who.replace(/[^\w ]+/g, '')} - all forms - ${new Date().toLocaleDateString('en-US').replace(/\//g, '-')}.pdf`;
   document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 async function buildPdf(r) {
