@@ -1006,7 +1006,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.20';
+const APP_VERSION = '2.22';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -2650,10 +2650,12 @@ async function tabNow() {
       <h2 class="grow" style="margin:0">Clock people in and out</h2>
       <div><label>Show</label><select id="n-site"><option value="">Everyone</option><option value="__on" ${A.nowSite === '__on' ? 'selected' : ''}>Only people on the clock</option>${sites.map(x => `<option value="${x.id}" ${A.nowSite === x.id ? 'selected' : ''}>On the clock at ${esc(x.name)}</option>`).join('')}</select></div>
       <div><label>Search</label><input id="n-q" placeholder="Name" value="${esc(A.nowQ || '')}"></div>
+      <div style="align-self:flex-end"><button type="button" class="sec" id="n-group">Group past day…</button></div>
     </div>
     <p class="muted small" style="margin:6px 0 0">Punches made here are marked as office punches on the timesheet, with the reason you give.</p></div>
     <div class="card" style="margin-top:14px"><div id="n-out" class="tablewrap muted">Loading…</div></div>`;
   $('#n-site').onchange = () => { A.nowSite = $('#n-site').value; tabNow(); };
+  $('#n-group').onclick = () => pastShiftGroup(tabNow);
   const r = await db().from('punches').select('id,employee_id,site_id,kind,ts,job_id').gte('ts', new Date(Date.now() - 40 * 3600e3).toISOString()).order('ts');
   if (r.error) { $('#n-out').textContent = errMsg(r.error); return; }
   const by = new Map(); for (const x of r.data) { if (!by.has(x.employee_id)) by.set(x.employee_id, []); by.get(x.employee_id).push(x); }
@@ -2677,16 +2679,115 @@ async function tabNow() {
         <td><b>${esc(e.name)}</b></td>
         <td>${s.state === 'working' ? `<span class="pill ok">Working</span> since ${fmtTime(s.since)}` : s.state === 'break' ? `<span class="pill warn">On break</span> since ${fmtTime(s.last.ts)}` : '<span class="muted">Not clocked in</span>'}</td>
         <td class="small">${s.state !== 'off' ? esc(s.site ? siteName(s.site) : '—') + (s.job ? ' · ' + esc(jobLabel(s.job)) : '') : ''}</td>
-        <td style="text-align:right;white-space:nowrap"><button type="button" class="ghost sm" data-past="${e.id}">Past day…</button> ${s.state === 'off' ? btn(e.id, 'in', 'Clock in')
+        <td style="text-align:right;white-space:nowrap"><button type="button" class="ghost sm" data-times="${e.id}">Edit times…</button> <button type="button" class="ghost sm" data-past="${e.id}">Past day…</button> ${s.state === 'off' ? btn(e.id, 'in', 'Clock in')
           : s.state === 'working' ? btn(e.id, 'break_start', 'Start break', 'sm sec') + ' ' + btn(e.id, 'out', 'Clock out', 'sm warn')
           : btn(e.id, 'break_end', 'End break', 'sm sec') + ' ' + btn(e.id, 'out', 'Clock out', 'sm warn')}</td></tr>`).join('')}</table>`
       : '<p class="muted">Nobody matches.</p>';
     $$('[data-np]').forEach(b => b.onclick = () => officePunch(empById(b.dataset.np), b.dataset.kind, statusOf(b.dataset.np), tabNow));
     $$('[data-past]').forEach(b => b.onclick = () => pastShift(empById(b.dataset.past), tabNow));
+    $$('[data-times]').forEach(b => b.onclick = () => dayPunches(empById(b.dataset.times), null, tabNow));
   };
   $('#n-q').oninput = draw; draw();
 }
 const TRADES = ['Sheet metal worker', 'Pipefitter', 'Welder', 'Foreman', 'Service technician', 'Helper', 'Office', 'Other'];
+// Office: see, edit, add or delete one person's punches for a day (today by default).
+async function dayPunches(emp, day, done) {
+  day = day || ymd(new Date());
+  const d0 = parseYmd(day);
+  const m = openModal(`${modalHead('Edit times · ' + emp.name)}
+    <div class="row" style="align-items:flex-end"><div><label>Day</label><input type="date" id="dp-d" value="${day}" max="${ymd(new Date())}"></div>
+      <button type="button" class="sec sm" id="dp-prev">◀ Day</button><button type="button" class="sec sm" id="dp-next">Day ▶</button><span class="grow"></span><button type="button" class="sm" id="dp-add">+ Add punch</button></div>
+    <div id="dp-list" class="tablewrap muted" style="margin-top:10px">Loading…</div>
+    <p class="muted small">Every change needs a reason, and it's kept with the punch.</p>
+    <div class="row" style="margin-top:10px;justify-content:flex-end"><button type="button" class="sec" data-close>Done</button></div>`);
+  const again = d => { m.close(); dayPunches(emp, d, done); };
+  const after = () => { done && done(); dayPunches(emp, day, done); };
+  $('#dp-d', m.el).onchange = () => $('#dp-d', m.el).value && again($('#dp-d', m.el).value);
+  $('#dp-prev', m.el).onclick = () => again(ymd(addDays(d0, -1)));
+  $('#dp-next', m.el).onclick = () => { const n = addDays(d0, 1); if (n <= new Date()) again(ymd(n)); };
+  $('#dp-add', m.el).onclick = () => { m.close(); punchForm({ __new: true, ts: new Date(d0).setHours(7, 0, 0, 0) }, emp, after); };
+  const r = await db().from('punches').select('id,employee_id,site_id,kind,ts,job_id,method,note').eq('employee_id', emp.id)
+    .gte('ts', startOfDay(d0).toISOString()).lt('ts', addDays(startOfDay(d0), 1).toISOString()).order('ts');
+  if (r.error) { $('#dp-list', m.el).textContent = errMsg(r.error); return; }
+  const all = new Map(r.data.map(p => [String(p.id), p]));
+  $('#dp-list', m.el).classList.remove('muted');
+  $('#dp-list', m.el).innerHTML = r.data.length ? `<table><tr><th>Time</th><th>Punch</th><th>Site / job</th><th>Note</th><th></th></tr>${r.data.map(p => `<tr>
+      <td><b>${fmtTime(p.ts)}</b></td><td>${KIND_LABEL[p.kind]}${p.method === 'admin' ? ' <span class="pill blue">office</span>' : ''}</td>
+      <td class="small">${esc(p.site_id ? siteName(p.site_id) : '—')}${p.job_id ? ' · ' + esc(jobLabel(p.job_id)) : ''}</td><td class="small">${esc(p.note || '')}</td>
+      <td style="white-space:nowrap"><button type="button" class="ghost sm" data-pe="${p.id}">Edit</button><button type="button" class="ghost sm" style="color:var(--bad)" data-pd="${p.id}">Delete</button></td></tr>`).join('')}</table>`
+    : `<p class="muted">No punches on ${fmtDate(d0)}.</p>`;
+  $$('[data-pe]', m.el).forEach(b => b.onclick = () => { m.close(); punchForm(all.get(b.dataset.pe), emp, after); });
+  $$('[data-pd]', m.el).forEach(b => b.onclick = async () => {
+    const p = all.get(b.dataset.pd);
+    if (!(await confirmBox('Delete punch', `Delete ${KIND_LABEL[p.kind].toLowerCase()} at ${fmtDT(p.ts)}? This cannot be undone.`, 'Delete', true))) return;
+    const { error } = await db().from('punches').delete().eq('id', p.id);
+    if (error) return toast(errMsg(error), 'bad');
+    toast('Deleted', 'ok'); m.close(); after();
+  });
+}
+// Office: enter the same past-day shift for a group of people.
+function pastShiftGroup(done) {
+  const sites = S.data.sites.filter(x => x.active);
+  const people = S.data.employees.filter(e => e.active && !e.pending && e.clocks_in !== false).sort((a, b) => a.name.localeCompare(b.name));
+  const trades = [...new Set(people.map(e => e.trade).filter(Boolean))].sort();
+  const y = addDays(startOfDay(new Date()), -1);
+  const jobOpts = sid => `<option value="">— No job —</option>${S.data.jobs.filter(j => j.active && (!j.site_id || !sid || j.site_id === sid)).map(j => `<option value="${j.id}">${esc(j.code)}${j.name ? ' · ' + esc(j.name) : ''}</option>`).join('')}`;
+  const site0 = sites.length === 1 ? sites[0].id : '';
+  const m = openModal(`${modalHead('Group past day')}
+    <p class="muted small" style="margin-top:0">Adds the same clock-in and clock-out for everyone you check. Use Timesheets to change punches that are already there.</p>
+    <label>Date</label><input type="date" id="pg-d" value="${ymd(y)}" max="${ymd(new Date())}">
+    <div class="row"><div class="grow"><label>Clock in</label><input type="time" id="pg-in" value="07:00"></div><div class="grow"><label>Clock out</label><input type="time" id="pg-out" value="15:30"></div></div>
+    <label>Site</label><select id="pg-s"><option value="">— Choose site —</option>${sites.map(x => `<option value="${x.id}" ${x.id === site0 ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
+    <label>Job</label><select id="pg-j">${jobOpts(site0)}</select>
+    <label>Reason (kept with the punches)</label><input id="pg-n" value="Entered by the office for a past day" maxlength="200">
+    <label>Who</label>
+    <div class="row" style="gap:6px;margin-bottom:6px"><input id="pg-q" placeholder="Search name" style="flex:1;min-width:120px">
+      ${trades.length ? `<select id="pg-t"><option value="">Any trade</option>${trades.map(t => `<option>${esc(t)}</option>`).join('')}</select>` : ''}
+      <button type="button" class="ghost sm" id="pg-all">Check shown</button><button type="button" class="ghost sm" id="pg-none">Clear</button></div>
+    <div id="pg-list" style="max-height:240px;overflow:auto;border:1px solid var(--line,#ddd);border-radius:8px;padding:6px 10px">
+      ${people.map(e => `<label class="pg-row" data-n="${esc(e.name.toLowerCase())}" data-t="${esc(e.trade || '')}" style="display:flex;gap:8px;align-items:center;margin:4px 0;font-weight:normal"><input type="checkbox" value="${e.id}" style="width:auto"> ${esc(e.name)}${e.trade ? ` <span class="muted small">${esc(e.trade)}</span>` : ''}</label>`).join('')}
+    </div>
+    <div class="muted small" id="pg-count" style="margin-top:4px">0 checked</div>
+    <div class="err" id="pg-err"></div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="pg-go">Add shifts</button></div>`);
+  const boxes = () => $$('#pg-list input[type=checkbox]', m.el);
+  const count = () => { $('#pg-count', m.el).textContent = `${boxes().filter(b => b.checked).length} checked`; };
+  const filter = () => { const q = $('#pg-q', m.el).value.trim().toLowerCase(), t = $('#pg-t', m.el) ? $('#pg-t', m.el).value : '';
+    $$('.pg-row', m.el).forEach(r => r.style.display = (!q || r.dataset.n.includes(q)) && (!t || r.dataset.t === t) ? 'flex' : 'none'); };
+  $('#pg-q', m.el).oninput = filter; if ($('#pg-t', m.el)) $('#pg-t', m.el).onchange = filter;
+  $('#pg-list', m.el).onchange = count;
+  $('#pg-all', m.el).onclick = () => { $$('.pg-row', m.el).forEach(r => { if (r.style.display !== 'none') r.querySelector('input').checked = true; }); count(); };
+  $('#pg-none', m.el).onclick = () => { boxes().forEach(b => b.checked = false); count(); };
+  $('#pg-s', m.el).onchange = () => { $('#pg-j', m.el).innerHTML = jobOpts($('#pg-s', m.el).value); };
+  $('#pg-go', m.el).onclick = async () => {
+    const err = t => $('#pg-err', m.el).textContent = t;
+    const d = $('#pg-d', m.el).value, ti = $('#pg-in', m.el).value, to = $('#pg-out', m.el).value;
+    if (!d || !ti || !to) return err('Fill in the date and both times.');
+    const tIn = new Date(`${d}T${ti}`), tOut = new Date(`${d}T${to}`);
+    if (tOut <= tIn) return err('Clock out has to be after clock in (same day).');
+    if (tOut > new Date()) return err("The shift can't end in the future. Use the Clock in / Clock out buttons for today.");
+    const site_id = $('#pg-s', m.el).value || null; if (!site_id && sites.length) return err('Choose the site.');
+    const job_id = $('#pg-j', m.el).value || null; const note = $('#pg-n', m.el).value.trim(); if (!note) return err('Please give a reason.');
+    let ids = boxes().filter(b => b.checked).map(b => b.value); if (!ids.length) return err('Check at least one person.');
+    const ex = await db().from('punches').select('employee_id,ts,kind').in('employee_id', ids)
+      .gte('ts', startOfDay(tIn).toISOString()).lt('ts', addDays(startOfDay(tIn), 1).toISOString()).order('ts');
+    if (ex.error) return err(errMsg(ex.error));
+    const have = [...new Set(ex.data.map(p => p.employee_id))];
+    if (have.length) {
+      const names = have.map(id => (empById(id) || {}).name || '?').join(', ');
+      const add = await confirmBox('Some already have punches that day', `${names} already ${have.length > 1 ? 'have' : 'has'} punches on ${fmtDate(tIn)}. Choose "Skip them" to add the shift only for the others, or Cancel to go back.`, 'Skip them');
+      if (!add) return;
+      ids = ids.filter(id => !have.includes(id));
+      if (!ids.length) return err('Everyone checked already has punches that day. Fix them in Timesheets.');
+    }
+    $('#pg-go', m.el).disabled = true;
+    const base = { site_id, job_id, note, method: 'admin' };
+    const rows = ids.flatMap(id => [{ ...base, employee_id: id, kind: 'in', ts: tIn.toISOString(), client_id: uuid() }, { ...base, employee_id: id, kind: 'out', ts: tOut.toISOString(), client_id: uuid() }]);
+    const r = await db().from('punches').insert(rows);
+    if (r.error) { $('#pg-go', m.el).disabled = false; return err(errMsg(r.error)); }
+    toast(`Added ${fmtDate(tIn)} ${fmtTime(tIn)}–${fmtTime(tOut)} for ${ids.length} ${ids.length > 1 ? 'people' : 'person'}${have.length ? ` (skipped ${have.length})` : ''}`, 'ok', 5000); m.close(); done();
+  };
+}
 // Office: enter a whole shift for a past day (works even if the person is clocked in right now).
 function pastShift(emp, done) {
   const sites = S.data.sites.filter(x => x.active);
@@ -2820,8 +2921,9 @@ function officePunch(emp, kind, cur, done) {
   };
 }
 function punchForm(p, emp, done) {
+  if (p && p.__new) { const t0 = new Date(p.ts); p = null; var presetTs = t0; }
   const isNew = !p;
-  const ts = p ? new Date(p.ts) : new Date(parseYmd(A.to) < new Date() ? parseYmd(A.to).setHours(9) : Date.now());
+  const ts = p ? new Date(p.ts) : presetTs ? presetTs : new Date(parseYmd(A.to) < new Date() ? parseYmd(A.to).setHours(9) : Date.now());
   const m = openModal(`${modalHead((isNew ? 'Add punch · ' : 'Edit punch · ') + emp.name)}
     <label>Type</label><select id="pf-k">${Object.entries(KIND_LABEL).map(([k, l]) => `<option value="${k}" ${p && p.kind === k ? 'selected' : ''}>${l}</option>`).join('')}</select>
     <label>Date and time</label><input type="datetime-local" id="pf-t" value="${localInputValue(ts)}">
