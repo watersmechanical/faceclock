@@ -890,8 +890,31 @@ grant execute on function public.get_pins(uuid[]) to authenticated;
 -- Employee trade, for the per diem report (added in version 2.20)
 alter table public.employees add column if not exists trade text;
 
+-- Who entered or changed office punches (added in version 2.24). Filled in by the database, so it can't be faked.
+alter table public.punches add column if not exists entered_by text;
+alter table public.punches add column if not exists edited_by text;
+alter table public.punches add column if not exists edited_at timestamptz;
+create or replace function public.fc_punch_who() returns trigger language plpgsql as $$
+declare who text := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text);
+begin
+  if tg_op = 'INSERT' then
+    new.entered_by := case when new.method = 'admin' then who else null end;
+    new.edited_by := null; new.edited_at := null;
+  else
+    new.entered_by := old.entered_by;
+    if row(new.kind, new.ts, new.site_id, new.job_id, new.note) is distinct from row(old.kind, old.ts, old.site_id, old.job_id, old.note) then
+      new.edited_by := who; new.edited_at := now();
+    else
+      new.edited_by := old.edited_by; new.edited_at := old.edited_at;
+    end if;
+  end if;
+  return new;
+end $$;
+drop trigger if exists fc_punch_who on public.punches;
+create trigger fc_punch_who before insert or update on public.punches for each row execute function public.fc_punch_who();
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 16 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 17 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

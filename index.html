@@ -19,7 +19,7 @@ button{cursor:pointer;border:0;border-radius:10px;padding:10px 16px;background:v
 button:hover{background:var(--brand2)}
 button.sec{background:#e2e8f0;color:var(--ink)}button.sec:hover{background:#cbd5e1}
 button.ghost{background:transparent;color:var(--brand);padding:6px 10px}
-button.danger{background:var(--bad)}button.ok{background:var(--ok)}button.warn{background:var(--warn)}
+button.violet{background:#7c3aed;color:#fff}button.violet:hover{background:#6d28d9}button.teal{background:#0d9488;color:#fff}button.teal:hover{background:#0f766e}button.danger{background:var(--bad)}button.ok{background:var(--ok)}button.warn{background:var(--warn)}
 button.sm{padding:6px 10px;font-size:14px;border-radius:8px}
 button:disabled{opacity:.5;cursor:default}
 input,select,textarea{width:100%;padding:10px 12px;border:1px solid #cbd5e1;border-radius:10px;background:#fff;color:var(--ink)}
@@ -996,8 +996,31 @@ grant execute on function public.get_pins(uuid[]) to authenticated;
 -- Employee trade, for the per diem report (added in version 2.20)
 alter table public.employees add column if not exists trade text;
 
+-- Who entered or changed office punches (added in version 2.24). Filled in by the database, so it can't be faked.
+alter table public.punches add column if not exists entered_by text;
+alter table public.punches add column if not exists edited_by text;
+alter table public.punches add column if not exists edited_at timestamptz;
+create or replace function public.fc_punch_who() returns trigger language plpgsql as $$
+declare who text := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text);
+begin
+  if tg_op = 'INSERT' then
+    new.entered_by := case when new.method = 'admin' then who else null end;
+    new.edited_by := null; new.edited_at := null;
+  else
+    new.entered_by := old.entered_by;
+    if row(new.kind, new.ts, new.site_id, new.job_id, new.note) is distinct from row(old.kind, old.ts, old.site_id, old.job_id, old.note) then
+      new.edited_by := who; new.edited_at := now();
+    else
+      new.edited_by := old.edited_by; new.edited_at := old.edited_at;
+    end if;
+  end if;
+  return new;
+end $$;
+drop trigger if exists fc_punch_who on public.punches;
+create trigger fc_punch_who before insert or update on public.punches for each row execute function public.fc_punch_who();
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 16 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 17 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -1006,7 +1029,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.22';
+const APP_VERSION = '2.24';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -2193,7 +2216,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 16;
+const SCHEMA_VERSION = 17;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -2621,7 +2644,7 @@ async function openEmpSheet(empId) {
     </div>
     <h3>Shifts and punches</h3><div class="tablewrap"><table><tr><th>Punch</th><th>Time</th><th>Site</th><th>How</th><th>Job</th><th>Note</th><th>Photo</th><th></th></tr>
     ${t.shifts.map(s => `<tr style="background:#f8fafc"><td colspan="8"><b>${fmtDate(s.in)}</b> · ${hrs(s.workMin)} h${s.breakMin ? ` · ${Math.round(s.breakMin)} min break` : ''}${s.lunchMin ? ` · <span class="pill blue">${Math.round(s.lunchMin)} min auto lunch</span>` : ''}${s.otMin ? ` · <b>${hrs(s.otMin)} OT</b>` : ''} ${s.issues.map(i => `<span class="pill ${i === 'Still clocked in' ? 'ok' : 'warn'}">${esc(i)}</span>`).join(' ')}</td></tr>
-      ${s.punches.map(p => `<tr><td>${KIND_LABEL[p.kind]}</td><td>${fmtTime(p.ts)}${ymd(p.ts) !== ymd(s.in) ? ' <span class="small muted">' + fmtDate(p.ts) + '</span>' : ''}</td><td>${p.method === 'mobile' ? 'Phone' : esc(siteName(p.site_id))}</td><td>${p.method}${p.lat != null ? ` <a class="small" href="https://maps.google.com/?q=${p.lat},${p.lng}" target="_blank" rel="noopener">map</a>` : ''}</td><td class="small">${esc(jobLabel(p.job_id))}</td><td class="small">${esc(p.note || '')}</td><td data-photo="${p.id}"></td>
+      ${s.punches.map(p => `<tr><td>${KIND_LABEL[p.kind]}</td><td>${fmtTime(p.ts)}${ymd(p.ts) !== ymd(s.in) ? ' <span class="small muted">' + fmtDate(p.ts) + '</span>' : ''}</td><td>${p.method === 'mobile' ? 'Phone' : esc(siteName(p.site_id))}</td><td>${p.method}<span data-by="${p.id}"></span>${p.lat != null ? ` <a class="small" href="https://maps.google.com/?q=${p.lat},${p.lng}" target="_blank" rel="noopener">map</a>` : ''}</td><td class="small">${esc(jobLabel(p.job_id))}</td><td class="small">${esc(p.note || '')}</td><td data-photo="${p.id}"></td>
         <td><button type="button" class="ghost sm" data-edit="${p.id}">Edit</button><button type="button" class="ghost sm" style="color:var(--bad)" data-del="${p.id}">Delete</button></td></tr>`).join('')}`).join('') || '<tr><td colspan="8" class="muted">No punches in this range</td></tr>'}
     </table></div>`, { wide: true });
   const all = new Map(A.punches.map(p => [p.id, p]));
@@ -2634,13 +2657,27 @@ async function openEmpSheet(empId) {
     if (error) return toast(errMsg(error), 'bad');
     toast('Deleted', 'ok'); m.close(); await tabTime(); openEmpSheet(empId);
   });
-  // lazy-load photos
   const ids = t.shifts.flatMap(s => s.punches.map(p => p.id)).filter(Boolean);
+  // who entered / changed office punches (columns exist after database update 17)
+  for (let i = 0; i < ids.length; i += 100) {
+    const r = await db().from('punches').select('id,entered_by,edited_by,edited_at').in('id', ids.slice(i, i + 100));
+    if (r.error || m.closed) break;
+    for (const p of r.data) { const el = $(`[data-by="${p.id}"]`, m.el); if (el) el.innerHTML = whoLine(p); }
+  }
+  // lazy-load photos
   for (let i = 0; i < ids.length; i += 100) {
     const r = await db().from('punches').select('id,photo').in('id', ids.slice(i, i + 100)).not('photo', 'is', null);
     if (r.error || m.closed) break;
     for (const p of r.data) { const td = $(`[data-photo="${p.id}"]`, m.el); if (td) { td.innerHTML = `<img class="thumb" src="${esc(p.photo)}" style="transform:scaleX(-1)">`; td.firstChild.onclick = () => showPhoto(p.photo); } }
   }
+}
+// "Entered by / Changed by" line for a punch (office tracking)
+function whoLine(p) {
+  const nm = x => esc(String(x).split('@')[0]);
+  const a = [];
+  if (p.entered_by) a.push(`Entered by ${nm(p.entered_by)}`);
+  if (p.edited_by) a.push(`Changed by ${nm(p.edited_by)}${p.edited_at ? ' ' + fmtDT(p.edited_at) : ''}`);
+  return a.length ? `<div class="small muted">${a.join(' · ')}</div>` : '';
 }
 /* ---------- office clock in / out ---------- */
 async function tabNow() {
@@ -2650,7 +2687,7 @@ async function tabNow() {
       <h2 class="grow" style="margin:0">Clock people in and out</h2>
       <div><label>Show</label><select id="n-site"><option value="">Everyone</option><option value="__on" ${A.nowSite === '__on' ? 'selected' : ''}>Only people on the clock</option>${sites.map(x => `<option value="${x.id}" ${A.nowSite === x.id ? 'selected' : ''}>On the clock at ${esc(x.name)}</option>`).join('')}</select></div>
       <div><label>Search</label><input id="n-q" placeholder="Name" value="${esc(A.nowQ || '')}"></div>
-      <div style="align-self:flex-end"><button type="button" class="sec" id="n-group">Group past day…</button></div>
+      <div style="align-self:flex-end"><button type="button" class="teal" id="n-group">Group past day…</button></div>
     </div>
     <p class="muted small" style="margin:6px 0 0">Punches made here are marked as office punches on the timesheet, with the reason you give.</p></div>
     <div class="card" style="margin-top:14px"><div id="n-out" class="tablewrap muted">Loading…</div></div>`;
@@ -2679,7 +2716,7 @@ async function tabNow() {
         <td><b>${esc(e.name)}</b></td>
         <td>${s.state === 'working' ? `<span class="pill ok">Working</span> since ${fmtTime(s.since)}` : s.state === 'break' ? `<span class="pill warn">On break</span> since ${fmtTime(s.last.ts)}` : '<span class="muted">Not clocked in</span>'}</td>
         <td class="small">${s.state !== 'off' ? esc(s.site ? siteName(s.site) : '—') + (s.job ? ' · ' + esc(jobLabel(s.job)) : '') : ''}</td>
-        <td style="text-align:right;white-space:nowrap"><button type="button" class="ghost sm" data-times="${e.id}">Edit times…</button> <button type="button" class="ghost sm" data-past="${e.id}">Past day…</button> ${s.state === 'off' ? btn(e.id, 'in', 'Clock in')
+        <td style="text-align:right;white-space:nowrap"><button type="button" class="sm violet" data-times="${e.id}">Edit times…</button> <button type="button" class="sm teal" data-past="${e.id}">Past day…</button> ${s.state === 'off' ? btn(e.id, 'in', 'Clock in')
           : s.state === 'working' ? btn(e.id, 'break_start', 'Start break', 'sm sec') + ' ' + btn(e.id, 'out', 'Clock out', 'sm warn')
           : btn(e.id, 'break_end', 'End break', 'sm sec') + ' ' + btn(e.id, 'out', 'Clock out', 'sm warn')}</td></tr>`).join('')}</table>`
       : '<p class="muted">Nobody matches.</p>';
@@ -2706,14 +2743,14 @@ async function dayPunches(emp, day, done) {
   $('#dp-prev', m.el).onclick = () => again(ymd(addDays(d0, -1)));
   $('#dp-next', m.el).onclick = () => { const n = addDays(d0, 1); if (n <= new Date()) again(ymd(n)); };
   $('#dp-add', m.el).onclick = () => { m.close(); punchForm({ __new: true, ts: new Date(d0).setHours(7, 0, 0, 0) }, emp, after); };
-  const r = await db().from('punches').select('id,employee_id,site_id,kind,ts,job_id,method,note').eq('employee_id', emp.id)
+  const r = await db().from('punches').select('*').eq('employee_id', emp.id)
     .gte('ts', startOfDay(d0).toISOString()).lt('ts', addDays(startOfDay(d0), 1).toISOString()).order('ts');
   if (r.error) { $('#dp-list', m.el).textContent = errMsg(r.error); return; }
   const all = new Map(r.data.map(p => [String(p.id), p]));
   $('#dp-list', m.el).classList.remove('muted');
   $('#dp-list', m.el).innerHTML = r.data.length ? `<table><tr><th>Time</th><th>Punch</th><th>Site / job</th><th>Note</th><th></th></tr>${r.data.map(p => `<tr>
       <td><b>${fmtTime(p.ts)}</b></td><td>${KIND_LABEL[p.kind]}${p.method === 'admin' ? ' <span class="pill blue">office</span>' : ''}</td>
-      <td class="small">${esc(p.site_id ? siteName(p.site_id) : '—')}${p.job_id ? ' · ' + esc(jobLabel(p.job_id)) : ''}</td><td class="small">${esc(p.note || '')}</td>
+      <td class="small">${esc(p.site_id ? siteName(p.site_id) : '—')}${p.job_id ? ' · ' + esc(jobLabel(p.job_id)) : ''}</td><td class="small">${esc(p.note || '')}${whoLine(p)}</td>
       <td style="white-space:nowrap"><button type="button" class="ghost sm" data-pe="${p.id}">Edit</button><button type="button" class="ghost sm" style="color:var(--bad)" data-pd="${p.id}">Delete</button></td></tr>`).join('')}</table>`
     : `<p class="muted">No punches on ${fmtDate(d0)}.</p>`;
   $$('[data-pe]', m.el).forEach(b => b.onclick = () => { m.close(); punchForm(all.get(b.dataset.pe), emp, after); });
