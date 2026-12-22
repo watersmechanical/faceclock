@@ -1019,8 +1019,36 @@ end $$;
 drop trigger if exists fc_punch_who on public.punches;
 create trigger fc_punch_who before insert or update on public.punches for each row execute function public.fc_punch_who();
 
+-- Phone clock-in only inside the job's site area (added in version 2.25).
+-- A job's location is the site it is assigned to; jobs with no site location can't be clocked into by phone.
+create or replace function public.fc_job_in_reach(p_job uuid, p_lat double precision, p_lng double precision) returns boolean
+language sql stable security definer set search_path = public as $$
+  select coalesce((
+    select 2 * 6371000 * asin(sqrt(
+             power(sin(radians(p_lat - s.lat) / 2), 2) +
+             cos(radians(s.lat)) * cos(radians(p_lat)) * power(sin(radians(p_lng - s.lng) / 2), 2)
+           )) <= s.radius_m
+    from public.jobs j join public.sites s on s.id = j.site_id
+    where j.id = p_job and s.lat is not null and s.lng is not null), false)
+$$;
+revoke all on function public.fc_job_in_reach(uuid, double precision, double precision) from public, anon;
+grant execute on function public.fc_job_in_reach(uuid, double precision, double precision) to authenticated;
+drop policy if exists fc_mobile_insert on public.punches;
+create policy fc_mobile_insert on public.punches for insert to authenticated
+  with check (
+    public.fc_role() = 'mobile'
+    and employee_id = public.fc_employee()
+    and method = 'mobile'
+    and site_id is null
+    and created_by = auth.uid()
+    and lat is not null and lng is not null
+    and ts between now() - interval '7 days' and now() + interval '5 minutes'
+    and exists (select 1 from public.employees e where e.id = employee_id and e.active and e.clocks_in and not e.pending)
+    and (kind <> 'in' or (job_id is not null and public.fc_job_in_reach(job_id, lat, lng)))
+  );
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 17 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 18 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -1029,7 +1057,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.24';
+const APP_VERSION = '2.25';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -2144,8 +2172,9 @@ function renderMobile() {
       ${enrolled || noClock ? '' : `<div class="card" style="margin-top:12px;border-left:4px solid var(--warn)"><b>Your face isn't set up yet.</b><div class="muted small">Phone clock-in checks your face. Use your PIN at any site iPad once to set it up, or ask a manager to enroll you.</div></div>`}
       <div class="card" style="margin-top:12px${noClock ? ';display:none' : ''}">
         ${s.state === 'off' ? `<label>Job</label><select id="mb-job"><option value="">— Choose job —</option>
-          <optgroup label="Open jobs">${jobs.filter(j => j.active).map(j => `<option value="${j.id}" ${j.id === lastJob ? 'selected' : ''}>${esc(j.code)} · ${esc(j.name)}</option>`).join('')}</optgroup>
-          <optgroup label="Closed jobs (service / warranty)">${jobs.filter(j => !j.active).map(j => `<option value="${j.id}" ${j.id === lastJob ? 'selected' : ''}>${esc(j.code)} · ${esc(j.name)}</option>`).join('')}</optgroup></select>
+          <optgroup label="Open jobs">${jobs.filter(j => j.active).map(j => jobPlace(j) ? `<option value="${j.id}" ${j.id === lastJob ? 'selected' : ''}>${esc(j.code)} · ${esc(j.name)}</option>` : `<option value="${j.id}" disabled>${esc(j.code)} · ${esc(j.name)} (no location yet)</option>`).join('')}</optgroup>
+          ${jobs.some(j => !j.active && jobPlace(j)) ? `<optgroup label="Closed jobs (warranty)">${jobs.filter(j => !j.active && jobPlace(j)).map(j => `<option value="${j.id}" ${j.id === lastJob ? 'selected' : ''}>${esc(j.code)} · ${esc(j.name)}</option>`).join('')}</optgroup>` : ''}</select>
+          <div class="muted small" style="margin-top:4px">You can only clock in when you're at the job.</div>
           <label>Note (optional)</label><input id="mb-note" maxlength="200" placeholder="e.g. Service call, RTU-2 not cooling">` : ''}
         <div class="err" id="mb-err"></div>
         <div style="display:grid;gap:12px;margin-top:14px">${btns}</div>
@@ -2166,6 +2195,9 @@ function todayList(empId) {
   const ps = allRecent().filter(p => p.employee_id === empId && new Date(p.ts) >= t0).sort((a, b) => new Date(a.ts) - new Date(b.ts));
   return ps.length ? `<table>${ps.map(p => `<tr><td>${KIND_LABEL[p.kind]}</td><td>${fmtTime(p.ts)}</td><td class="small muted">${esc(jobLabel(p.job_id))}</td></tr>`).join('')}</table>` : '<p class="muted small">No punches yet today.</p>';
 }
+// The located site a job belongs to (where phones may clock in), or null
+function jobPlace(j) { if (!j || !j.site_id) return null; const st = S.data.sites.find(x => x.id === j.site_id); return st && st.lat != null && st.lng != null ? st : null; }
+function empJob(id) { return S.data.jobs.find(j => j.id === id); }
 async function mobilePunch(emp, kind) {
   if (M.busy) return;
   const err = t => { const e = $('#mb-err'); if (e) e.textContent = t; };
@@ -2186,6 +2218,12 @@ async function mobilePunch(emp, kind) {
   try { pos = await getPosition(20000); }
   catch (e) { return fail('Location is required. Turn on Location Services (Settings → Privacy & Security → Location Services) and allow it for this website, then try again.'); }
   if (!running) return;
+  if (kind === 'in') {
+    const site = jobPlace(empJob(jobId));
+    if (!site) return fail("This job doesn't have a location set yet, so you can't clock in to it by phone. Call the office.");
+    const d = meters(pos, site);
+    if (d > (site.radius_m || 300)) return fail(`You're about ${d >= 1000 ? (d / 1609).toFixed(1) + ' miles' : Math.round(d * 3.28) + ' feet'} from ${site.name}. You can only clock in at the job.`);
+  }
   msg('Loading face check…');
   try { stream = await startCamera($('#mp-v', el)); } catch (e) { return fail('Camera: ' + errMsg(e)); }
   try { await Face.load(); } catch (e) { return fail('Face check needs internet to start. Try again when you have signal.'); }
@@ -2216,7 +2254,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 17;
+const SCHEMA_VERSION = 18;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -3218,10 +3256,10 @@ function simpleList(table, title, fields, help) {
   const rows = S.data[table];
   $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">${title}</h2><button type="button" id="sl-add">+ Add</button></div>
     <p class="muted small">${help}</p><table><tr>${fields.map(f => `<th>${f[1]}</th>`).join('')}<th>Status</th><th></th></tr>
-    ${rows.map(r => `<tr>${fields.map(f => `<td>${esc(r[f[0]])}</td>`).join('')}<td>${r.active ? 'Active' : '<span class="muted">Inactive</span>'}${table === 'jobs' && r.site_id ? ` <span class="pill blue">${esc(siteName(r.site_id))} iPad</span>` : ''}${table === 'sites' && r.lat != null ? ` <span class="pill blue">Location locked · ${Math.round((r.radius_m || 300) * 3.28)} ft</span>` : ''}</td><td><button type="button" class="sm sec" data-id="${r.id}">Edit</button></td></tr>`).join('') || `<tr><td colspan="${fields.length + 2}" class="muted">None yet.</td></tr>`}</table></div>`;
+    ${rows.map(r => `<tr>${fields.map(f => `<td>${esc(r[f[0]])}</td>`).join('')}<td>${r.active ? 'Active' : '<span class="muted">Inactive</span>'}${table === 'jobs' ? (jobPlace(r) ? ` <span class="pill blue">${esc(siteName(r.site_id))}</span>` : ` <span class="pill warn">No location: phones can't clock in</span>`) : ''}${table === 'sites' && r.lat != null ? ` <span class="pill blue">Location locked · ${Math.round((r.radius_m || 300) * 3.28)} ft</span>` : ''}</td><td><button type="button" class="sm sec" data-id="${r.id}">Edit</button></td></tr>`).join('') || `<tr><td colspan="${fields.length + 2}" class="muted">None yet.</td></tr>`}</table></div>`;
   const form = r => {
     const m = openModal(`${modalHead((r ? 'Edit ' : 'Add ') + title.toLowerCase().replace(/s$/, ''))}${fields.map(f => `<label>${f[1]}</label><input data-f="${f[0]}" value="${esc(r ? r[f[0]] : '')}">`).join('')}
-      ${table === 'jobs' ? `<label>Site iPad that asks for this job (optional)</label><select data-f="site_id"><option value="">Any site, or phone only</option>${S.data.sites.filter(s => s.active).map(s => `<option value="${s.id}" ${r && r.site_id === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>` : ''}
+      ${table === 'jobs' ? `<label>Job site (sets where phones can clock in, and which iPad asks for this job)</label><select data-f="site_id"><option value="">No site: any iPad, no phone clock-in</option>${S.data.sites.filter(s => s.active).map(s => `<option value="${s.id}" ${r && r.site_id === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>` : ''}
       ${table === 'sites' ? `<h3>Location lock (optional)</h3><p class="muted small">Stand at the job site with this device and tap the button, or type the coordinates from Google Maps. Leave empty to allow clock-ins anywhere.</p>
         <div class="row"><div class="grow"><label>Latitude</label><input id="sl-lat" inputmode="decimal" value="${r && r.lat != null ? r.lat : ''}"></div><div class="grow"><label>Longitude</label><input id="sl-lng" inputmode="decimal" value="${r && r.lng != null ? r.lng : ''}"></div>
         <div><label>Allowed distance (feet)</label><input id="sl-rad" type="number" min="150" step="50" value="${Math.round(((r && r.radius_m) || 300) * 3.28)}" style="width:120px"></div></div>

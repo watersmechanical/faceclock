@@ -913,8 +913,36 @@ end $$;
 drop trigger if exists fc_punch_who on public.punches;
 create trigger fc_punch_who before insert or update on public.punches for each row execute function public.fc_punch_who();
 
+-- Phone clock-in only inside the job's site area (added in version 2.25).
+-- A job's location is the site it is assigned to; jobs with no site location can't be clocked into by phone.
+create or replace function public.fc_job_in_reach(p_job uuid, p_lat double precision, p_lng double precision) returns boolean
+language sql stable security definer set search_path = public as $$
+  select coalesce((
+    select 2 * 6371000 * asin(sqrt(
+             power(sin(radians(p_lat - s.lat) / 2), 2) +
+             cos(radians(s.lat)) * cos(radians(p_lat)) * power(sin(radians(p_lng - s.lng) / 2), 2)
+           )) <= s.radius_m
+    from public.jobs j join public.sites s on s.id = j.site_id
+    where j.id = p_job and s.lat is not null and s.lng is not null), false)
+$$;
+revoke all on function public.fc_job_in_reach(uuid, double precision, double precision) from public, anon;
+grant execute on function public.fc_job_in_reach(uuid, double precision, double precision) to authenticated;
+drop policy if exists fc_mobile_insert on public.punches;
+create policy fc_mobile_insert on public.punches for insert to authenticated
+  with check (
+    public.fc_role() = 'mobile'
+    and employee_id = public.fc_employee()
+    and method = 'mobile'
+    and site_id is null
+    and created_by = auth.uid()
+    and lat is not null and lng is not null
+    and ts between now() - interval '7 days' and now() + interval '5 minutes'
+    and exists (select 1 from public.employees e where e.id = employee_id and e.active and e.clocks_in and not e.pending)
+    and (kind <> 'in' or (job_id is not null and public.fc_job_in_reach(job_id, lat, lng)))
+  );
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 17 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 18 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
