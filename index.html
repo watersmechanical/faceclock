@@ -1065,8 +1065,313 @@ create policy fc_mobile_insert on public.punches for insert to authenticated
          or exists (select 1 from public.employees e where e.id = employee_id and e.any_location))
   );
 
+-- ===== Version 2.28: cost codes, week locks, deleted-punch log, morning alert and weekly backup emails =====
+
+-- Cost codes under a job, and the cost code on each punch
+alter table public.jobs add column if not exists cost_codes jsonb not null default '[]'::jsonb;
+alter table public.punches add column if not exists cost_code text;
+
+-- Deleted punches are kept here so you can see who deleted what (admins only)
+create table if not exists public.punch_deletions (
+  id          bigserial primary key,
+  punch       jsonb not null,
+  employee_id uuid,
+  deleted_by  text,
+  deleted_at  timestamptz not null default now()
+);
+alter table public.punch_deletions enable row level security;
+revoke all on public.punch_deletions from anon, authenticated;
+grant select on public.punch_deletions to authenticated;
+drop policy if exists fc_admin_read on public.punch_deletions;
+create policy fc_admin_read on public.punch_deletions for select to authenticated using (public.fc_is_admin());
+create or replace function public.fc_punch_deleted() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  insert into public.punch_deletions (punch, employee_id, deleted_by)
+  values (to_jsonb(old) - 'photo', old.employee_id, coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text, 'system'));
+  return old;
+end $$;
+drop trigger if exists fc_punch_deleted on public.punches;
+create trigger fc_punch_deleted after delete on public.punches for each row execute function public.fc_punch_deleted();
+
+-- Approved weeks can be locked; locked punches can't be added, changed or deleted until unlocked
+create table if not exists public.punch_locks (
+  id            uuid primary key default gen_random_uuid(),
+  starts        timestamptz not null,
+  ends          timestamptz not null,
+  label         text,
+  locked_by     text,
+  locked_at     timestamptz not null default now(),
+  unlocked_by   text,
+  unlocked_at   timestamptz,
+  unlock_reason text
+);
+alter table public.punch_locks enable row level security;
+revoke all on public.punch_locks from anon, authenticated;
+grant select on public.punch_locks to authenticated;
+drop policy if exists fc_read on public.punch_locks;
+create policy fc_read on public.punch_locks for select to authenticated using (public.fc_has_access());
+
+create or replace function public.fc_is_locked(p_ts timestamptz) returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.punch_locks where unlocked_at is null and p_ts >= starts and p_ts < ends)
+$$;
+create or replace function public.lock_week(p_starts timestamptz, p_ends timestamptz, p_label text) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare v uuid;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_ends <= p_starts or p_ends - p_starts > interval '32 days' then raise exception 'Pick one week to lock.'; end if;
+  if exists (select 1 from public.punch_locks where unlocked_at is null and starts < p_ends and ends > p_starts) then
+    raise exception 'Part of that week is already locked.';
+  end if;
+  insert into public.punch_locks (starts, ends, label, locked_by)
+  values (p_starts, p_ends, p_label, coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text))
+  returning id into v;
+  return v;
+end $$;
+create or replace function public.unlock_week(p_id uuid, p_reason text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if coalesce(trim(p_reason), '') = '' then raise exception 'Please give a reason for unlocking.'; end if;
+  update public.punch_locks set unlocked_at = now(), unlock_reason = trim(p_reason),
+         unlocked_by = coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text)
+  where id = p_id and unlocked_at is null;
+end $$;
+create or replace function public.fc_punch_lock() returns trigger language plpgsql as $$
+begin
+  if tg_op = 'INSERT' then
+    if public.fc_is_locked(new.ts) then raise exception 'That week is approved and locked. Unlock it in Timesheets to make changes.'; end if;
+    return new;
+  elsif tg_op = 'UPDATE' then
+    if row(new.employee_id, new.kind, new.ts, new.site_id, new.job_id, new.note, new.cost_code)
+         is distinct from row(old.employee_id, old.kind, old.ts, old.site_id, old.job_id, old.note, old.cost_code)
+       and (public.fc_is_locked(old.ts) or public.fc_is_locked(new.ts)) then
+      raise exception 'That week is approved and locked. Unlock it in Timesheets to make changes.';
+    end if;
+    return new;
+  else
+    if public.fc_is_locked(old.ts) then raise exception 'That week is approved and locked. Unlock it in Timesheets to make changes.'; end if;
+    return old;
+  end if;
+end $$;
+drop trigger if exists fc_punch_lock on public.punches;
+create trigger fc_punch_lock before insert or update or delete on public.punches for each row execute function public.fc_punch_lock();
+
+revoke all on function public.lock_week(timestamptz, timestamptz, text) from public, anon;
+revoke all on function public.unlock_week(uuid, text)                   from public, anon;
+grant execute on function public.lock_week(timestamptz, timestamptz, text) to authenticated;
+grant execute on function public.unlock_week(uuid, text)                   to authenticated;
+
+-- Email alerts and backups (sent through Resend; the key is kept in Supabase Vault)
+create extension if not exists pg_net with schema extensions;
+do $$ begin
+  create extension if not exists pg_cron;
+exception when others then raise notice 'pg_cron is not available: %', sqlerrm;
+end $$;
+
+create table if not exists public.fc_alerts (
+  id        int primary key default 1 check (id = 1),
+  email     text,
+  morning   boolean not null default true,
+  backup    boolean not null default true,
+  from_addr text
+);
+alter table public.fc_alerts enable row level security;
+revoke all on public.fc_alerts from anon, authenticated;
+insert into public.fc_alerts (id) values (1) on conflict (id) do nothing;
+
+create or replace function public.fc_html(p text) returns text language sql immutable as $$
+  select replace(replace(replace(coalesce(p, ''), '&', '&amp;'), '<', '&lt;'), '>', '&gt;')
+$$;
+create or replace function public.fc_csv(p text) returns text language sql immutable as $$
+  select '"' || replace(coalesce(p, ''), '"', '""') || '"'
+$$;
+
+create or replace function public.get_alerts() returns jsonb
+language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  return (select jsonb_build_object(
+      'email', a.email, 'morning', a.morning, 'backup', a.backup, 'from_addr', a.from_addr,
+      'has_key', exists (select 1 from vault.decrypted_secrets where name = 'resend_api_key' and decrypted_secret not like 'PASTE_%'),
+      'cron', exists (select 1 from pg_extension where extname = 'pg_cron'))
+    from public.fc_alerts a where a.id = 1);
+end $$;
+create or replace function public.set_alerts(p_email text, p_morning boolean, p_backup boolean, p_from text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if coalesce(trim(p_email), '') <> '' and trim(p_email) !~ '^[^@\s,]+@[^@\s,]+\.[^@\s,]+(\s*,\s*[^@\s,]+@[^@\s,]+\.[^@\s,]+)*$' then
+    raise exception 'Check the email address. Separate more than one with commas.';
+  end if;
+  update public.fc_alerts set email = nullif(trim(p_email), ''), morning = coalesce(p_morning, true),
+         backup = coalesce(p_backup, true), from_addr = nullif(trim(p_from), '') where id = 1;
+end $$;
+create or replace function public.set_resend_key(p_key text) returns void
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if coalesce(trim(p_key), '') !~ '^re_[A-Za-z0-9_]{10,}$' then raise exception 'That does not look like a Resend API key (it starts with re_).'; end if;
+  if exists (select 1 from vault.secrets where name = 'resend_api_key') then
+    perform vault.update_secret((select id from vault.secrets where name = 'resend_api_key'), trim(p_key));
+  else
+    perform vault.create_secret(trim(p_key), 'resend_api_key', 'Sends time clock and form emails');
+  end if;
+end $$;
+
+-- Sends one email to the alert address(es). Returns false if email isn't set up.
+create or replace function public.fc_send(p_subject text, p_html text, p_attach jsonb default null) returns boolean
+language plpgsql security definer set search_path = public, extensions as $$
+declare v_to text; v_from text; v_key text; v_body jsonb;
+begin
+  select email, from_addr into v_to, v_from from public.fc_alerts where id = 1;
+  select decrypted_secret into v_key from vault.decrypted_secrets where name = 'resend_api_key';
+  if v_to is null or v_key is null or v_key like 'PASTE_%' then return false; end if;
+  v_body := jsonb_build_object(
+    'from', coalesce(v_from, 'Waters Mechanical Time Clock <onboarding@resend.dev>'),
+    'to', to_jsonb(regexp_split_to_array(v_to, '\s*,\s*')),
+    'subject', p_subject, 'html', p_html);
+  if p_attach is not null then v_body := v_body || jsonb_build_object('attachments', p_attach); end if;
+  perform net.http_post(url := 'https://api.resend.com/emails',
+    headers := jsonb_build_object('Authorization', 'Bearer ' || v_key, 'Content-Type', 'application/json'),
+    body := v_body);
+  return true;
+end $$;
+
+-- Morning email: people still clocked in from yesterday, and people close to overtime this week.
+create or replace function public.fc_morning_alert(p_force boolean default false) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  tz constant text := 'America/New_York';
+  v_on boolean; st jsonb; v_today date; v_ws int; v_week date; v_start timestamptz; v_warn numeric; v_ot numeric;
+  v_missed text := ''; v_close text := ''; n_missed int := 0; n_close int := 0; r record;
+begin
+  select morning into v_on from public.fc_alerts where id = 1;
+  if not coalesce(v_on, false) and not p_force then return 'off'; end if;
+  select data into st from public.settings where id = 1;
+  v_today := (now() at time zone tz)::date;
+  v_ws := coalesce((st ->> 'weekStart')::int, 1);
+  v_week := v_today - ((extract(dow from v_today)::int - v_ws + 7) % 7);
+  v_start := v_week::timestamp at time zone tz;
+  v_ot := coalesce((st ->> 'otWeekly')::numeric, 40);
+  v_warn := coalesce((st ->> 'otWarn')::numeric, v_ot - 8);
+
+  for r in
+    select e.name, l.kind, l.ts from (
+      select distinct on (employee_id) employee_id, kind, ts from public.punches
+      where ts > now() - interval '4 days' order by employee_id, ts desc) l
+    join public.employees e on e.id = l.employee_id
+    where e.active and l.kind <> 'out' and l.ts < (v_today::timestamp at time zone tz)
+    order by e.name
+  loop
+    n_missed := n_missed + 1;
+    v_missed := v_missed || '<li><b>' || fc_html(r.name) || '</b>: last punch ' ||
+      case r.kind when 'in' then 'clock in' when 'break_start' then 'start break' else 'end break' end || ' ' ||
+      to_char(r.ts at time zone tz, 'Dy Mon DD "at" HH12:MI AM') || '</li>';
+  end loop;
+
+  for r in
+    with p as (
+      select employee_id, kind, ts, lead(kind) over w as nk, lead(ts) over w as nts
+      from public.punches where ts >= v_start - interval '1 day'
+      window w as (partition by employee_id order by ts)),
+    m as (
+      select employee_id, sum(extract(epoch from (least(coalesce(nts, now()), now()) - greatest(ts, v_start))) / 3600) as h
+      from p
+      where kind in ('in', 'break_end') and (nk is null or nk in ('out', 'break_start'))
+        and coalesce(nts, now()) > v_start and (nts is not null or ts > now() - interval '16 hours')
+      group by employee_id)
+    select e.name, round(m.h::numeric, 1) as h from m join public.employees e on e.id = m.employee_id
+    where e.active and m.h >= v_warn order by m.h desc
+  loop
+    n_close := n_close + 1;
+    v_close := v_close || '<li><b>' || fc_html(r.name) || '</b>: about ' || r.h || ' hours' ||
+      case when r.h >= v_ot then ' <b style="color:#b91c1c">(over ' || v_ot || ')</b>' else '' end || '</li>';
+  end loop;
+
+  if n_missed = 0 and n_close = 0 and not p_force then return 'nothing to report'; end if;
+  if not public.fc_send(
+      'Time clock: ' || case when n_missed > 0 then n_missed || ' missed clock-out' || case when n_missed > 1 then 's' else '' end else 'morning check' end ||
+        case when n_close > 0 then ', ' || n_close || ' near overtime' else '' end,
+      '<div style="font-family:Arial,sans-serif;font-size:14px">' ||
+      '<h3 style="margin:0 0 6px">Still clocked in from before today</h3>' ||
+      case when n_missed > 0 then '<ul>' || v_missed || '</ul><p>Fix these in Timesheets (click the person) or in Clock in/out → Edit times.</p>' else '<p>None. Everyone clocked out.</p>' end ||
+      '<h3 style="margin:16px 0 6px">Close to overtime this week (' || v_warn || '+ hours)</h3>' ||
+      case when n_close > 0 then '<ul>' || v_close || '</ul><p style="color:#64748b;font-size:12px">Hours are before the automatic lunch is taken out, so the timesheet may show a little less.</p>' else '<p>Nobody yet.</p>' end ||
+      '<p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then
+    return 'email not set up';
+  end if;
+  return 'sent';
+end $$;
+
+-- Weekly backup email: last week's punches and the employee list as spreadsheet files.
+create or replace function public.fc_weekly_backup(p_force boolean default false) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  tz constant text := 'America/New_York';
+  v_on boolean; v_p text; v_e text; v_n int;
+begin
+  select backup into v_on from public.fc_alerts where id = 1;
+  if not coalesce(v_on, false) and not p_force then return 'off'; end if;
+  select count(*), coalesce(string_agg(concat_ws(',',
+      fc_csv(to_char(p.ts at time zone tz, 'YYYY-MM-DD')), fc_csv(to_char(p.ts at time zone tz, 'HH24:MI')),
+      fc_csv(e.name), fc_csv(e.emp_code), fc_csv(p.kind), fc_csv(s.name), fc_csv(j.code), fc_csv(p.cost_code),
+      fc_csv(p.method), fc_csv(p.note), fc_csv(p.entered_by), fc_csv(p.edited_by)), E'\r\n' order by p.ts), '')
+    into v_n, v_p
+  from public.punches p
+  left join public.employees e on e.id = p.employee_id
+  left join public.sites s on s.id = p.site_id
+  left join public.jobs j on j.id = p.job_id
+  where p.ts >= now() - interval '8 days';
+  v_p := 'Date,Time,Employee,Employee #,Punch,Site,Job,Cost code,How,Note,Entered by,Changed by' || E'\r\n' || v_p;
+  select 'Name,Employee #,Trade,Active' || E'\r\n' || coalesce(string_agg(concat_ws(',', fc_csv(name), fc_csv(emp_code), fc_csv(trade), fc_csv(case when active then 'yes' else 'no' end)), E'\r\n' order by name), '')
+    into v_e from public.employees;
+  if not public.fc_send(
+      'Time clock weekly backup: ' || to_char(now() at time zone tz, 'Mon DD, YYYY'),
+      '<div style="font-family:Arial,sans-serif;font-size:14px"><p>Attached: the last 8 days of time clock punches (' || v_n ||
+      ' punches) and the employee list, as spreadsheet files.</p><p>Save this email or its files with your company records.</p></div>',
+      jsonb_build_array(
+        jsonb_build_object('filename', 'punches-' || to_char(now() at time zone tz, 'YYYY-MM-DD') || '.csv',
+                           'content', replace(encode(convert_to(v_p, 'UTF8'), 'base64'), E'\n', '')),
+        jsonb_build_object('filename', 'employees-' || to_char(now() at time zone tz, 'YYYY-MM-DD') || '.csv',
+                           'content', replace(encode(convert_to(v_e, 'UTF8'), 'base64'), E'\n', '')))) then
+    return 'email not set up';
+  end if;
+  return 'sent';
+end $$;
+
+-- Admin "Send a test" buttons
+create or replace function public.send_test_email(p_which text) returns text
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_which = 'backup' then return public.fc_weekly_backup(true); end if;
+  return public.fc_morning_alert(true);
+end $$;
+
+revoke all on function public.fc_send(text, text, jsonb)        from public, anon, authenticated;
+revoke all on function public.fc_morning_alert(boolean)          from public, anon, authenticated;
+revoke all on function public.fc_weekly_backup(boolean)          from public, anon, authenticated;
+revoke all on function public.get_alerts()                       from public, anon;
+revoke all on function public.set_alerts(text, boolean, boolean, text) from public, anon;
+revoke all on function public.set_resend_key(text)               from public, anon;
+revoke all on function public.send_test_email(text)              from public, anon;
+grant execute on function public.get_alerts()                       to authenticated;
+grant execute on function public.set_alerts(text, boolean, boolean, text) to authenticated;
+grant execute on function public.set_resend_key(text)               to authenticated;
+grant execute on function public.send_test_email(text)              to authenticated;
+
+-- Every morning at 6:30 (7:30 in summer) Eastern, and Mondays at 7:00 (8:00 in summer) for the backup
+do $$ begin
+  perform cron.schedule('fc-morning-alert', '30 11 * * *', 'select public.fc_morning_alert(false)');
+  perform cron.schedule('fc-weekly-backup', '0 12 * * 1', 'select public.fc_weekly_backup(false)');
+exception when others then raise notice 'Could not schedule the emails: %', sqlerrm;
+end $$;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 19 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 20 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -1075,12 +1380,13 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.27';
+const APP_VERSION = '2.28';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
   company: '', otWeekly: 40, otMultiplier: 1.5, weekStart: 1, matchThreshold: 0.5,
-  blinkCheck: false, requireFace: true, newHireCode: '', savePhotos: true, photoDays: 60, gps: false, requireLocation: false, autoLunch: true, autoLunchAfterHours: 6, autoLunchMinutes: 30, cooldownSec: 60, missedOutHours: 16
+  blinkCheck: false, requireFace: true, newHireCode: '', savePhotos: true, photoDays: 60, gps: false, requireLocation: false, autoLunch: true, autoLunchAfterHours: 6, autoLunchMinutes: 30, cooldownSec: 60, missedOutHours: 16,
+  otWarn: 32, fdnReg: '1', fdnOt: '2'
 };
 
 /* ---------- small helpers ---------- */
@@ -1408,10 +1714,10 @@ function buildShifts(punches, nowMs = Date.now(), missedOutHours = 16) {
   for (const p of punches) {
     if (p.kind === 'in') {
       if (cur) { cur.issues.push('No clock-out'); cur.workMin = 0; close(); }
-      cur = { emp: p.employee_id, in: T(p), out: null, site: p.site_id, job: p.job_id, breakMin: 0, brk: null, workMin: 0, punches: [p], issues: [], open: false };
+      cur = { emp: p.employee_id, in: T(p), out: null, site: p.site_id, job: p.job_id, cc: p.cost_code || null, breakMin: 0, brk: null, workMin: 0, punches: [p], issues: [], open: false };
       continue;
     }
-    if (!cur) { shifts.push({ emp: p.employee_id, in: T(p), out: null, site: p.site_id, job: p.job_id, breakMin: 0, workMin: 0, punches: [p], issues: [KIND_LABEL[p.kind] + ' without clock-in'], open: false }); continue; }
+    if (!cur) { shifts.push({ emp: p.employee_id, in: T(p), out: null, site: p.site_id, job: p.job_id, cc: p.cost_code || null, breakMin: 0, workMin: 0, punches: [p], issues: [KIND_LABEL[p.kind] + ' without clock-in'], open: false }); continue; }
     cur.punches.push(p);
     if (p.kind === 'break_start') { if (cur.brk != null) cur.issues.push('Two break starts'); else cur.brk = T(p); }
     else if (p.kind === 'break_end') { if (cur.brk == null) cur.issues.push('Break end without start'); else { cur.breakMin += (T(p) - cur.brk) / 60000; cur.brk = null; } }
@@ -1763,7 +2069,7 @@ function openActionPanel(emp, method, photo) {
   const jobSel = s.state === 'off' && jobs.length ? `<label style="${mustPick ? 'font-size:18px' : ''}">${mustPick ? 'Which job are you working on?' : 'Job'}</label><select id="ap-job" style="${mustPick ? 'font-size:18px' : ''}"><option value="">${mustPick ? 'Choose your job…' : '— No job —'}</option>${jobs.map(j => `<option value="${j.id}" ${j.id === lj0 ? 'selected' : ''}>${esc(j.code)}${j.name ? ' · ' + esc(j.name) : ''}</option>`).join('')}</select><div class="err" id="ap-joberr"></div>` : '';
   K.panel = openModal(`<div class="row"><div class="grow"><div class="muted small">${method === 'pin' ? 'PIN' : 'Face'} match</div><div class="act-name">${esc(emp.name)}</div><div class="muted">${esc(status)}</div></div>
     ${photo && st.savePhotos ? `<img src="${photo}" style="width:96px;border-radius:12px;transform:scaleX(-1)">` : ''}</div>
-    ${emp.clocks_in === false ? '' : warnStale + recentWarn + jobSel}
+    ${emp.clocks_in === false ? '' : warnStale + recentWarn + jobSel + (jobSel ? ccField('ap-cc', lj0, (LS.get('fc.lastCC', {})[emp.id]) || '', mustPick) : '')}
     <div id="ap-wk"></div><div id="ap-leave"></div>
     <div class="act-btns">${btns}<button type="button" class="sec" id="ap-to">Request time off</button><button type="button" class="sec" data-close>Not me · Cancel <span id="ap-cd"></span></button></div>`,
     { sticky: true, onClose: () => { clearInterval(K.panelT); K.panel = null; K.cand = null; } });
@@ -1777,22 +2083,27 @@ function openActionPanel(emp, method, photo) {
   recentRequests(emp.id).then(list => { if (K.panel === panelRef) { const d = $('#ap-leave', panelRef.el); if (d) d.innerHTML = leaveStatusHTML(list); } });
   let left = 15; const cdEl = $('#ap-cd', K.panel.el);
   K.panelT = setInterval(() => { left--; if (cdEl) cdEl.textContent = `(${left})`; if (left <= 0 && K.panel) K.panel.close(); }, 1000);
-  if ($('#ap-job', K.panel.el)) $('#ap-job', K.panel.el).onchange = () => { left = 15; };
+  if ($('#ap-job', K.panel.el)) { $('#ap-job', K.panel.el).onchange = () => { left = 15; }; ccWire(K.panel.el, '#ap-job', 'ap-cc'); }
+  if ($('#ap-cc', K.panel.el)) $('#ap-cc', K.panel.el).addEventListener('change', () => { left = 15; });
   $$('[data-k]', K.panel.el).forEach(b => b.onclick = () => {
     const jobEl = $('#ap-job', K.panel.el);
     if (jobEl && mustPick && b.dataset.k === 'in' && !jobEl.value) { $('#ap-joberr', K.panel.el).textContent = 'Pick your job first.'; left = 15; return; }
     const jobId = jobEl ? (jobEl.value || null) : (s.state !== 'off' ? s.job : null);
+    const cc = ccVal(K.panel.el, 'ap-cc');
+    if (b.dataset.k === 'in' && jobId && jobCodes(jobId).length && !cc) { $('#ap-joberr', K.panel.el).textContent = 'Pick the cost code too.'; left = 15; return; }
     if (jobEl) { const lj = LS.get('fc.lastJob', {}); lj[emp.id] = jobEl.value; LS.set('fc.lastJob', lj); }
+    if (cc) { const lc = LS.get('fc.lastCC', {}); lc[emp.id] = cc; LS.set('fc.lastCC', lc); }
     const kind = b.dataset.k; K.panel.close();
-    recordPunch(emp, kind, method, jobId, st.savePhotos || method === 'pin' ? photo : null);   // PIN punches always keep a photo
+    recordPunch(emp, kind, method, jobId, st.savePhotos || method === 'pin' ? photo : null, kind === 'in' ? cc : null);   // PIN punches always keep a photo
   });
 }
 
-function recordPunch(emp, kind, method, jobId, photo) {
+function recordPunch(emp, kind, method, jobId, photo, cc) {
   const row = {
     client_id: uuid(), employee_id: emp.id, site_id: K.siteId, kind, ts: new Date().toISOString(), method,
     job_id: jobId || null, photo: photo || null, lat: K.pos ? K.pos.lat : null, lng: K.pos ? K.pos.lng : null
   };
+  if (cc) row.cost_code = cc;
   const q = Q.get(); q.push(row); Q.set(q);
   K.cooldown[emp.id] = Date.now(); LS.set('fc.cooldown', K.cooldown);
   renderOnClock(); renderSync();
@@ -2192,6 +2503,7 @@ function renderMobile() {
       <div class="card" style="margin-top:12px${noClock ? ';display:none' : ''}">
         ${s.state === 'off' ? `<label>Job</label><select id="mb-job"><option value="">Finding your location…</option></select>
           <div class="row" style="margin-top:4px;align-items:center"><div class="muted small grow" id="mb-jobhint">Only jobs at the site you're at are listed.</div><button type="button" class="ghost sm" id="mb-loc">Refresh location</button></div>
+          ${ccField('mb-cc', '', '')}
           <label>Note (optional)</label><input id="mb-note" maxlength="200" placeholder="e.g. Service call, RTU-2 not cooling">` : ''}
         <div class="err" id="mb-err"></div>
         <div style="display:grid;gap:12px;margin-top:14px">${btns}</div>
@@ -2206,7 +2518,7 @@ function renderMobile() {
   needsWeekReview(emp).then(need => { const c = $('#mb-wk'); if (c && need) { c.hidden = false; $('#mb-wkgo').onclick = () => openWeekReview(emp, renderMobile); } });
   recentRequests(emp.id).then(l => { const d = $('#mb-leave-list'); if (d) d.innerHTML = leaveStatusHTML(l) || '<p class="small muted">No recent requests.</p>'; });
   $$('[data-mk]').forEach(b => b.onclick = () => mobilePunch(emp, b.dataset.mk));
-  if ($('#mb-job')) { $('#mb-job').onchange = () => { M.pickJob = $('#mb-job').value; }; $('#mb-loc').onclick = () => nearbyJobs(true); nearbyJobs(false); }
+  if ($('#mb-job')) { $('#mb-job').onchange = () => { M.pickJob = $('#mb-job').value; ccSync(document, M.pickJob, 'mb-cc'); }; $('#mb-loc').onclick = () => nearbyJobs(true); nearbyJobs(false); }
 }
 // Phone: list only the jobs whose site the person is standing at.
 async function nearbyJobs(fresh) {
@@ -2218,6 +2530,7 @@ async function nearbyJobs(fresh) {
     const closed = S.data.jobs.filter(j => !j.active && jobPlace(j));
     sel.innerHTML = `<option value="">— Choose job —</option><optgroup label="Open jobs">${S.data.jobs.filter(j => j.active).map(o2).join('')}</optgroup>${closed.length ? `<optgroup label="Closed jobs (warranty)">${closed.map(o2).join('')}</optgroup>` : ''}`;
     if (keep0) sel.value = keep0;
+    ccSync(document, sel.value, 'mb-cc', LS.get('fc.mobileCC', ''));
     hint.textContent = 'You can clock in from anywhere. Your location is still saved with each punch.';
     if ($('#mb-loc')) $('#mb-loc').hidden = true;
     return;
@@ -2241,6 +2554,7 @@ async function nearbyJobs(fresh) {
   }
   sel.innerHTML = `${ok.length > 1 ? '<option value="">— Choose job —</option>' : ''}${open.length ? `<optgroup label="Jobs at ${esc(ok[0].site.name)}">${open.map(opt).join('')}</optgroup>` : ''}${closed.length ? `<optgroup label="Closed jobs (warranty)">${closed.map(opt).join('')}</optgroup>` : ''}`;
   if (ok.length === 1) sel.value = ok[0].j.id;
+  ccSync(document, sel.value, 'mb-cc', LS.get('fc.mobileCC', ''));
   hint.textContent = `You're at ${[...new Set(ok.map(x => x.site.name))].join(', ')}.`;
 }
 function todayList(empId) {
@@ -2258,6 +2572,8 @@ async function mobilePunch(emp, kind) {
   const jobEl = $('#mb-job');
   const jobId = jobEl ? jobEl.value : (s.job || null);
   if (kind === 'in' && !jobId) return err('Choose the job first.');
+  const cc = kind === 'in' ? ccVal(document, 'mb-cc') : null;
+  if (kind === 'in' && jobCodes(jobId).length && !cc) return err('Choose the cost code too.');
   if (!(emp.face_descriptors && emp.face_descriptors.length)) return err('Your face needs to be set up first (see above).');
   const note = $('#mb-note') ? $('#mb-note').value.trim() : '';
   M.busy = true; err('');
@@ -2296,6 +2612,7 @@ async function mobilePunch(emp, kind) {
   if (!photo) return fail('Could not confirm your face. Try again facing a light, or clock in at a site iPad.');
   const row = { client_id: uuid(), employee_id: emp.id, site_id: kind === 'in' && jobPlace(empJob(jobId)) ? jobPlace(empJob(jobId)).id : null, kind, ts: new Date().toISOString(), method: 'mobile', job_id: jobId || null,
     photo: settings().savePhotos ? photo : null, lat: pos.lat, lng: pos.lng, note: note || null };
+  if (cc) { row.cost_code = cc; LS.set('fc.mobileCC', cc); }
   const q = Q.get(); q.push(row); Q.set(q);
   if (jobEl) LS.set('fc.mobileJob', jobId);
   m.close();
@@ -2307,7 +2624,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 19;
+const SCHEMA_VERSION = 20;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -2457,8 +2774,7 @@ function tryReload() {
   }
 }
 async function checkSchema() {
-  const r = await db().rpc('fc_schema_version');
-  const v = r.error ? 0 : r.data;
+  const v = await dbVersion(true);
   if (v >= SCHEMA_VERSION || $('#db-bar')) return;
   const d = document.createElement('div'); d.id = 'db-bar';
   d.style.cssText = 'background:#fef3c7;color:#92400e;padding:10px 18px;font-weight:600';
@@ -2560,7 +2876,7 @@ async function needsWeekReview(emp) {
 }
 
 /* ===================== admin ===================== */
-const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['perdiem', 'Per diem'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['access', 'Access'], ['settings', 'Settings']];
+const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['perdiem', 'Per diem'], ['jobhrs', 'Job hours'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['access', 'Access'], ['settings', 'Settings']];
 const A = { tab: 'time', idleT: null };
 function db() { return S.admin.db; }
 
@@ -2578,7 +2894,7 @@ function renderAdmin(tab) {
   else { $('#ad-out').onclick = signOutDevice; $('#ad-kiosk').onclick = chooseKioskSite; }
   armIdle();
   refreshLeaveBadge(); checkSchema(); tryReload();
-  ({ time: tabTime, now: tabNow, perdiem: tabPerDiem, leave: tabLeave, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
+  ({ time: tabTime, now: tabNow, perdiem: tabPerDiem, jobhrs: tabJobHours, leave: tabLeave, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
 }
 function armIdle() {
   clearTimeout(A.idleT);
@@ -2620,6 +2936,12 @@ async function fetchAll(make) {
 
 /* ---------- timesheets ---------- */
 const PUNCH_COLS = 'id,client_id,employee_id,site_id,kind,ts,method,job_id,lat,lng,note,created_at';
+// The database version (cost codes etc. need version 20)
+async function dbVersion(fresh) {
+  if (S.dbv == null || fresh) { const r = await db().rpc('fc_schema_version'); S.dbv = r.error ? 0 : r.data; }
+  return S.dbv;
+}
+async function punchCols() { return PUNCH_COLS + ((await dbVersion()) >= 20 ? ',cost_code' : ''); }
 async function tabTime() {
   const st = settings();
   if (!A.from) { const ws = weekStartOf(new Date(), st.weekStart); A.from = ymd(ws); A.to = ymd(addDays(ws, 6)); A.site = ''; }
@@ -2634,9 +2956,11 @@ async function tabTime() {
       <div><label>Site</label><select id="t-site"><option value="">All sites</option>${S.data.sites.map(s => `<option value="${s.id}" ${A.site === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></div>
       <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="t-prev">◀ Week</button><button type="button" class="sec" id="t-next">Week ▶</button></div>
       <span class="grow"></span>
-      <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="t-csv1">Export summary</button><button type="button" class="sec" id="t-csv2">Export shifts</button></div>
-    </div></div>
+      <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="t-csv1">Export summary</button><button type="button" class="sec" id="t-csv2">Export shifts</button><button type="button" class="sec" id="t-fdn">Export for Foundation</button><button type="button" class="ghost" id="t-del">Deleted punches</button></div>
+    </div><div id="t-lock"></div></div>
+    <div id="t-ot"></div>
     <div class="card" style="margin-top:14px"><div id="t-out" class="tablewrap muted">Loading…</div></div>`;
+  $('#t-del').onclick = deletedPunches;
   const reload = () => { A.from = $('#t-from').value; A.to = $('#t-to').value; A.site = $('#t-site').value; tabTime(); };
   $('#t-from').onchange = reload; $('#t-to').onchange = reload; $('#t-site').onchange = reload;
   const shift = n => { A.from = ymd(addDays(parseYmd(A.from), n)); A.to = ymd(addDays(parseYmd(A.to), n)); tabTime(); };
@@ -2657,6 +2981,8 @@ async function tabTime() {
     A.leave = await leaveHours(A.from, A.to);
     const aq = await db().from('time_approvals').select('*').gte('week_start', ymd(addDays(parseYmd(A.from), -6))).lte('week_start', A.to);
     A.appr = aq.error ? null : aq.data;
+    const lq = await db().from('punch_locks').select('*').is('unlocked_at', null).lt('starts', addDays(parseYmd(A.to), 1).toISOString()).gt('ends', parseYmd(A.from).toISOString());
+    A.locks = lq.error ? null : lq.data;
     ts = sheet();
   } catch (e) { $('#t-out').innerHTML = `<div class="err">${esc(errMsg(e))}</div>`; return; }
   if (st.savePhotos && !A.purged) { A.purged = true; db().rpc('purge_old_photos', { p_days: st.photoDays }).then(() => { }, () => { }); }
@@ -2673,7 +2999,151 @@ async function tabTime() {
   </table><p class="small muted">Click a person to see their days and punches, fix mistakes, or add missed punches. Overtime is weekly, over ${st.otWeekly} hours.${st.autoLunch ? ` A ${st.autoLunchMinutes}-minute lunch is taken out on days over ${st.autoLunchAfterHours} hours.` : ''} Shifts count on the day they started.${A.site ? ' Showing only shifts that started at ' + esc(siteName(A.site)) + '.' : ''}</p>`;
   $$('[data-emp]').forEach(r => r.onclick = () => openEmpSheet(r.dataset.emp));
   $('#t-csv1').onclick = () => exportSummary(ts, siteCols);
+  $('#t-fdn').onclick = () => exportFoundation(ts);
+  renderLock(); renderOtWarn(ts);
   $('#t-csv2').onclick = () => exportShifts(ts);
+}
+/* ---------- week lock, overtime warning, deleted punches, Foundation export ---------- */
+function renderLock() {
+  const el = $('#t-lock'); if (!el || !A.locks) return;
+  const st = settings(); const ws = weekStartOf(parseYmd(A.from), st.weekStart);
+  const oneWeek = ymd(ws) === A.from && ymd(addDays(ws, 6)) === A.to;
+  if (A.locks.length) {
+    el.innerHTML = A.locks.map(l => `<div class="row" style="margin-top:10px;padding:10px 12px;border-radius:10px;background:#ecfdf5;align-items:center">
+      <span class="grow">🔒 <b>${esc(l.label || 'Week')}</b> is approved and locked by ${esc(String(l.locked_by || '').split('@')[0])} on ${fmtDT(l.locked_at)}. Punches in it can't be added, changed or deleted.</span>
+      <button type="button" class="sm sec" data-unlock="${l.id}">Unlock…</button></div>`).join('');
+    $$('[data-unlock]', el).forEach(b => b.onclick = () => {
+      const m = openModal(`${modalHead('Unlock week')}<p>Unlocking lets punches in this week be changed again. Who unlocked it and why is kept.</p>
+        <label>Reason</label><input id="ul-r" maxlength="200" placeholder="e.g. Missed punch found after approval">
+        <div class="err" id="ul-err"></div><div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" class="warn" id="ul-go">Unlock</button></div>`);
+      $('#ul-go', m.el).onclick = async () => {
+        const r = await db().rpc('unlock_week', { p_id: b.dataset.unlock, p_reason: $('#ul-r', m.el).value });
+        if (r.error) return $('#ul-err', m.el).textContent = errMsg(r.error);
+        m.close(); toast('Week unlocked', 'ok'); tabTime();
+      };
+    });
+    return;
+  }
+  if (!oneWeek) { el.innerHTML = `<p class="small muted" style="margin:8px 0 0">To approve and lock a week, show exactly one pay week (use ◀ Week / Week ▶).</p>`; return; }
+  const ended = addDays(ws, 7) <= new Date();
+  el.innerHTML = `<div class="row" style="margin-top:10px;align-items:center"><span class="small muted grow">${ended ? 'When this week is checked, lock it so no one can change its punches.' : 'This week isn\'t over yet. Lock it once it\'s done and checked.'}</span>
+    <button type="button" class="sm ${ended ? '' : 'sec'}" id="t-lockgo">🔒 Approve and lock this week</button></div>`;
+  $('#t-lockgo').onclick = async () => {
+    const label = `Week of ${fmtDate(ws)}`;
+    if (!await confirmBox('Approve and lock', `Lock ${label}? After this, its punches can't be added, changed or deleted unless an admin unlocks it with a reason.${ended ? '' : ' This week isn\'t over yet.'}`, 'Lock week')) return;
+    const r = await db().rpc('lock_week', { p_starts: ws.toISOString(), p_ends: addDays(ws, 7).toISOString(), p_label: label });
+    if (r.error) return toast(errMsg(r.error), 'bad');
+    toast(`${label} locked`, 'ok'); tabTime();
+  };
+}
+function renderOtWarn(ts) {
+  const el = $('#t-ot'); if (!el) return;
+  const st = settings(); const today = ymd(new Date());
+  if (!(A.from <= today && today <= A.to) || !st.otWarn) return;
+  const near = ts.filter(t => t.workMin >= st.otWarn * 60).sort((a, b) => b.workMin - a.workMin);
+  if (!near.length) return;
+  el.innerHTML = `<div class="card" style="margin-top:14px;border-left:4px solid var(--warn)"><b>Close to overtime this week</b> <span class="muted small">(${st.otWarn}+ hours; overtime starts at ${st.otWeekly})</span>
+    <div style="margin-top:6px">${near.map(t => `<span class="pill ${t.workMin >= st.otWeekly * 60 ? 'warn' : ''}" style="margin:2px">${esc(t.emp.name)} ${hrs(t.workMin)}</span>`).join(' ')}</div></div>`;
+}
+async function deletedPunches() {
+  const m = openModal(`${modalHead('Deleted punches')}<p class="muted small" style="margin-top:0">Every deleted punch is kept here with who deleted it and when. Newest first.</p><div id="dl-out" class="tablewrap muted">Loading…</div>
+    <div class="row" style="margin-top:12px;justify-content:flex-end"><button type="button" class="sec" data-close>Close</button></div>`);
+  const r = await db().from('punch_deletions').select('*').order('deleted_at', { ascending: false }).limit(300);
+  const out = $('#dl-out', m.el); out.classList.remove('muted');
+  if (r.error) { out.innerHTML = `<p class="muted">${(await dbVersion()) < 20 ? 'Run the database update first (the yellow bar at the top).' : esc(errMsg(r.error))}</p>`; return; }
+  out.innerHTML = r.data.length ? `<table><tr><th>Deleted</th><th>By</th><th>Employee</th><th>Punch</th><th>Site / job</th><th>Note</th></tr>${r.data.map(d => { const p = d.punch || {}; return `<tr>
+      <td class="small">${fmtDT(d.deleted_at)}</td><td class="small">${esc(String(d.deleted_by || '').split('@')[0])}</td><td>${esc((empById(d.employee_id) || {}).name || '?')}</td>
+      <td>${esc(KIND_LABEL[p.kind] || p.kind || '')} ${p.ts ? fmtDT(p.ts) : ''}</td><td class="small">${esc(p.site_id ? siteName(p.site_id) : '—')}${p.job_id ? ' · ' + esc(jobLabel(p.job_id)) : ''}</td><td class="small">${esc(p.note || '')}</td></tr>`; }).join('')}</table>`
+    : '<p class="muted">No deleted punches yet.</p>';
+}
+// One line per employee, day, job, cost code and earn code, ready for Foundation's Enter Timecards → Import.
+function exportFoundation(ts) {
+  const st = settings();
+  const ws = weekStartOf(parseYmd(A.from), st.weekStart);
+  const lines = new Map(); const noCode = new Set();
+  const md = d => { const x = new Date(d); return `${String(x.getMonth() + 1).padStart(2, '0')}/${String(x.getDate()).padStart(2, '0')}/${x.getFullYear()}`; };
+  for (const t of ts) {
+    for (const s of t.shifts) {
+      if (ymd(s.in) < A.from || ymd(s.in) > A.to || !s.workMin) continue;
+      if (!t.emp.emp_code) noCode.add(t.emp.name);
+      const reg = s.regMin || 0, ot = s.otMin || 0;
+      const j = S.data.jobs.find(x => x.id === s.job);
+      for (const [earn, min] of [[st.fdnReg, reg], [st.fdnOt, ot]]) {
+        if (min <= 0) continue;
+        const key = [ymd(s.in), t.emp.id, s.job || '', s.cc || '', earn].join('|');
+        const L = lines.get(key) || { date: md(s.in), emp: t.emp.emp_code || '', job: j ? j.code : '', cc: s.cc || '', earn, min: 0, name: t.emp.name };
+        L.min += min; lines.set(key, L);
+      }
+    }
+  }
+  if (!lines.size) return toast('No hours to export for these dates', 'bad');
+  const rows = [['Date', 'Employee No', 'Job No', 'Cost Code', 'Earn Code', 'Hours', 'Employee Name']];
+  for (const L of [...lines.values()].sort((a, b) => a.name.localeCompare(b.name) || a.date.localeCompare(b.date))) rows.push([L.date, L.emp, L.job, L.cc, L.earn, (L.min / 60).toFixed(2), L.name]);
+  download(`foundation-timecards-${A.from}-to-${A.to}.csv`, csv(rows));
+  const warn = [];
+  if (noCode.size) warn.push(`No Employee # for: ${[...noCode].join(', ')}. Add it under Employees → Edit so Foundation can match them.`);
+  if (warn.length) toast(warn.join(' '), 'bad', 9000); else toast('Saved the Foundation file', 'ok');
+}
+/* ---------- hours by job report ---------- */
+async function tabJobHours() {
+  const st = settings();
+  if (!A.jhFrom) { const ws = weekStartOf(new Date(), st.weekStart); A.jhFrom = ymd(ws); A.jhTo = ymd(addDays(ws, 6)); A.jhJob = ''; A.jhBy = 'trade'; }
+  $('#page').innerHTML = `<div class="card"><div class="row">
+      <div><label>From</label><input type="date" id="jh-from" value="${A.jhFrom}"></div>
+      <div><label>To</label><input type="date" id="jh-to" value="${A.jhTo}"></div>
+      <div><label>Job</label><select id="jh-job"><option value="">All jobs</option>${S.data.jobs.map(j => `<option value="${j.id}" ${A.jhJob === j.id ? 'selected' : ''}>${esc(j.code)}${j.name ? ' · ' + esc(j.name) : ''}${j.active ? '' : ' (inactive)'}</option>`).join('')}</select></div>
+      <div><label>Break down by</label><select id="jh-by"><option value="trade" ${A.jhBy === 'trade' ? 'selected' : ''}>Trade</option><option value="cc" ${A.jhBy === 'cc' ? 'selected' : ''}>Cost code</option><option value="emp" ${A.jhBy === 'emp' ? 'selected' : ''}>Person</option></select></div>
+      <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="jh-prev">◀ Week</button><button type="button" class="sec" id="jh-next">Week ▶</button><button type="button" class="sec" id="jh-all">Since Jan 1</button></div>
+      <span class="grow"></span>
+      <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="jh-csv">Export</button><button type="button" id="jh-print">Print</button></div>
+    </div><p class="muted small" style="margin:6px 0 0">Labor hours worked on each job, from the time clock. Overtime is counted the same way as on Timesheets.</p></div>
+    <div class="card" style="margin-top:14px"><div id="jh-out" class="tablewrap muted">Loading…</div></div>`;
+  const reload = () => { A.jhFrom = $('#jh-from').value; A.jhTo = $('#jh-to').value; A.jhJob = $('#jh-job').value; A.jhBy = $('#jh-by').value; tabJobHours(); };
+  ['#jh-from', '#jh-to', '#jh-job', '#jh-by'].forEach(id => $(id).onchange = reload);
+  const shift = n => { A.jhFrom = ymd(addDays(parseYmd(A.jhFrom), n)); A.jhTo = ymd(addDays(parseYmd(A.jhTo), n)); tabJobHours(); };
+  $('#jh-prev').onclick = () => shift(-7); $('#jh-next').onclick = () => shift(7);
+  $('#jh-all').onclick = () => { A.jhFrom = new Date().getFullYear() + '-01-01'; A.jhTo = ymd(new Date()); tabJobHours(); };
+  let punches;
+  try { punches = await loadPunches(A.jhFrom, A.jhTo); } catch (e) { $('#jh-out').textContent = errMsg(e); return; }
+  const from = parseYmd(A.jhFrom), to = parseYmd(A.jhTo);
+  const sheetRows = computeTimesheet(punches, S.data.employees, st, from, to);
+  const jobs = {};
+  const keyOf = (t, s) => A.jhBy === 'emp' ? t.emp.name : A.jhBy === 'cc' ? (s.cc ? ccLabel(s.job, s.cc) : 'No cost code') : (t.emp.trade || 'No trade set');
+  for (const t of sheetRows) {
+    for (const s of t.shifts) {
+      if (ymd(s.in) < A.jhFrom || ymd(s.in) > A.jhTo || !s.workMin) continue;
+      if (A.jhJob && s.job !== A.jhJob) continue;
+      const ot = s.otMin || 0;
+      const J = jobs[s.job || 'none'] = jobs[s.job || 'none'] || { min: 0, ot: 0, people: new Set(), days: new Set(), parts: {} };
+      J.min += s.workMin; J.ot += Math.min(ot, s.workMin); J.people.add(t.emp.id); J.days.add(ymd(s.in) + t.emp.id);
+      const k = keyOf(t, s); const P = J.parts[k] = J.parts[k] || { min: 0, ot: 0 }; P.min += s.workMin; P.ot += Math.min(ot, s.workMin);
+    }
+  }
+  const H = m => (m / 60).toFixed(2);
+  const ids = Object.keys(jobs).sort((a, b) => jobs[b].min - jobs[a].min);
+  const name = id => id === 'none' ? 'No job' : jobLabel(id) || 'Unknown job';
+  const byLbl = { trade: 'Trade', cc: 'Cost code', emp: 'Person' }[A.jhBy];
+  const range = `${fmtDate(from)} – ${fmtDate(to)}`;
+  const total = ids.reduce((a, id) => a + jobs[id].min, 0);
+  const html = ids.length ? `<table><tr><th>Job</th><th>${byLbl}</th><th class="num">Hours</th><th class="num">of which overtime</th><th class="num">People</th><th class="num">Man-days</th></tr>
+    ${ids.map(id => { const J = jobs[id]; const parts = Object.entries(J.parts).sort((a, b) => b[1].min - a[1].min);
+      return `<tr style="background:var(--soft)"><td><b>${esc(name(id))}</b></td><td></td><td class="num"><b>${H(J.min)}</b></td><td class="num">${H(J.ot)}</td><td class="num">${J.people.size}</td><td class="num">${J.days.size}</td></tr>
+      ${parts.map(([k, P]) => `<tr><td></td><td>${esc(k)}</td><td class="num">${H(P.min)}</td><td class="num">${P.ot ? H(P.ot) : ''}</td><td></td><td></td></tr>`).join('')}`; }).join('')}
+    <tr><td><b>Total</b></td><td></td><td class="num"><b>${H(total)}</b></td><td class="num"><b>${H(ids.reduce((a, id) => a + jobs[id].ot, 0))}</b></td><td></td><td></td></tr></table>`
+    : `<p class="muted">No hours ${range}.</p>`;
+  $('#jh-out').classList.remove('muted'); $('#jh-out').innerHTML = `<p style="margin:0 0 8px"><b>${range}</b> · ${H(total)} hours on ${ids.length} job${ids.length === 1 ? '' : 's'}</p>` + html;
+  $('#jh-csv').onclick = () => {
+    const rows = [['Job', byLbl, 'Hours', 'Overtime hours', 'People', 'Man-days']];
+    for (const id of ids) { const J = jobs[id]; rows.push([name(id), 'All', H(J.min), H(J.ot), J.people.size, J.days.size]); for (const [k, P] of Object.entries(J.parts)) rows.push([name(id), k, H(P.min), H(P.ot), '', '']); }
+    download(`job-hours-${A.jhFrom}-to-${A.jhTo}.csv`, csv(rows));
+  };
+  $('#jh-print').onclick = () => {
+    if (!ids.length) return toast('Nothing to print for these dates', 'bad');
+    const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000);
+    w.document.write(`<!DOCTYPE html><html><head><title>Hours by job</title><style>body{font-family:Arial,sans-serif;margin:24px;font-size:13px}h1{font-size:20px;margin:0}table{border-collapse:collapse;width:100%}th,td{border:1px solid #999;padding:4px 6px;text-align:left}th{background:#eee}.num{text-align:right}tr[style]{background:#f3f4f6}</style></head><body>
+      <h1>${esc(st.company || 'Waters Mechanical')} · Hours by job</h1><p>${range} · by ${byLbl.toLowerCase()} · Printed ${fmtDate(new Date())}</p>${html}<script>setTimeout(()=>print(),300)<\/script></body></html>`);
+    w.document.close();
+  };
 }
 // Did the employee approve the pay week(s) in this range?
 function apprCell(t) {
@@ -2698,7 +3168,8 @@ async function loadPunches(fromYmd, toYmd) {
   const st = settings();
   const start = weekStartOf(parseYmd(fromYmd), st.weekStart);
   const end = addDays(parseYmd(toYmd), 2);
-  return fetchAll(() => db().from('punches').select(PUNCH_COLS).gte('ts', start.toISOString()).lt('ts', end.toISOString()).order('ts').order('id'));
+  const cols = await punchCols();
+  return fetchAll(() => db().from('punches').select(cols).gte('ts', start.toISOString()).lt('ts', end.toISOString()).order('ts').order('id'));
 }
 function sheet() {
   const st = settings();
@@ -2718,8 +3189,8 @@ function exportSummary(ts, siteCols) {
   download(`faceclock-summary-${A.from}-to-${A.to}.csv`, csv(rows));
 }
 function exportShifts(ts) {
-  const rows = [['Employee', 'Employee code', 'Date', 'Clock in', 'Clock out', 'Break minutes', 'Auto lunch minutes', 'Hours', 'Regular', 'Overtime', 'Site', 'Job', 'Issues']];
-  for (const t of ts) for (const s of t.shifts) rows.push([t.emp.name, t.emp.emp_code || '', ymd(s.in), new Date(s.in).toLocaleString(), s.out ? new Date(s.out).toLocaleString() : '', Math.round(s.breakMin), Math.round(s.lunchMin || 0), hrs(s.workMin), hrs(s.regMin), hrs(s.otMin), siteName(s.site), jobLabel(s.job), s.issues.join('; ')]);
+  const rows = [['Employee', 'Employee code', 'Date', 'Clock in', 'Clock out', 'Break minutes', 'Auto lunch minutes', 'Hours', 'Regular', 'Overtime', 'Site', 'Job', 'Cost code', 'Issues']];
+  for (const t of ts) for (const s of t.shifts) rows.push([t.emp.name, t.emp.emp_code || '', ymd(s.in), new Date(s.in).toLocaleString(), s.out ? new Date(s.out).toLocaleString() : '', Math.round(s.breakMin), Math.round(s.lunchMin || 0), hrs(s.workMin), hrs(s.regMin), hrs(s.otMin), siteName(s.site), jobLabel(s.job), ccLabel(s.job, s.cc), s.issues.join('; ')]);
   download(`faceclock-shifts-${A.from}-to-${A.to}.csv`, csv(rows));
 }
 
@@ -2769,6 +3240,18 @@ function whoLine(p) {
   if (p.entered_by) a.push(`Entered by ${nm(p.entered_by)}`);
   if (p.edited_by) a.push(`Changed by ${nm(p.edited_by)}${p.edited_at ? ' ' + fmtDT(p.edited_at) : ''}`);
   return a.length ? `<div class="small muted">${a.join(' · ')}</div>` : '';
+}
+/* ---------- cost codes (a job can have a list of cost codes) ---------- */
+function jobCodes(jobId) { const j = S.data.jobs.find(x => x.id === jobId); return j && Array.isArray(j.cost_codes) ? j.cost_codes.filter(c => c && c.code) : []; }
+function ccOptions(jobId, cur) { return `<option value="">— Choose cost code —</option>${jobCodes(jobId).map(c => `<option value="${esc(c.code)}" ${c.code === cur ? 'selected' : ''}>${esc(c.code)}${c.name ? ' · ' + esc(c.name) : ''}</option>`).join('')}`; }
+function ccField(id, jobId, cur, big) { const st = big ? ' style="font-size:18px"' : ''; return `<div id="${id}-w" ${jobCodes(jobId).length ? '' : 'hidden'}><label${st}>Cost code</label><select id="${id}"${st}>${ccOptions(jobId, cur)}</select></div>`; }
+function ccSync(root, jobId, id, cur) { const w = (root || document).querySelector('#' + id + '-w'); if (!w) return; w.hidden = !jobCodes(jobId).length; w.querySelector('select').innerHTML = ccOptions(jobId, cur); }
+function ccWire(root, jobSel, id) { const j = (root || document).querySelector(jobSel); if (j) j.addEventListener('change', () => ccSync(root, j.value, id)); }
+function ccVal(root, id) { const w = (root || document).querySelector('#' + id + '-w'); return w && !w.hidden ? (w.querySelector('select').value || null) : null; }
+function ccLabel(jobId, code) { if (!code) return ''; const c = jobCodes(jobId).find(x => x.code === code); return code + (c && c.name ? ' · ' + c.name : ''); }
+function parseCodes(text) {
+  return String(text || '').split(/\n/).map(l => l.trim()).filter(Boolean).map(l => { const m = l.match(/^([^\s,–-]+)\s*(?:[-–:,]\s*)?(.*)$/); return { code: m[1].slice(0, 30), name: (m[2] || '').slice(0, 80) }; })
+    .filter((c, i, a) => a.findIndex(x => x.code === c.code) === i);
 }
 /* ---------- office clock in / out ---------- */
 async function tabNow() {
@@ -2866,7 +3349,7 @@ function pastShiftGroup(done) {
     <label>Date</label><input type="date" id="pg-d" value="${ymd(y)}" max="${ymd(new Date())}">
     <div class="row"><div class="grow"><label>Clock in</label><input type="time" id="pg-in" value="07:00"></div><div class="grow"><label>Clock out</label><input type="time" id="pg-out" value="15:30"></div></div>
     <label>Site</label><select id="pg-s"><option value="">— Choose site —</option>${sites.map(x => `<option value="${x.id}" ${x.id === site0 ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
-    <label>Job</label><select id="pg-j">${jobOpts(site0)}</select>
+    <label>Job</label><select id="pg-j">${jobOpts(site0)}</select>${ccField('pg-cc', '', '')}
     <label>Reason (kept with the punches)</label><input id="pg-n" value="Entered by the office for a past day" maxlength="200">
     <label>Who</label>
     <div class="row" style="gap:6px;margin-bottom:6px"><input id="pg-q" placeholder="Search name" style="flex:1;min-width:120px">
@@ -2886,7 +3369,8 @@ function pastShiftGroup(done) {
   $('#pg-list', m.el).onchange = count;
   $('#pg-all', m.el).onclick = () => { $$('.pg-row', m.el).forEach(r => { if (r.style.display !== 'none') r.querySelector('input').checked = true; }); count(); };
   $('#pg-none', m.el).onclick = () => { boxes().forEach(b => b.checked = false); count(); };
-  $('#pg-s', m.el).onchange = () => { $('#pg-j', m.el).innerHTML = jobOpts($('#pg-s', m.el).value); };
+  $('#pg-s', m.el).onchange = () => { $('#pg-j', m.el).innerHTML = jobOpts($('#pg-s', m.el).value); ccSync(m.el, '', 'pg-cc'); };
+  ccWire(m.el, '#pg-j', 'pg-cc');
   $('#pg-go', m.el).onclick = async () => {
     const err = t => $('#pg-err', m.el).textContent = t;
     const d = $('#pg-d', m.el).value, ti = $('#pg-in', m.el).value, to = $('#pg-out', m.el).value;
@@ -2909,7 +3393,8 @@ function pastShiftGroup(done) {
       if (!ids.length) return err('Everyone checked already has punches that day. Fix them in Timesheets.');
     }
     $('#pg-go', m.el).disabled = true;
-    const base = { site_id, job_id, note, method: 'admin' };
+    const cc = ccVal(m.el, 'pg-cc');
+    const base = { site_id, job_id, note, method: 'admin', ...(cc ? { cost_code: cc } : {}) };
     const rows = ids.flatMap(id => [{ ...base, employee_id: id, kind: 'in', ts: tIn.toISOString(), client_id: uuid() }, { ...base, employee_id: id, kind: 'out', ts: tOut.toISOString(), client_id: uuid() }]);
     const r = await db().from('punches').insert(rows);
     if (r.error) { $('#pg-go', m.el).disabled = false; return err(errMsg(r.error)); }
@@ -2927,11 +3412,12 @@ function pastShift(emp, done) {
     <label>Date</label><input type="date" id="ps-d" value="${ymd(y)}" max="${ymd(new Date())}">
     <div class="row"><div class="grow"><label>Clock in</label><input type="time" id="ps-in" value="07:00"></div><div class="grow"><label>Clock out</label><input type="time" id="ps-out" value="15:30"></div></div>
     <label>Site</label><select id="ps-s"><option value="">— Choose site —</option>${sites.map(x => `<option value="${x.id}" ${x.id === site0 ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
-    <label>Job</label><select id="ps-j">${jobOpts(site0)}</select>
+    <label>Job</label><select id="ps-j">${jobOpts(site0)}</select>${ccField('ps-cc', '', '')}
     <label>Reason (kept with the punches)</label><input id="ps-n" value="Entered by the office for a past day" maxlength="200">
     <div class="err" id="ps-err"></div>
     <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="ps-go">Add shift</button></div>`);
-  $('#ps-s', m.el).onchange = () => { $('#ps-j', m.el).innerHTML = jobOpts($('#ps-s', m.el).value); };
+  $('#ps-s', m.el).onchange = () => { $('#ps-j', m.el).innerHTML = jobOpts($('#ps-s', m.el).value); ccSync(m.el, '', 'ps-cc'); };
+  ccWire(m.el, '#ps-j', 'ps-cc');
   $('#ps-go', m.el).onclick = async () => {
     const err = t => $('#ps-err', m.el).textContent = t;
     const d = $('#ps-d', m.el).value, ti = $('#ps-in', m.el).value, to = $('#ps-out', m.el).value;
@@ -2949,7 +3435,8 @@ function pastShift(emp, done) {
       if (!await confirmBox('Already has punches that day', `${emp.name} already has punches on ${fmtDate(tIn)}: ${list}. Add this shift anyway? If they overlap, fix them in Timesheets.`, 'Add anyway')) return;
     }
     $('#ps-go', m.el).disabled = true;
-    const base = { employee_id: emp.id, site_id, job_id, note, method: 'admin' };
+    const cc = ccVal(m.el, 'ps-cc');
+    const base = { employee_id: emp.id, site_id, job_id, note, method: 'admin', ...(cc ? { cost_code: cc } : {}) };
     const r = await db().from('punches').insert([{ ...base, kind: 'in', ts: tIn.toISOString(), client_id: uuid() }, { ...base, kind: 'out', ts: tOut.toISOString(), client_id: uuid() }]);
     if (r.error) { $('#ps-go', m.el).disabled = false; return err(errMsg(r.error)); }
     toast(`Added ${fmtDate(tIn)} ${fmtTime(tIn)}–${fmtTime(tOut)} for ${emp.name}`, 'ok', 4000); m.close(); done();
@@ -3027,11 +3514,11 @@ function officePunch(emp, kind, cur, done) {
   const m = openModal(`${modalHead(KIND_LABEL[kind] + ' · ' + emp.name)}
     <label>Time</label><input type="datetime-local" id="op-t" value="${localInputValue(new Date())}">
     ${kind === 'in' ? `<label>Site</label><select id="op-s"><option value="">— Choose site —</option>${sites.map(x => `<option value="${x.id}" ${x.id === site0 ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
-    <label>Job</label><select id="op-j">${jobOpts(site0)}</select>` : `<p class="muted small" style="margin:8px 0 0">Site: ${esc(cur.site ? siteName(cur.site) : '—')}${cur.job ? ' · ' + esc(jobLabel(cur.job)) : ''}</p>`}
+    <label>Job</label><select id="op-j">${jobOpts(site0)}</select>${ccField('op-cc', '', '')}` : `<p class="muted small" style="margin:8px 0 0">Site: ${esc(cur.site ? siteName(cur.site) : '—')}${cur.job ? ' · ' + esc(jobLabel(cur.job)) : ''}</p>`}
     <label>Reason (kept with the punch)</label><input id="op-n" value="${esc(defNote)}" maxlength="200">
     <div class="err" id="op-err"></div>
     <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="op-go">${KIND_LABEL[kind]}</button></div>`);
-  if (kind === 'in') $('#op-s', m.el).onchange = () => { $('#op-j', m.el).innerHTML = jobOpts($('#op-s', m.el).value); };
+  if (kind === 'in') { $('#op-s', m.el).onchange = () => { $('#op-j', m.el).innerHTML = jobOpts($('#op-s', m.el).value); ccSync(m.el, '', 'op-cc'); }; ccWire(m.el, '#op-j', 'op-cc'); }
   $('#op-go', m.el).onclick = async () => {
     const err = t => $('#op-err', m.el).textContent = t;
     const t = $('#op-t', m.el).value; if (!t) return err('Pick the time.');
@@ -3043,7 +3530,8 @@ function officePunch(emp, kind, cur, done) {
     if (kind === 'in' && !site_id && sites.length) return err('Choose the site.');
     const job_id = kind === 'in' ? ($('#op-j', m.el).value || null) : (cur.job || null);
     $('#op-go', m.el).disabled = true;
-    const r = await db().from('punches').insert({ employee_id: emp.id, kind, ts: ts.toISOString(), site_id, job_id, note, method: 'admin', client_id: uuid() });
+    const cc = kind === 'in' ? ccVal(m.el, 'op-cc') : null;
+    const r = await db().from('punches').insert({ employee_id: emp.id, kind, ts: ts.toISOString(), site_id, job_id, note, method: 'admin', client_id: uuid(), ...(cc ? { cost_code: cc } : {}) });
     if (r.error) { $('#op-go', m.el).disabled = false; return err(errMsg(r.error)); }
     toast(`${KIND_LABEL[kind]}: ${emp.name}`, 'ok'); m.close(); done();
   };
@@ -3057,14 +3545,17 @@ function punchForm(p, emp, done) {
     <label>Date and time</label><input type="datetime-local" id="pf-t" value="${localInputValue(ts)}">
     <label>Site</label><select id="pf-s"><option value="">—</option>${S.data.sites.map(s => `<option value="${s.id}" ${(p ? p.site_id : A.site || (S.data.sites[0] || {}).id) === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>
     <label>Job</label><select id="pf-j"><option value="">— No job —</option>${S.data.jobs.map(j => `<option value="${j.id}" ${p && p.job_id === j.id ? 'selected' : ''}>${esc(j.code)}${j.name ? ' · ' + esc(j.name) : ''}</option>`).join('')}</select>
+    ${ccField('pf-cc', p ? p.job_id : '', p ? p.cost_code : '')}
     <label>Reason (required, kept with the punch)</label><input id="pf-n" value="${esc(p ? p.note || '' : '')}" placeholder="e.g. Forgot to clock out, confirmed by supervisor">
     <div class="err" id="pf-err"></div>
     <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="pf-go">Save</button></div>`);
+  ccWire(m.el, '#pf-j', 'pf-cc');
   $('#pf-go', m.el).onclick = async () => {
     const note = $('#pf-n', m.el).value.trim(); const t = $('#pf-t', m.el).value;
     if (!t) return $('#pf-err', m.el).textContent = 'Pick a date and time.';
     if (!note) return $('#pf-err', m.el).textContent = 'Please give a reason.';
     const row = { kind: $('#pf-k', m.el).value, ts: new Date(t).toISOString(), site_id: $('#pf-s', m.el).value || null, job_id: $('#pf-j', m.el).value || null, note };
+    const cc = ccVal(m.el, 'pf-cc'); if (cc || (p && p.cost_code)) row.cost_code = cc;
     const r = isNew ? await db().from('punches').insert({ ...row, employee_id: emp.id, method: 'admin', client_id: uuid() })
       : await db().from('punches').update(row).eq('id', p.id);
     if (r.error) return $('#pf-err', m.el).textContent = errMsg(r.error);
@@ -3315,11 +3806,12 @@ function simpleList(table, title, fields, help) {
   $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">${title}</h2><button type="button" id="sl-add">+ Add</button></div>
     <p class="muted small">${help}</p>${table === 'jobs' ? `<div style="margin:0 0 10px"><label for="sl-show">Show</label><select id="sl-show" style="width:auto">
       <option value="active" ${show === 'active' ? 'selected' : ''}>Active only (${nA})</option><option value="inactive" ${show === 'inactive' ? 'selected' : ''}>Inactive only (${all.length - nA})</option><option value="all" ${show === 'all' ? 'selected' : ''}>All jobs (${all.length})</option></select></div>` : ''}<table><tr>${fields.map(f => `<th>${f[1]}</th>`).join('')}<th>Status</th><th></th></tr>
-    ${rows.map(r => `<tr>${fields.map(f => `<td>${esc(r[f[0]])}</td>`).join('')}<td>${r.active ? 'Active' : '<span class="muted">Inactive</span>'}${table === 'jobs' ? (jobPlace(r) ? ` <span class="pill blue">${esc(siteName(r.site_id))}</span>` : ` <span class="pill warn">No location: phones can't clock in</span>`) : ''}${table === 'sites' && r.lat != null ? ` <span class="pill blue">Location locked · ${Math.round((r.radius_m || 300) * 3.28)} ft</span>` : ''}</td><td><button type="button" class="sm sec" data-id="${r.id}">Edit</button></td></tr>`).join('') || `<tr><td colspan="${fields.length + 2}" class="muted">None yet.</td></tr>`}</table></div>`;
+    ${rows.map(r => `<tr>${fields.map(f => `<td>${esc(r[f[0]])}</td>`).join('')}<td>${r.active ? 'Active' : '<span class="muted">Inactive</span>'}${table === 'jobs' && Array.isArray(r.cost_codes) && r.cost_codes.length ? ` <span class="pill">${r.cost_codes.length} cost code${r.cost_codes.length > 1 ? 's' : ''}</span>` : ''}${table === 'jobs' ? (jobPlace(r) ? ` <span class="pill blue">${esc(siteName(r.site_id))}</span>` : ` <span class="pill warn">No location: phones can't clock in</span>`) : ''}${table === 'sites' && r.lat != null ? ` <span class="pill blue">Location locked · ${Math.round((r.radius_m || 300) * 3.28)} ft</span>` : ''}</td><td><button type="button" class="sm sec" data-id="${r.id}">Edit</button></td></tr>`).join('') || `<tr><td colspan="${fields.length + 2}" class="muted">None yet.</td></tr>`}</table></div>`;
   if ($('#sl-show')) $('#sl-show').onchange = () => { A.jobShow = $('#sl-show').value; tabJobs(); };
   const form = r => {
     const m = openModal(`${modalHead((r ? 'Edit ' : 'Add ') + title.toLowerCase().replace(/s$/, ''))}${fields.map(f => `<label>${f[1]}</label><input data-f="${f[0]}" value="${esc(r ? r[f[0]] : '')}">`).join('')}
       ${table === 'jobs' ? `<label>Job site (sets where phones can clock in, and which iPad asks for this job)</label><select data-f="site_id"><option value="">No site: any iPad, no phone clock-in</option>${S.data.sites.filter(s => s.active).map(s => `<option value="${s.id}" ${r && r.site_id === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>` : ''}
+      ${table === 'jobs' ? `<label>Cost codes (optional). One per line, like <i>100 - Ductwork</i>. Crews pick one when they clock in to this job.</label><textarea id="sl-cc" rows="4" placeholder="100 - Ductwork&#10;200 - Piping&#10;300 - Startup">${esc((r && Array.isArray(r.cost_codes) ? r.cost_codes : []).map(c => c.code + (c.name ? ' - ' + c.name : '')).join('\n'))}</textarea>` : ''}
       ${table === 'sites' ? `<h3>Location lock (optional)</h3><p class="muted small">Stand at the job site with this device and tap the button, or type the coordinates from Google Maps. Leave empty to allow clock-ins anywhere.</p>
         <div class="row"><div class="grow"><label>Latitude</label><input id="sl-lat" inputmode="decimal" value="${r && r.lat != null ? r.lat : ''}"></div><div class="grow"><label>Longitude</label><input id="sl-lng" inputmode="decimal" value="${r && r.lng != null ? r.lng : ''}"></div>
         <div><label>Allowed distance (feet)</label><input id="sl-rad" type="number" min="150" step="50" value="${Math.round(((r && r.radius_m) || 300) * 3.28)}" style="width:120px"></div></div>
@@ -3386,7 +3878,11 @@ function simpleList(table, title, fields, help) {
       const row = {}; $$('[data-f]', m.el).forEach(i => row[i.dataset.f] = i.value.trim());
       if (!row[fields[0][0]]) return $('#sl-err', m.el).textContent = fields[0][1] + ' is required.';
       if (r) row.active = $('#sl-a', m.el).checked;
-      if (table === 'jobs') row.site_id = row.site_id || null;
+      if (table === 'jobs') {
+        row.site_id = row.site_id || null;
+        const codes = parseCodes($('#sl-cc', m.el).value);
+        if (codes.length || (r && Array.isArray(r.cost_codes) && r.cost_codes.length)) row.cost_codes = codes;
+      }
       if (table === 'sites') {
         const la = $('#sl-lat', m.el).value.trim(), ln = $('#sl-lng', m.el).value.trim();
         if ((la === '') !== (ln === '') || (la && (!isFinite(+la) || !isFinite(+ln) || Math.abs(+la) > 90 || Math.abs(+ln) > 180))) return $('#sl-err', m.el).textContent = 'Enter both latitude and longitude, or leave both empty.';
@@ -3439,6 +3935,30 @@ async function tabAccess() {
 }
 
 /* ---------- settings ---------- */
+async function alertsCard() {
+  const box = $('#al-box'); if (!box) return;
+  const r = await db().rpc('get_alerts');
+  if (r.error || !r.data) { box.innerHTML = `<p class="muted">${(await dbVersion()) < 20 ? 'Run the database update first (the yellow bar at the top), then come back here.' : esc(errMsg(r.error))}</p>`; return; }
+  const a = r.data; box.classList.remove('muted');
+  box.innerHTML = `<label>Send to (separate more than one with commas)</label><input id="al-e" type="email" multiple value="${esc(a.email || '')}" placeholder="you@watersmechanical.net">
+    <label class="chk"><input type="checkbox" id="al-m" ${a.morning ? 'checked' : ''}> Morning alert: missed clock-outs and close to overtime</label>
+    <label class="chk"><input type="checkbox" id="al-b" ${a.backup ? 'checked' : ''}> Weekly backup email on Mondays</label>
+    <label>From address (optional)</label><input id="al-f" value="${esc(a.from_addr || '')}" placeholder="Waters Mechanical Time Clock <onboarding@resend.dev>">
+    <p class="small muted" style="margin-top:4px">Leave this empty until you verify watersmechanical.net in Resend. Until then Resend only delivers to the email you signed up to Resend with.</p>
+    <div class="row" style="margin-top:8px"><button type="button" id="al-save">Save email settings</button></div>
+    <h3>Resend key</h3>
+    <p class="small muted">${a.has_key ? '<span class="pill ok">Key saved</span> It is stored encrypted in your database. Paste a new one only to replace it.' : 'Make a free account at <b>resend.com</b>, go to <b>API Keys → Create API Key</b>, and paste it here. It is stored encrypted and never shown again.'}</p>
+    <div class="row"><input id="al-k" type="password" autocomplete="off" placeholder="re_..." class="grow"><button type="button" class="sec" id="al-ksave">Save key</button></div>
+    <div class="row" style="margin-top:12px"><button type="button" class="sec" id="al-t1">Send a test morning alert</button><button type="button" class="sec" id="al-t2">Send a test backup</button></div>
+    ${a.cron ? '' : '<p class="pill warn" style="display:block;margin-top:10px">Automatic sending is off because the pg_cron extension isn\'t on. In Supabase go to Database → Extensions, turn on pg_cron, then run the database script again.</p>'}
+    <div class="err" id="al-err"></div>`;
+  const err = t => $('#al-err').textContent = t || '';
+  $('#al-save').onclick = async () => { err(); const x = await db().rpc('set_alerts', { p_email: $('#al-e').value, p_morning: $('#al-m').checked, p_backup: $('#al-b').checked, p_from: $('#al-f').value }); if (x.error) return err(errMsg(x.error)); toast('Email settings saved', 'ok'); };
+  $('#al-ksave').onclick = async () => { err(); const k = $('#al-k').value.trim(); if (!k) return err('Paste the key first.'); const x = await db().rpc('set_resend_key', { p_key: k }); $('#al-k').value = ''; if (x.error) return err(errMsg(x.error)); toast('Key saved', 'ok'); alertsCard(); };
+  const test = async which => { err(); const x = await db().rpc('send_test_email', { p_which: which }); if (x.error) return err(errMsg(x.error));
+    if (x.data === 'sent') toast('Sent. Check your inbox (and spam) in a minute.', 'ok', 6000); else err(x.data === 'email not set up' ? 'Save the email address and the Resend key first.' : String(x.data)); };
+  $('#al-t1').onclick = () => test('morning'); $('#al-t2').onclick = () => test('backup');
+}
 function tabSettings() {
   const st = settings();
   const strict = [[0.42, 'Very strict'], [0.46, 'Strict'], [0.5, 'Normal (recommended)'], [0.55, 'Loose']];
@@ -3446,6 +3966,9 @@ function tabSettings() {
     <label>Company name (shown on the clock)</label><input id="s-company" value="${esc(st.company)}">
     <div class="row"><div class="grow"><label>Weekly overtime after (hours)</label><input id="s-ot" type="number" min="0" step="0.5" value="${st.otWeekly}"></div>
       <div class="grow"><label>Week starts on</label><select id="s-ws">${['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'].map((d, i) => `<option value="${i}" ${st.weekStart === i ? 'selected' : ''}>${d}</option>`).join('')}</select></div></div>
+    <div class="row"><div class="grow"><label>Warn when someone reaches (hours this week)</label><input id="s-otw" type="number" min="0" step="0.5" value="${st.otWarn}"></div>
+      <div class="grow"><label>Foundation earn code: regular</label><input id="s-fr" value="${esc(st.fdnReg)}" maxlength="10"></div>
+      <div class="grow"><label>Foundation earn code: overtime</label><input id="s-fo" value="${esc(st.fdnOt)}" maxlength="10"></div></div>
     <label class="chk" style="margin-top:12px"><input type="checkbox" id="s-lunch" ${st.autoLunch ? 'checked' : ''}> Automatic lunch: deduct <input id="s-lunchm" type="number" min="5" step="5" value="${st.autoLunchMinutes}" style="width:70px;margin:0 6px"> minutes on days worked over <input id="s-lunchh" type="number" min="1" step="0.5" value="${st.autoLunchAfterHours}" style="width:70px;margin:0 6px"> hours (breaks they clock count toward it)</label>
     <h3>Clock-in rules</h3>
     <div class="row"><div class="grow"><label>Face matching</label><select id="s-thr">${strict.map(([v, l]) => `<option value="${v}" ${Math.abs(st.matchThreshold - v) < 0.001 ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
@@ -3470,22 +3993,28 @@ function tabSettings() {
     <p class="muted small">Send this link to the new iPad (text or email), open it in Safari, and sign in with that site's login. Then tap Share → Add to Home Screen.</p>
     <div class="row"><input readonly value="${esc(setupLink())}" id="s-link" class="mono grow"><button type="button" class="sec" id="s-copy">Copy setup link</button></div></div>
 
+    <div class="card" style="margin-top:14px"><h2>Email alerts and weekly backup</h2>
+    <p class="muted small">Every morning at 6:30 (7:30 in summer): who is still clocked in from before today, and who is close to overtime this week. Every Monday morning: a backup of last week's punches and the employee list as spreadsheet files. Emails are sent through Resend (free).</p>
+    <div id="al-box" class="muted">Loading…</div></div>
+
     <div class="card" style="margin-top:14px"><h2>Data</h2>
     <div class="row"><button type="button" class="sec" id="s-backup">Download full backup (JSON)</button><button type="button" class="sec" id="s-purge">Delete old photos now</button><button type="button" class="sec" id="s-sql">Copy database setup script</button></div>
     <p class="muted small">All data lives in your Supabase database. Supabase also keeps daily backups on paid plans. FaceClock ${APP_VERSION}.</p></div>`;
   $('#s-copy').onclick = () => copyText(setupLink());
+  alertsCard();
   $('#s-consent-std').onclick = () => { $('#s-consent').value = DEFAULT_CONSENT; };
   $('#s-sql').onclick = () => copyText($('#setup-sql').textContent.trim());
   $('#s-purge').onclick = async () => { const r = await db().rpc('purge_old_photos', { p_days: settings().photoDays }); if (r.error) return toast(errMsg(r.error), 'bad'); toast(`Removed ${r.data} old photo(s)`, 'ok'); };
   $('#s-backup').onclick = async () => {
     try {
-      const punches = await fetchAll(() => db().from('punches').select(PUNCH_COLS).order('ts').order('id'));
+      const cols = await punchCols();
+      const punches = await fetchAll(() => db().from('punches').select(cols).order('ts').order('id'));
       download(`faceclock-backup-${ymd(new Date())}.json`, JSON.stringify({ version: APP_VERSION, exported: new Date().toISOString(), ...S.data, punches }, null, 1), 'application/json');
     } catch (e) { toast(errMsg(e), 'bad'); }
   };
   $('#s-save').onclick = async () => {
     const n = (id, min) => { const v = Number($(id).value); return isFinite(v) && v >= min ? v : null; };
-    const data = { company: $('#s-company').value.trim(), otWeekly: n('#s-ot', 0), weekStart: Number($('#s-ws').value), matchThreshold: Number($('#s-thr').value), cooldownSec: n('#s-cd', 0), missedOutHours: n('#s-mo', 4), blinkCheck: $('#s-blink').checked, consentText: $('#s-consent').value.trim(), requireLocation: $('#s-reqloc').checked, requireFace: $('#s-reqface').checked, newHireCode: $('#s-nhc').value.trim(), autoLunch: $('#s-lunch').checked, autoLunchMinutes: n('#s-lunchm', 0), autoLunchAfterHours: n('#s-lunchh', 0), savePhotos: $('#s-photo').checked, photoDays: n('#s-pd', 1), gps: $('#s-gps').checked };
+    const data = { company: $('#s-company').value.trim(), otWeekly: n('#s-ot', 0), weekStart: Number($('#s-ws').value), matchThreshold: Number($('#s-thr').value), cooldownSec: n('#s-cd', 0), missedOutHours: n('#s-mo', 4), blinkCheck: $('#s-blink').checked, consentText: $('#s-consent').value.trim(), requireLocation: $('#s-reqloc').checked, requireFace: $('#s-reqface').checked, newHireCode: $('#s-nhc').value.trim(), autoLunch: $('#s-lunch').checked, autoLunchMinutes: n('#s-lunchm', 0), autoLunchAfterHours: n('#s-lunchh', 0), savePhotos: $('#s-photo').checked, photoDays: n('#s-pd', 1), gps: $('#s-gps').checked, otWarn: n('#s-otw', 0), fdnReg: $('#s-fr').value.trim() || '1', fdnOt: $('#s-fo').value.trim() || '2' };
     if (Object.values(data).some(v => v === null)) return $('#s-err').textContent = 'Check the numbers: one of them is not valid.';
     const { error } = await db().from('settings').update({ data }).eq('id', 1);
     if (error) return $('#s-err').textContent = errMsg(error);

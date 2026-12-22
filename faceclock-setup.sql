@@ -959,8 +959,313 @@ create policy fc_mobile_insert on public.punches for insert to authenticated
          or exists (select 1 from public.employees e where e.id = employee_id and e.any_location))
   );
 
+-- ===== Version 2.28: cost codes, week locks, deleted-punch log, morning alert and weekly backup emails =====
+
+-- Cost codes under a job, and the cost code on each punch
+alter table public.jobs add column if not exists cost_codes jsonb not null default '[]'::jsonb;
+alter table public.punches add column if not exists cost_code text;
+
+-- Deleted punches are kept here so you can see who deleted what (admins only)
+create table if not exists public.punch_deletions (
+  id          bigserial primary key,
+  punch       jsonb not null,
+  employee_id uuid,
+  deleted_by  text,
+  deleted_at  timestamptz not null default now()
+);
+alter table public.punch_deletions enable row level security;
+revoke all on public.punch_deletions from anon, authenticated;
+grant select on public.punch_deletions to authenticated;
+drop policy if exists fc_admin_read on public.punch_deletions;
+create policy fc_admin_read on public.punch_deletions for select to authenticated using (public.fc_is_admin());
+create or replace function public.fc_punch_deleted() returns trigger
+language plpgsql security definer set search_path = public as $$
+begin
+  insert into public.punch_deletions (punch, employee_id, deleted_by)
+  values (to_jsonb(old) - 'photo', old.employee_id, coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text, 'system'));
+  return old;
+end $$;
+drop trigger if exists fc_punch_deleted on public.punches;
+create trigger fc_punch_deleted after delete on public.punches for each row execute function public.fc_punch_deleted();
+
+-- Approved weeks can be locked; locked punches can't be added, changed or deleted until unlocked
+create table if not exists public.punch_locks (
+  id            uuid primary key default gen_random_uuid(),
+  starts        timestamptz not null,
+  ends          timestamptz not null,
+  label         text,
+  locked_by     text,
+  locked_at     timestamptz not null default now(),
+  unlocked_by   text,
+  unlocked_at   timestamptz,
+  unlock_reason text
+);
+alter table public.punch_locks enable row level security;
+revoke all on public.punch_locks from anon, authenticated;
+grant select on public.punch_locks to authenticated;
+drop policy if exists fc_read on public.punch_locks;
+create policy fc_read on public.punch_locks for select to authenticated using (public.fc_has_access());
+
+create or replace function public.fc_is_locked(p_ts timestamptz) returns boolean
+language sql stable security definer set search_path = public as $$
+  select exists (select 1 from public.punch_locks where unlocked_at is null and p_ts >= starts and p_ts < ends)
+$$;
+create or replace function public.lock_week(p_starts timestamptz, p_ends timestamptz, p_label text) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare v uuid;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_ends <= p_starts or p_ends - p_starts > interval '32 days' then raise exception 'Pick one week to lock.'; end if;
+  if exists (select 1 from public.punch_locks where unlocked_at is null and starts < p_ends and ends > p_starts) then
+    raise exception 'Part of that week is already locked.';
+  end if;
+  insert into public.punch_locks (starts, ends, label, locked_by)
+  values (p_starts, p_ends, p_label, coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text))
+  returning id into v;
+  return v;
+end $$;
+create or replace function public.unlock_week(p_id uuid, p_reason text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if coalesce(trim(p_reason), '') = '' then raise exception 'Please give a reason for unlocking.'; end if;
+  update public.punch_locks set unlocked_at = now(), unlock_reason = trim(p_reason),
+         unlocked_by = coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text)
+  where id = p_id and unlocked_at is null;
+end $$;
+create or replace function public.fc_punch_lock() returns trigger language plpgsql as $$
+begin
+  if tg_op = 'INSERT' then
+    if public.fc_is_locked(new.ts) then raise exception 'That week is approved and locked. Unlock it in Timesheets to make changes.'; end if;
+    return new;
+  elsif tg_op = 'UPDATE' then
+    if row(new.employee_id, new.kind, new.ts, new.site_id, new.job_id, new.note, new.cost_code)
+         is distinct from row(old.employee_id, old.kind, old.ts, old.site_id, old.job_id, old.note, old.cost_code)
+       and (public.fc_is_locked(old.ts) or public.fc_is_locked(new.ts)) then
+      raise exception 'That week is approved and locked. Unlock it in Timesheets to make changes.';
+    end if;
+    return new;
+  else
+    if public.fc_is_locked(old.ts) then raise exception 'That week is approved and locked. Unlock it in Timesheets to make changes.'; end if;
+    return old;
+  end if;
+end $$;
+drop trigger if exists fc_punch_lock on public.punches;
+create trigger fc_punch_lock before insert or update or delete on public.punches for each row execute function public.fc_punch_lock();
+
+revoke all on function public.lock_week(timestamptz, timestamptz, text) from public, anon;
+revoke all on function public.unlock_week(uuid, text)                   from public, anon;
+grant execute on function public.lock_week(timestamptz, timestamptz, text) to authenticated;
+grant execute on function public.unlock_week(uuid, text)                   to authenticated;
+
+-- Email alerts and backups (sent through Resend; the key is kept in Supabase Vault)
+create extension if not exists pg_net with schema extensions;
+do $$ begin
+  create extension if not exists pg_cron;
+exception when others then raise notice 'pg_cron is not available: %', sqlerrm;
+end $$;
+
+create table if not exists public.fc_alerts (
+  id        int primary key default 1 check (id = 1),
+  email     text,
+  morning   boolean not null default true,
+  backup    boolean not null default true,
+  from_addr text
+);
+alter table public.fc_alerts enable row level security;
+revoke all on public.fc_alerts from anon, authenticated;
+insert into public.fc_alerts (id) values (1) on conflict (id) do nothing;
+
+create or replace function public.fc_html(p text) returns text language sql immutable as $$
+  select replace(replace(replace(coalesce(p, ''), '&', '&amp;'), '<', '&lt;'), '>', '&gt;')
+$$;
+create or replace function public.fc_csv(p text) returns text language sql immutable as $$
+  select '"' || replace(coalesce(p, ''), '"', '""') || '"'
+$$;
+
+create or replace function public.get_alerts() returns jsonb
+language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  return (select jsonb_build_object(
+      'email', a.email, 'morning', a.morning, 'backup', a.backup, 'from_addr', a.from_addr,
+      'has_key', exists (select 1 from vault.decrypted_secrets where name = 'resend_api_key' and decrypted_secret not like 'PASTE_%'),
+      'cron', exists (select 1 from pg_extension where extname = 'pg_cron'))
+    from public.fc_alerts a where a.id = 1);
+end $$;
+create or replace function public.set_alerts(p_email text, p_morning boolean, p_backup boolean, p_from text) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if coalesce(trim(p_email), '') <> '' and trim(p_email) !~ '^[^@\s,]+@[^@\s,]+\.[^@\s,]+(\s*,\s*[^@\s,]+@[^@\s,]+\.[^@\s,]+)*$' then
+    raise exception 'Check the email address. Separate more than one with commas.';
+  end if;
+  update public.fc_alerts set email = nullif(trim(p_email), ''), morning = coalesce(p_morning, true),
+         backup = coalesce(p_backup, true), from_addr = nullif(trim(p_from), '') where id = 1;
+end $$;
+create or replace function public.set_resend_key(p_key text) returns void
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if coalesce(trim(p_key), '') !~ '^re_[A-Za-z0-9_]{10,}$' then raise exception 'That does not look like a Resend API key (it starts with re_).'; end if;
+  if exists (select 1 from vault.secrets where name = 'resend_api_key') then
+    perform vault.update_secret((select id from vault.secrets where name = 'resend_api_key'), trim(p_key));
+  else
+    perform vault.create_secret(trim(p_key), 'resend_api_key', 'Sends time clock and form emails');
+  end if;
+end $$;
+
+-- Sends one email to the alert address(es). Returns false if email isn't set up.
+create or replace function public.fc_send(p_subject text, p_html text, p_attach jsonb default null) returns boolean
+language plpgsql security definer set search_path = public, extensions as $$
+declare v_to text; v_from text; v_key text; v_body jsonb;
+begin
+  select email, from_addr into v_to, v_from from public.fc_alerts where id = 1;
+  select decrypted_secret into v_key from vault.decrypted_secrets where name = 'resend_api_key';
+  if v_to is null or v_key is null or v_key like 'PASTE_%' then return false; end if;
+  v_body := jsonb_build_object(
+    'from', coalesce(v_from, 'Waters Mechanical Time Clock <onboarding@resend.dev>'),
+    'to', to_jsonb(regexp_split_to_array(v_to, '\s*,\s*')),
+    'subject', p_subject, 'html', p_html);
+  if p_attach is not null then v_body := v_body || jsonb_build_object('attachments', p_attach); end if;
+  perform net.http_post(url := 'https://api.resend.com/emails',
+    headers := jsonb_build_object('Authorization', 'Bearer ' || v_key, 'Content-Type', 'application/json'),
+    body := v_body);
+  return true;
+end $$;
+
+-- Morning email: people still clocked in from yesterday, and people close to overtime this week.
+create or replace function public.fc_morning_alert(p_force boolean default false) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  tz constant text := 'America/New_York';
+  v_on boolean; st jsonb; v_today date; v_ws int; v_week date; v_start timestamptz; v_warn numeric; v_ot numeric;
+  v_missed text := ''; v_close text := ''; n_missed int := 0; n_close int := 0; r record;
+begin
+  select morning into v_on from public.fc_alerts where id = 1;
+  if not coalesce(v_on, false) and not p_force then return 'off'; end if;
+  select data into st from public.settings where id = 1;
+  v_today := (now() at time zone tz)::date;
+  v_ws := coalesce((st ->> 'weekStart')::int, 1);
+  v_week := v_today - ((extract(dow from v_today)::int - v_ws + 7) % 7);
+  v_start := v_week::timestamp at time zone tz;
+  v_ot := coalesce((st ->> 'otWeekly')::numeric, 40);
+  v_warn := coalesce((st ->> 'otWarn')::numeric, v_ot - 8);
+
+  for r in
+    select e.name, l.kind, l.ts from (
+      select distinct on (employee_id) employee_id, kind, ts from public.punches
+      where ts > now() - interval '4 days' order by employee_id, ts desc) l
+    join public.employees e on e.id = l.employee_id
+    where e.active and l.kind <> 'out' and l.ts < (v_today::timestamp at time zone tz)
+    order by e.name
+  loop
+    n_missed := n_missed + 1;
+    v_missed := v_missed || '<li><b>' || fc_html(r.name) || '</b>: last punch ' ||
+      case r.kind when 'in' then 'clock in' when 'break_start' then 'start break' else 'end break' end || ' ' ||
+      to_char(r.ts at time zone tz, 'Dy Mon DD "at" HH12:MI AM') || '</li>';
+  end loop;
+
+  for r in
+    with p as (
+      select employee_id, kind, ts, lead(kind) over w as nk, lead(ts) over w as nts
+      from public.punches where ts >= v_start - interval '1 day'
+      window w as (partition by employee_id order by ts)),
+    m as (
+      select employee_id, sum(extract(epoch from (least(coalesce(nts, now()), now()) - greatest(ts, v_start))) / 3600) as h
+      from p
+      where kind in ('in', 'break_end') and (nk is null or nk in ('out', 'break_start'))
+        and coalesce(nts, now()) > v_start and (nts is not null or ts > now() - interval '16 hours')
+      group by employee_id)
+    select e.name, round(m.h::numeric, 1) as h from m join public.employees e on e.id = m.employee_id
+    where e.active and m.h >= v_warn order by m.h desc
+  loop
+    n_close := n_close + 1;
+    v_close := v_close || '<li><b>' || fc_html(r.name) || '</b>: about ' || r.h || ' hours' ||
+      case when r.h >= v_ot then ' <b style="color:#b91c1c">(over ' || v_ot || ')</b>' else '' end || '</li>';
+  end loop;
+
+  if n_missed = 0 and n_close = 0 and not p_force then return 'nothing to report'; end if;
+  if not public.fc_send(
+      'Time clock: ' || case when n_missed > 0 then n_missed || ' missed clock-out' || case when n_missed > 1 then 's' else '' end else 'morning check' end ||
+        case when n_close > 0 then ', ' || n_close || ' near overtime' else '' end,
+      '<div style="font-family:Arial,sans-serif;font-size:14px">' ||
+      '<h3 style="margin:0 0 6px">Still clocked in from before today</h3>' ||
+      case when n_missed > 0 then '<ul>' || v_missed || '</ul><p>Fix these in Timesheets (click the person) or in Clock in/out → Edit times.</p>' else '<p>None. Everyone clocked out.</p>' end ||
+      '<h3 style="margin:16px 0 6px">Close to overtime this week (' || v_warn || '+ hours)</h3>' ||
+      case when n_close > 0 then '<ul>' || v_close || '</ul><p style="color:#64748b;font-size:12px">Hours are before the automatic lunch is taken out, so the timesheet may show a little less.</p>' else '<p>Nobody yet.</p>' end ||
+      '<p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then
+    return 'email not set up';
+  end if;
+  return 'sent';
+end $$;
+
+-- Weekly backup email: last week's punches and the employee list as spreadsheet files.
+create or replace function public.fc_weekly_backup(p_force boolean default false) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  tz constant text := 'America/New_York';
+  v_on boolean; v_p text; v_e text; v_n int;
+begin
+  select backup into v_on from public.fc_alerts where id = 1;
+  if not coalesce(v_on, false) and not p_force then return 'off'; end if;
+  select count(*), coalesce(string_agg(concat_ws(',',
+      fc_csv(to_char(p.ts at time zone tz, 'YYYY-MM-DD')), fc_csv(to_char(p.ts at time zone tz, 'HH24:MI')),
+      fc_csv(e.name), fc_csv(e.emp_code), fc_csv(p.kind), fc_csv(s.name), fc_csv(j.code), fc_csv(p.cost_code),
+      fc_csv(p.method), fc_csv(p.note), fc_csv(p.entered_by), fc_csv(p.edited_by)), E'\r\n' order by p.ts), '')
+    into v_n, v_p
+  from public.punches p
+  left join public.employees e on e.id = p.employee_id
+  left join public.sites s on s.id = p.site_id
+  left join public.jobs j on j.id = p.job_id
+  where p.ts >= now() - interval '8 days';
+  v_p := 'Date,Time,Employee,Employee #,Punch,Site,Job,Cost code,How,Note,Entered by,Changed by' || E'\r\n' || v_p;
+  select 'Name,Employee #,Trade,Active' || E'\r\n' || coalesce(string_agg(concat_ws(',', fc_csv(name), fc_csv(emp_code), fc_csv(trade), fc_csv(case when active then 'yes' else 'no' end)), E'\r\n' order by name), '')
+    into v_e from public.employees;
+  if not public.fc_send(
+      'Time clock weekly backup: ' || to_char(now() at time zone tz, 'Mon DD, YYYY'),
+      '<div style="font-family:Arial,sans-serif;font-size:14px"><p>Attached: the last 8 days of time clock punches (' || v_n ||
+      ' punches) and the employee list, as spreadsheet files.</p><p>Save this email or its files with your company records.</p></div>',
+      jsonb_build_array(
+        jsonb_build_object('filename', 'punches-' || to_char(now() at time zone tz, 'YYYY-MM-DD') || '.csv',
+                           'content', replace(encode(convert_to(v_p, 'UTF8'), 'base64'), E'\n', '')),
+        jsonb_build_object('filename', 'employees-' || to_char(now() at time zone tz, 'YYYY-MM-DD') || '.csv',
+                           'content', replace(encode(convert_to(v_e, 'UTF8'), 'base64'), E'\n', '')))) then
+    return 'email not set up';
+  end if;
+  return 'sent';
+end $$;
+
+-- Admin "Send a test" buttons
+create or replace function public.send_test_email(p_which text) returns text
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_which = 'backup' then return public.fc_weekly_backup(true); end if;
+  return public.fc_morning_alert(true);
+end $$;
+
+revoke all on function public.fc_send(text, text, jsonb)        from public, anon, authenticated;
+revoke all on function public.fc_morning_alert(boolean)          from public, anon, authenticated;
+revoke all on function public.fc_weekly_backup(boolean)          from public, anon, authenticated;
+revoke all on function public.get_alerts()                       from public, anon;
+revoke all on function public.set_alerts(text, boolean, boolean, text) from public, anon;
+revoke all on function public.set_resend_key(text)               from public, anon;
+revoke all on function public.send_test_email(text)              from public, anon;
+grant execute on function public.get_alerts()                       to authenticated;
+grant execute on function public.set_alerts(text, boolean, boolean, text) to authenticated;
+grant execute on function public.set_resend_key(text)               to authenticated;
+grant execute on function public.send_test_email(text)              to authenticated;
+
+-- Every morning at 6:30 (7:30 in summer) Eastern, and Mondays at 7:00 (8:00 in summer) for the backup
+do $$ begin
+  perform cron.schedule('fc-morning-alert', '30 11 * * *', 'select public.fc_morning_alert(false)');
+  perform cron.schedule('fc-weekly-backup', '0 12 * * 1', 'select public.fc_weekly_backup(false)');
+exception when others then raise notice 'Could not schedule the emails: %', sqlerrm;
+end $$;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 19 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 20 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
