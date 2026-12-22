@@ -1019,7 +1019,7 @@ end $$;
 drop trigger if exists fc_punch_who on public.punches;
 create trigger fc_punch_who before insert or update on public.punches for each row execute function public.fc_punch_who();
 
--- Phone clock-in only inside the job's site area (added in version 2.25).
+-- Phone clock-in only inside the job's site area (added in version 2.25; phone clock-ins save the job's site from 2.26).
 -- A job's location is the site it is assigned to; jobs with no site location can't be clocked into by phone.
 create or replace function public.fc_job_in_reach(p_job uuid, p_lat double precision, p_lng double precision) returns boolean
 language sql stable security definer set search_path = public as $$
@@ -1039,7 +1039,7 @@ create policy fc_mobile_insert on public.punches for insert to authenticated
     public.fc_role() = 'mobile'
     and employee_id = public.fc_employee()
     and method = 'mobile'
-    and site_id is null
+    and (site_id is null or site_id = (select j.site_id from public.jobs j where j.id = job_id))
     and created_by = auth.uid()
     and lat is not null and lng is not null
     and ts between now() - interval '7 days' and now() + interval '5 minutes'
@@ -1057,7 +1057,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.25';
+const APP_VERSION = '2.26';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -1564,8 +1564,9 @@ function empStatus(empId) {
   if (!last || last.kind === 'out') return { state: 'off', last };
   if (Date.now() - new Date(last.ts) > settings().missedOutHours * 3600e3) return { state: 'off', last, stale: true };
   let since = null, site = null, job = null;
-  for (let i = ps.length - 1; i >= 0; i--) if (ps[i].kind === 'in') { since = ps[i].ts; site = ps[i].site_id; job = ps[i].job_id; break; }
-  return { state: last.kind === 'break_start' ? 'break' : 'working', last, since, site, job };
+  let via = null;
+  for (let i = ps.length - 1; i >= 0; i--) if (ps[i].kind === 'in') { since = ps[i].ts; site = ps[i].site_id; job = ps[i].job_id; via = ps[i].method; break; }
+  return { state: last.kind === 'break_start' ? 'break' : 'working', last, since, site, job, via };
 }
 
 async function startKiosk(siteId) {
@@ -1673,7 +1674,7 @@ function renderOnClock() {
   const rows = S.data.employees.filter(e => e.active).map(e => ({ e, s: empStatus(e.id) })).filter(x => x.s.state !== 'off')
     .filter(x => !K.siteId || x.s.site === K.siteId)   // only people clocked in at this iPad's site
     .sort((a, b) => a.e.name.localeCompare(b.e.name));
-  el.innerHTML = rows.length ? rows.map(({ e, s }) => `<div><span>${esc(e.name)}</span><span class="st">${s.state === 'break' ? 'On break' : 'since ' + fmtTime(s.since || s.last.ts)}</span></div>`).join('')
+  el.innerHTML = rows.length ? rows.map(({ e, s }) => `<div><span>${esc(e.name)}${s.via === 'mobile' ? ' <span class="st">· phone</span>' : ''}</span><span class="st">${s.state === 'break' ? 'On break' : 'since ' + fmtTime(s.since || s.last.ts)}</span></div>`).join('')
     : '<div class="st" style="border:0">Nobody yet</div>';
 }
 
@@ -2171,10 +2172,8 @@ function renderMobile() {
         <div style="font-weight:600;color:${color}">${esc(status)}</div></div>
       ${enrolled || noClock ? '' : `<div class="card" style="margin-top:12px;border-left:4px solid var(--warn)"><b>Your face isn't set up yet.</b><div class="muted small">Phone clock-in checks your face. Use your PIN at any site iPad once to set it up, or ask a manager to enroll you.</div></div>`}
       <div class="card" style="margin-top:12px${noClock ? ';display:none' : ''}">
-        ${s.state === 'off' ? `<label>Job</label><select id="mb-job"><option value="">— Choose job —</option>
-          <optgroup label="Open jobs">${jobs.filter(j => j.active).map(j => jobPlace(j) ? `<option value="${j.id}" ${j.id === lastJob ? 'selected' : ''}>${esc(j.code)} · ${esc(j.name)}</option>` : `<option value="${j.id}" disabled>${esc(j.code)} · ${esc(j.name)} (no location yet)</option>`).join('')}</optgroup>
-          ${jobs.some(j => !j.active && jobPlace(j)) ? `<optgroup label="Closed jobs (warranty)">${jobs.filter(j => !j.active && jobPlace(j)).map(j => `<option value="${j.id}" ${j.id === lastJob ? 'selected' : ''}>${esc(j.code)} · ${esc(j.name)}</option>`).join('')}</optgroup>` : ''}</select>
-          <div class="muted small" style="margin-top:4px">You can only clock in when you're at the job.</div>
+        ${s.state === 'off' ? `<label>Job</label><select id="mb-job"><option value="">Finding your location…</option></select>
+          <div class="row" style="margin-top:4px;align-items:center"><div class="muted small grow" id="mb-jobhint">Only jobs at the site you're at are listed.</div><button type="button" class="ghost sm" id="mb-loc">Refresh location</button></div>
           <label>Note (optional)</label><input id="mb-note" maxlength="200" placeholder="e.g. Service call, RTU-2 not cooling">` : ''}
         <div class="err" id="mb-err"></div>
         <div style="display:grid;gap:12px;margin-top:14px">${btns}</div>
@@ -2189,6 +2188,31 @@ function renderMobile() {
   needsWeekReview(emp).then(need => { const c = $('#mb-wk'); if (c && need) { c.hidden = false; $('#mb-wkgo').onclick = () => openWeekReview(emp, renderMobile); } });
   recentRequests(emp.id).then(l => { const d = $('#mb-leave-list'); if (d) d.innerHTML = leaveStatusHTML(l) || '<p class="small muted">No recent requests.</p>'; });
   $$('[data-mk]').forEach(b => b.onclick = () => mobilePunch(emp, b.dataset.mk));
+  if ($('#mb-job')) { $('#mb-job').onchange = () => { M.pickJob = $('#mb-job').value; }; $('#mb-loc').onclick = () => nearbyJobs(true); nearbyJobs(false); }
+}
+// Phone: list only the jobs whose site the person is standing at.
+async function nearbyJobs(fresh) {
+  const sel = $('#mb-job'), hint = $('#mb-jobhint'); if (!sel) return;
+  if (fresh || !M.pos || Date.now() - M.pos.at > 90000) {
+    if (fresh) { sel.innerHTML = '<option value="">Finding your location…</option>'; }
+    try { M.pos = await getPosition(20000); }
+    catch (e) { if ($('#mb-job') !== sel) return; sel.innerHTML = '<option value="">Location is off</option>'; hint.textContent = 'Turn on Location Services and allow it for this website, then tap Refresh location.'; return; }
+  }
+  if ($('#mb-job') !== sel) return;
+  const here = S.data.jobs.map(j => ({ j, site: jobPlace(j) })).filter(x => x.site).map(x => ({ ...x, d: meters(M.pos, x.site) }));
+  const ok = here.filter(x => x.d <= (x.site.radius_m || 300));
+  const keep = M.pickJob || LS.get('fc.mobileJob', '');
+  const opt = x => `<option value="${x.j.id}" ${x.j.id === keep ? 'selected' : ''}>${esc(x.j.code)} · ${esc(x.j.name)}</option>`;
+  const open = ok.filter(x => x.j.active), closed = ok.filter(x => !x.j.active);
+  if (!ok.length) {
+    sel.innerHTML = '<option value="">No jobs here</option>';
+    const near = here.sort((a, b) => a.d - b.d)[0];
+    hint.textContent = `You're not at a job site, so you can't clock in.${near ? ` Closest: ${near.site.name}, about ${near.d >= 1000 ? (near.d / 1609).toFixed(1) + ' miles' : Math.round(near.d * 3.28) + ' feet'} away.` : ''}`;
+    return;
+  }
+  sel.innerHTML = `${ok.length > 1 ? '<option value="">— Choose job —</option>' : ''}${open.length ? `<optgroup label="Jobs at ${esc(ok[0].site.name)}">${open.map(opt).join('')}</optgroup>` : ''}${closed.length ? `<optgroup label="Closed jobs (warranty)">${closed.map(opt).join('')}</optgroup>` : ''}`;
+  if (ok.length === 1) sel.value = ok[0].j.id;
+  hint.textContent = `You're at ${[...new Set(ok.map(x => x.site.name))].join(', ')}.`;
 }
 function todayList(empId) {
   const t0 = startOfDay(new Date()).getTime();
@@ -2241,7 +2265,7 @@ async function mobilePunch(emp, kind) {
   }
   if (!running) return;
   if (!photo) return fail('Could not confirm your face. Try again facing a light, or clock in at a site iPad.');
-  const row = { client_id: uuid(), employee_id: emp.id, site_id: null, kind, ts: new Date().toISOString(), method: 'mobile', job_id: jobId || null,
+  const row = { client_id: uuid(), employee_id: emp.id, site_id: kind === 'in' && jobPlace(empJob(jobId)) ? jobPlace(empJob(jobId)).id : null, kind, ts: new Date().toISOString(), method: 'mobile', job_id: jobId || null,
     photo: settings().savePhotos ? photo : null, lat: pos.lat, lng: pos.lng, note: note || null };
   const q = Q.get(); q.push(row); Q.set(q);
   if (jobEl) LS.set('fc.mobileJob', jobId);
@@ -3253,10 +3277,15 @@ function enrollFace(emp) {
 function tabSites() { simpleList('sites', 'Sites', [['name', 'Site name'], ['address', 'Job address']], 'Each iPad belongs to one site. Every punch records the site it was made at. Lock a site to its location so its iPad only works at that address (turn on "Require location" in Settings).'); }
 function tabJobs() { simpleList('jobs', 'Jobs', [['code', 'Job / cost code'], ['name', 'Description']], 'Optional. If you add jobs, employees pick one when they clock in, and timesheets show hours per job. Tie a job to a site when several jobs share one iPad: that iPad then asks "Which job?" and only lists its own jobs.'); }
 function simpleList(table, title, fields, help) {
-  const rows = S.data[table];
+  const all = S.data[table];
+  const show = table === 'jobs' ? (A.jobShow || 'active') : 'all';
+  const rows = all.filter(r => show === 'all' || (show === 'active' ? r.active : !r.active));
+  const nA = all.filter(r => r.active).length;
   $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">${title}</h2><button type="button" id="sl-add">+ Add</button></div>
-    <p class="muted small">${help}</p><table><tr>${fields.map(f => `<th>${f[1]}</th>`).join('')}<th>Status</th><th></th></tr>
+    <p class="muted small">${help}</p>${table === 'jobs' ? `<div style="margin:0 0 10px"><label for="sl-show">Show</label><select id="sl-show" style="width:auto">
+      <option value="active" ${show === 'active' ? 'selected' : ''}>Active only (${nA})</option><option value="inactive" ${show === 'inactive' ? 'selected' : ''}>Inactive only (${all.length - nA})</option><option value="all" ${show === 'all' ? 'selected' : ''}>All jobs (${all.length})</option></select></div>` : ''}<table><tr>${fields.map(f => `<th>${f[1]}</th>`).join('')}<th>Status</th><th></th></tr>
     ${rows.map(r => `<tr>${fields.map(f => `<td>${esc(r[f[0]])}</td>`).join('')}<td>${r.active ? 'Active' : '<span class="muted">Inactive</span>'}${table === 'jobs' ? (jobPlace(r) ? ` <span class="pill blue">${esc(siteName(r.site_id))}</span>` : ` <span class="pill warn">No location: phones can't clock in</span>`) : ''}${table === 'sites' && r.lat != null ? ` <span class="pill blue">Location locked · ${Math.round((r.radius_m || 300) * 3.28)} ft</span>` : ''}</td><td><button type="button" class="sm sec" data-id="${r.id}">Edit</button></td></tr>`).join('') || `<tr><td colspan="${fields.length + 2}" class="muted">None yet.</td></tr>`}</table></div>`;
+  if ($('#sl-show')) $('#sl-show').onchange = () => { A.jobShow = $('#sl-show').value; tabJobs(); };
   const form = r => {
     const m = openModal(`${modalHead((r ? 'Edit ' : 'Add ') + title.toLowerCase().replace(/s$/, ''))}${fields.map(f => `<label>${f[1]}</label><input data-f="${f[0]}" value="${esc(r ? r[f[0]] : '')}">`).join('')}
       ${table === 'jobs' ? `<label>Job site (sets where phones can clock in, and which iPad asks for this job)</label><select data-f="site_id"><option value="">No site: any iPad, no phone clock-in</option>${S.data.sites.filter(s => s.active).map(s => `<option value="${s.id}" ${r && r.site_id === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>` : ''}

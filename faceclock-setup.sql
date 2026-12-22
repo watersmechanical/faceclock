@@ -913,7 +913,7 @@ end $$;
 drop trigger if exists fc_punch_who on public.punches;
 create trigger fc_punch_who before insert or update on public.punches for each row execute function public.fc_punch_who();
 
--- Phone clock-in only inside the job's site area (added in version 2.25).
+-- Phone clock-in only inside the job's site area (added in version 2.25; phone clock-ins save the job's site from 2.26).
 -- A job's location is the site it is assigned to; jobs with no site location can't be clocked into by phone.
 create or replace function public.fc_job_in_reach(p_job uuid, p_lat double precision, p_lng double precision) returns boolean
 language sql stable security definer set search_path = public as $$
@@ -933,7 +933,7 @@ create policy fc_mobile_insert on public.punches for insert to authenticated
     public.fc_role() = 'mobile'
     and employee_id = public.fc_employee()
     and method = 'mobile'
-    and site_id is null
+    and (site_id is null or site_id = (select j.site_id from public.jobs j where j.id = job_id))
     and created_by = auth.uid()
     and lat is not null and lng is not null
     and ts between now() - interval '7 days' and now() + interval '5 minutes'
