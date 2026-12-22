@@ -207,7 +207,10 @@ async function allForms(empId, name, btn) {
   for (let i = 0; i < data.length; i++) {
     btn.textContent = `Building ${i + 1} of ${data.length}…`;
     const one = await PDFDocument.load(await buildPdf(data[i]));
-    (await out.copyPages(one, one.getPageIndices())).forEach(p => out.addPage(p));
+    const pages = await out.copyPages(one, one.getPageIndices());
+    pages.forEach(p => out.addPage(p));
+    // odd page count: add a blank page so the next form starts on a new sheet when printed double-sided
+    if (pages.length % 2 === 1 && i < data.length - 1) { const { width, height } = pages[pages.length - 1].getSize(); out.addPage([width, height]); }
   }
   btn.textContent = label;
   const who = (data[0].employees ? data[0].employees.name : data[0].signed_name) || 'Employee';
