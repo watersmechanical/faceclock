@@ -993,8 +993,11 @@ end $$;
 revoke all on function public.get_pins(uuid[]) from public, anon;
 grant execute on function public.get_pins(uuid[]) to authenticated;
 
+-- Employee trade, for the per diem report (added in version 2.20)
+alter table public.employees add column if not exists trade text;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 15 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 16 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -1003,7 +1006,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.19';
+const APP_VERSION = '2.20';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -2190,7 +2193,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 15;
+const SCHEMA_VERSION = 16;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -2443,7 +2446,7 @@ async function needsWeekReview(emp) {
 }
 
 /* ===================== admin ===================== */
-const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['access', 'Access'], ['settings', 'Settings']];
+const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['perdiem', 'Per diem'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['access', 'Access'], ['settings', 'Settings']];
 const A = { tab: 'time', idleT: null };
 function db() { return S.admin.db; }
 
@@ -2461,7 +2464,7 @@ function renderAdmin(tab) {
   else { $('#ad-out').onclick = signOutDevice; $('#ad-kiosk').onclick = chooseKioskSite; }
   armIdle();
   refreshLeaveBadge(); checkSchema(); tryReload();
-  ({ time: tabTime, now: tabNow, leave: tabLeave, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
+  ({ time: tabTime, now: tabNow, perdiem: tabPerDiem, leave: tabLeave, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
 }
 function armIdle() {
   clearTimeout(A.idleT);
@@ -2674,13 +2677,117 @@ async function tabNow() {
         <td><b>${esc(e.name)}</b></td>
         <td>${s.state === 'working' ? `<span class="pill ok">Working</span> since ${fmtTime(s.since)}` : s.state === 'break' ? `<span class="pill warn">On break</span> since ${fmtTime(s.last.ts)}` : '<span class="muted">Not clocked in</span>'}</td>
         <td class="small">${s.state !== 'off' ? esc(s.site ? siteName(s.site) : '—') + (s.job ? ' · ' + esc(jobLabel(s.job)) : '') : ''}</td>
-        <td style="text-align:right;white-space:nowrap">${s.state === 'off' ? btn(e.id, 'in', 'Clock in')
+        <td style="text-align:right;white-space:nowrap"><button type="button" class="ghost sm" data-past="${e.id}">Past day…</button> ${s.state === 'off' ? btn(e.id, 'in', 'Clock in')
           : s.state === 'working' ? btn(e.id, 'break_start', 'Start break', 'sm sec') + ' ' + btn(e.id, 'out', 'Clock out', 'sm warn')
           : btn(e.id, 'break_end', 'End break', 'sm sec') + ' ' + btn(e.id, 'out', 'Clock out', 'sm warn')}</td></tr>`).join('')}</table>`
       : '<p class="muted">Nobody matches.</p>';
     $$('[data-np]').forEach(b => b.onclick = () => officePunch(empById(b.dataset.np), b.dataset.kind, statusOf(b.dataset.np), tabNow));
+    $$('[data-past]').forEach(b => b.onclick = () => pastShift(empById(b.dataset.past), tabNow));
   };
   $('#n-q').oninput = draw; draw();
+}
+const TRADES = ['Sheet metal worker', 'Pipefitter', 'Welder', 'Foreman', 'Service technician', 'Helper', 'Office', 'Other'];
+// Office: enter a whole shift for a past day (works even if the person is clocked in right now).
+function pastShift(emp, done) {
+  const sites = S.data.sites.filter(x => x.active);
+  const y = addDays(startOfDay(new Date()), -1);
+  const jobOpts = sid => `<option value="">— No job —</option>${S.data.jobs.filter(j => j.active && (!j.site_id || !sid || j.site_id === sid)).map(j => `<option value="${j.id}">${esc(j.code)}${j.name ? ' · ' + esc(j.name) : ''}</option>`).join('')}`;
+  const site0 = sites.length === 1 ? sites[0].id : '';
+  const m = openModal(`${modalHead('Add a past shift · ' + emp.name)}
+    <p class="muted small" style="margin-top:0">Adds a clock-in and a clock-out for that day. Use Timesheets to change punches that are already there.</p>
+    <label>Date</label><input type="date" id="ps-d" value="${ymd(y)}" max="${ymd(new Date())}">
+    <div class="row"><div class="grow"><label>Clock in</label><input type="time" id="ps-in" value="07:00"></div><div class="grow"><label>Clock out</label><input type="time" id="ps-out" value="15:30"></div></div>
+    <label>Site</label><select id="ps-s"><option value="">— Choose site —</option>${sites.map(x => `<option value="${x.id}" ${x.id === site0 ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
+    <label>Job</label><select id="ps-j">${jobOpts(site0)}</select>
+    <label>Reason (kept with the punches)</label><input id="ps-n" value="Entered by the office for a past day" maxlength="200">
+    <div class="err" id="ps-err"></div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="ps-go">Add shift</button></div>`);
+  $('#ps-s', m.el).onchange = () => { $('#ps-j', m.el).innerHTML = jobOpts($('#ps-s', m.el).value); };
+  $('#ps-go', m.el).onclick = async () => {
+    const err = t => $('#ps-err', m.el).textContent = t;
+    const d = $('#ps-d', m.el).value, ti = $('#ps-in', m.el).value, to = $('#ps-out', m.el).value;
+    if (!d || !ti || !to) return err('Fill in the date and both times.');
+    const tIn = new Date(`${d}T${ti}`), tOut = new Date(`${d}T${to}`);
+    if (tOut <= tIn) return err('Clock out has to be after clock in (same day).');
+    if (tOut > new Date()) return err("The shift can't end in the future. Use the Clock in / Clock out buttons for today.");
+    const site_id = $('#ps-s', m.el).value || null; if (!site_id && sites.length) return err('Choose the site.');
+    const job_id = $('#ps-j', m.el).value || null; const note = $('#ps-n', m.el).value.trim(); if (!note) return err('Please give a reason.');
+    const ex = await db().from('punches').select('ts,kind').eq('employee_id', emp.id)
+      .gte('ts', startOfDay(tIn).toISOString()).lt('ts', addDays(startOfDay(tIn), 1).toISOString()).order('ts');
+    if (ex.error) return err(errMsg(ex.error));
+    if (ex.data.length) {
+      const list = ex.data.map(p => `${KIND_LABEL[p.kind]} ${fmtTime(p.ts)}`).join(', ');
+      if (!await confirmBox('Already has punches that day', `${emp.name} already has punches on ${fmtDate(tIn)}: ${list}. Add this shift anyway? If they overlap, fix them in Timesheets.`, 'Add anyway')) return;
+    }
+    $('#ps-go', m.el).disabled = true;
+    const base = { employee_id: emp.id, site_id, job_id, note, method: 'admin' };
+    const r = await db().from('punches').insert([{ ...base, kind: 'in', ts: tIn.toISOString(), client_id: uuid() }, { ...base, kind: 'out', ts: tOut.toISOString(), client_id: uuid() }]);
+    if (r.error) { $('#ps-go', m.el).disabled = false; return err(errMsg(r.error)); }
+    toast(`Added ${fmtDate(tIn)} ${fmtTime(tIn)}–${fmtTime(tOut)} for ${emp.name}`, 'ok', 4000); m.close(); done();
+  };
+}
+/* ---------- per diem report ---------- */
+async function tabPerDiem() {
+  const st = settings();
+  if (!A.pdFrom) { const ws = weekStartOf(addDays(new Date(), -7), st.weekStart); A.pdFrom = ymd(ws); A.pdTo = ymd(addDays(ws, 6)); A.pdTrade = 'Sheet metal worker'; A.pdSite = ''; }
+  const trades = [...new Set(TRADES.concat(S.data.employees.map(e => e.trade).filter(Boolean)))];
+  $('#page').innerHTML = `<div class="card"><div class="row">
+      <div><label>From</label><input type="date" id="pd-from" value="${A.pdFrom}"></div>
+      <div><label>To</label><input type="date" id="pd-to" value="${A.pdTo}"></div>
+      <div><label>Trade</label><select id="pd-tr">${trades.map(t => `<option ${A.pdTrade === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}<option value="" ${!A.pdTrade ? 'selected' : ''}>Everyone</option></select></div>
+      <div><label>Site</label><select id="pd-site"><option value="">All sites</option>${S.data.sites.map(x => `<option value="${x.id}" ${A.pdSite === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></div>
+      <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="pd-prev">◀ Week</button><button type="button" class="sec" id="pd-next">Week ▶</button></div>
+      <span class="grow"></span>
+      <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="pd-csv">Export</button><button type="button" id="pd-print">Print report</button></div>
+    </div><p class="muted small" style="margin:6px 0 0">Days worked and hours for each person in the trade, from their time clock punches. Set each person's trade under Employees → Edit.</p></div>
+    <div class="card" style="margin-top:14px"><div id="pd-out" class="tablewrap muted">Loading…</div></div>`;
+  const reload = () => { A.pdFrom = $('#pd-from').value; A.pdTo = $('#pd-to').value; A.pdTrade = $('#pd-tr').value; A.pdSite = $('#pd-site').value; tabPerDiem(); };
+  ['#pd-from', '#pd-to', '#pd-tr', '#pd-site'].forEach(id => $(id).onchange = reload);
+  const shift = n => { A.pdFrom = ymd(addDays(parseYmd(A.pdFrom), n)); A.pdTo = ymd(addDays(parseYmd(A.pdTo), n)); tabPerDiem(); };
+  $('#pd-prev').onclick = () => shift(-7); $('#pd-next').onclick = () => shift(7);
+  const from = parseYmd(A.pdFrom), to = parseYmd(A.pdTo);
+  const emps = S.data.employees.filter(e => !A.pdTrade || e.trade === A.pdTrade);
+  const r = await db().from('punches').select('id,employee_id,site_id,kind,ts,job_id').gte('ts', weekStartOf(from, st.weekStart).toISOString()).lt('ts', addDays(to, 1).toISOString()).in('employee_id', emps.length ? emps.map(e => e.id) : ['00000000-0000-0000-0000-000000000000']).order('ts');
+  if (r.error) { $('#pd-out').textContent = errMsg(r.error); return; }
+  const people = computeTimesheet(r.data, emps, st, from, to).map(t => {
+    const days = {};
+    for (const s of t.shifts) {
+      if (A.pdSite && s.site !== A.pdSite) continue;
+      const k = ymd(s.in); const d = days[k] = days[k] || { date: k, min: 0, sites: new Set(), jobs: new Set(), first: s.in, last: s.out || s.in, open: false };
+      d.min += s.workMin; if (s.site) d.sites.add(siteName(s.site)); if (s.job) d.jobs.add(jobLabel(s.job));
+      d.first = Math.min(d.first, s.in); d.last = Math.max(d.last, s.out || s.in); if (s.open || !s.out) d.open = true;
+    }
+    const list = Object.values(days).sort((a, b) => a.date.localeCompare(b.date));
+    return { emp: t.emp, days: list, min: list.reduce((a, d) => a + d.min, 0) };
+  }).filter(p => p.days.length).sort((a, b) => a.emp.name.localeCompare(b.emp.name));
+  const H = m => (Math.round(m / 6) / 10).toFixed(1);
+  const range = `${fmtDate(from)} – ${fmtDate(to)}`;
+  const tradeLbl = A.pdTrade || 'All employees';
+  const siteLbl = A.pdSite ? siteName(A.pdSite) : 'All sites';
+  const tableHtml = people.length ? people.map(p => `<h3 style="margin:14px 0 6px">${esc(p.emp.name)}${p.emp.emp_code ? ` <span class="muted small">#${esc(p.emp.emp_code)}</span>` : ''} <span class="pill blue">${p.days.length} day${p.days.length > 1 ? 's' : ''}</span> <span class="muted small">${H(p.min)} hrs</span></h3>
+      <table><tr><th>Date</th><th>Site</th><th>Job</th><th>In</th><th>Out</th><th style="text-align:right">Hours</th></tr>${p.days.map(d => `<tr><td>${fmtDate(parseYmd(d.date))}</td><td>${esc([...d.sites].join(', ') || '—')}</td><td>${esc([...d.jobs].join(', ') || '—')}</td><td>${fmtTime(d.first)}</td><td>${d.open ? '<span class="pill warn">Missing out</span>' : fmtTime(d.last)}</td><td style="text-align:right">${H(d.min)}</td></tr>`).join('')}</table>`).join('')
+    : '';
+  const totalDays = people.reduce((a, p) => a + p.days.length, 0);
+  $('#pd-out').classList.remove('muted');
+  $('#pd-out').innerHTML = people.length ? `<p style="margin:0"><b>${esc(tradeLbl)}</b> · ${esc(siteLbl)} · ${range}: <b>${people.length}</b> people, <b>${totalDays}</b> days worked</p>${tableHtml}`
+    : `<p class="muted">No one ${A.pdTrade ? 'with the trade "' + esc(A.pdTrade) + '" ' : ''}worked ${range}. ${A.pdTrade && !S.data.employees.some(e => e.trade === A.pdTrade) ? 'Set trades under Employees → Edit.' : ''}</p>`;
+  $('#pd-print').onclick = () => {
+    if (!people.length) return toast('Nothing to print for these dates', 'bad');
+    const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000);
+    w.document.write(`<!DOCTYPE html><html><head><title>Per diem report</title><style>body{font-family:Arial,sans-serif;margin:24px;color:#000;font-size:13px}h1{font-size:20px;margin:0}h3{font-size:15px;margin:18px 0 4px;page-break-after:avoid}
+      table{border-collapse:collapse;width:100%;page-break-inside:avoid}th,td{border:1px solid #999;padding:4px 6px;text-align:left}th{background:#eee}.r{text-align:right}.sum{margin:4px 0 14px}.sig{margin-top:40px}</style></head><body>
+      <h1>${esc(st.company || 'Waters Mechanical')} · Per diem report</h1><p>${esc(tradeLbl)} · ${esc(siteLbl)} · ${range} · Printed ${fmtDate(new Date())}</p>
+      <table><tr><th>Employee</th><th>Emp #</th><th class="r">Days worked</th><th class="r">Hours</th></tr>${people.map(p => `<tr><td>${esc(p.emp.name)}</td><td>${esc(p.emp.emp_code || '')}</td><td class="r">${p.days.length}</td><td class="r">${H(p.min)}</td></tr>`).join('')}
+      <tr><th>Total</th><th></th><th class="r">${totalDays}</th><th class="r">${H(people.reduce((a, p) => a + p.min, 0))}</th></tr></table>
+      ${people.map(p => `<h3>${esc(p.emp.name)}${p.emp.emp_code ? ' (#' + esc(p.emp.emp_code) + ')' : ''}: ${p.days.length} day${p.days.length > 1 ? 's' : ''}</h3><table><tr><th>Date</th><th>Site</th><th>Job</th><th>In</th><th>Out</th><th class="r">Hours</th></tr>${p.days.map(d => `<tr><td>${fmtDate(parseYmd(d.date))}</td><td>${esc([...d.sites].join(', ') || '—')}</td><td>${esc([...d.jobs].join(', ') || '—')}</td><td>${fmtTime(d.first)}</td><td>${d.open ? 'Missing' : fmtTime(d.last)}</td><td class="r">${H(d.min)}</td></tr>`).join('')}</table>`).join('')}
+      <p class="sig">Approved by: ______________________________ Date: ______________</p><script>setTimeout(()=>print(),300)<\/script></body></html>`);
+    w.document.close();
+  };
+  $('#pd-csv').onclick = () => {
+    const rows = [['Employee', 'Emp #', 'Trade', 'Date', 'Site', 'Job', 'In', 'Out', 'Hours']];
+    for (const p of people) for (const d of p.days) rows.push([p.emp.name, p.emp.emp_code || '', p.emp.trade || '', d.date, [...d.sites].join('; '), [...d.jobs].join('; '), fmtTime(d.first), d.open ? '' : fmtTime(d.last), H(d.min)]);
+    download(`per-diem-${A.pdFrom}-to-${A.pdTo}.csv`, rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n'), 'text/csv');
+  };
 }
 function officePunch(emp, kind, cur, done) {
   const sites = S.data.sites.filter(x => x.active);
@@ -2753,7 +2860,7 @@ function tabEmployees() {
       <option value="all" ${A.empShow === 'all' ? 'selected' : ''}>Everyone (${list.length})</option></select></div></div>
     <div class="tablewrap"><table style="margin-top:10px"><tr><th>Name</th><th class="hide-sm">Employee #</th><th>Face</th><th>PIN</th><th>Status</th><th></th></tr>
     ${shown.length ? '' : `<tr><td colspan="6" class="muted">${A.empShow === 'inactive' ? 'No inactive employees.' : 'No employees to show.'}</td></tr>`}
-    ${shown.map(e => `<tr><td><b>${esc(e.name)}</b></td><td class="hide-sm">${esc(e.emp_code || '')}</td>
+    ${shown.map(e => `<tr><td><b>${esc(e.name)}</b>${e.trade ? `<div class="muted small">${esc(e.trade)}</div>` : ''}</td><td class="hide-sm">${esc(e.emp_code || '')}</td>
       <td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Enrolled</span>' : '<span class="pill">Not enrolled</span>'}${e.face_consent_at ? ` <button type="button" class="ghost sm" data-consent="${e.id}">Consent</button>` : ''}</td>
       <td>${e.has_pin ? '<span class="pill blue">Set</span>' : '<span class="muted small">none</span>'}${e.face_exempt ? ' <span class="pill warn" title="May clock in with PIN instead of face">PIN OK</span>' : ''}${e.has_ssn4 ? '' : ' <span class="muted small" title="No SSN digits, so they can\'t use the time-off website">· no SSN</span>'}</td>
       <td>${e.pending ? '<span class="pill warn">New sign-up</span>' : e.active ? (e.clocks_in === false ? '<span class="pill">Doesn\'t clock in</span>' : 'Active') : '<span class="muted">Inactive</span>'}</td>
@@ -2866,6 +2973,7 @@ function empForm(e) {
   const m = openModal(`${modalHead(isNew ? 'Add employee' : 'Edit ' + e.name)}
     <label>Full name</label><input id="ef-n" value="${esc(e ? e.name : '')}">
     <div class="row"><div class="grow"><label>Employee # (optional, matches Foundation)</label><input id="ef-c" value="${esc(e ? e.emp_code || '' : '')}"></div>
+<div class="grow"><label>Trade (for the per diem report)</label><select id="ef-tr"><option value="">—</option>${TRADES.concat(e && e.trade && !TRADES.includes(e.trade) ? [e.trade] : []).map(t => `<option ${e && e.trade === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></div>
 </div>
     <label>PIN for clocking in without face (4–6 digits${e && e.has_pin ? '. Has a PIN: leave empty to keep it. To reprint it, use PIN slips → Reprint slips' : ', optional'})</label><input id="ef-p" inputmode="numeric" maxlength="6" autocomplete="off">
     ${e && e.has_pin ? '<label class="chk"><input type="checkbox" id="ef-pclear"> Remove PIN</label>' : ''}
@@ -2888,7 +2996,7 @@ function empForm(e) {
     }
     const ssn4 = $('#ef-s', m.el).value.trim();
     if (ssn4 && !/^\d{4}$/.test(ssn4)) return err('Last 4 of SSN must be 4 digits.');
-    const row = { name, emp_code: $('#ef-c', m.el).value.trim() || null };
+    const row = { name, emp_code: $('#ef-c', m.el).value.trim() || null, trade: $('#ef-tr', m.el).value || null };
     if (e) row.active = $('#ef-a', m.el).checked;
     row.clocks_in = $('#ef-ci', m.el).checked;
     row.face_exempt = $('#ef-fx', m.el).checked;

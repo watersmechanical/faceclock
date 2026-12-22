@@ -887,8 +887,11 @@ end $$;
 revoke all on function public.get_pins(uuid[]) from public, anon;
 grant execute on function public.get_pins(uuid[]) to authenticated;
 
+-- Employee trade, for the per diem report (added in version 2.20)
+alter table public.employees add column if not exists trade text;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 15 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 16 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
