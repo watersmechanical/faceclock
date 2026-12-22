@@ -181,9 +181,9 @@ begin
              where employee_id <> p_employee and pin_hash = crypt(p_pin, pin_hash)) then
     raise exception 'Another employee already uses that PIN.';
   end if;
-  insert into public.employee_pins (employee_id, pin_hash)
-  values (p_employee, crypt(p_pin, gen_salt('bf', 8)))
-  on conflict (employee_id) do update set pin_hash = excluded.pin_hash;
+  insert into public.employee_pins (employee_id, pin_hash, pin_enc)
+  values (p_employee, crypt(p_pin, gen_salt('bf', 8)), public.fc_pin_enc(p_pin))
+  on conflict (employee_id) do update set pin_hash = excluded.pin_hash, pin_enc = excluded.pin_enc;
   update public.employees set has_pin = true where id = p_employee;
 end $$;
 
@@ -671,6 +671,8 @@ create or replace function public.web_change_pin(p_emp_code text, p_pin text, p_
 returns jsonb language plpgsql security definer set search_path = public, extensions as $$
 declare c record; v_key text; d text[]; v_seq boolean;
 begin
+  -- Turned off in version 2.18: only the office sets PINs.
+  return jsonb_build_object('error', 'PINs are set by the office. Call the office if you need yours changed.');
   select * into c from public.web_check_employee(p_emp_code, p_pin);
   if c.err is not null then return jsonb_build_object('error', c.err); end if;
   v_key := 'chg:' || c.emp::text;
@@ -844,7 +846,7 @@ begin
     exit;
   end loop;
   insert into public.employees (name, active, pending, clocks_in, has_pin, has_ssn4) values (v_name, true, true, true, true, true) returning id into v_emp;
-  insert into public.employee_pins (employee_id, pin_hash) values (v_emp, crypt(v_pin, gen_salt('bf', 8)));
+  insert into public.employee_pins (employee_id, pin_hash, pin_enc) values (v_emp, crypt(v_pin, gen_salt('bf', 8)), public.fc_pin_enc(v_pin));
   insert into public.employee_ssn4 (employee_id, ssn4_hash) values (v_emp, crypt(p_ssn4, gen_salt('bf', 8)));
   insert into public.employee_contacts (employee_id, phone, email) values (v_emp, v_phone, nullif(lower(trim(coalesce(p_email, ''))), ''));
   return jsonb_build_object('name', v_name, 'pin', v_pin);
@@ -858,8 +860,61 @@ alter table public.sites add column if not exists address text;
 -- Jobs can belong to a site, so that site's iPad asks which one (added in version 2.15)
 alter table public.jobs add column if not exists site_id uuid references public.sites(id) on delete set null;
 
+-- Office-only PINs; admins can reprint slips without changing PINs (added in version 2.18)
+-- Each PIN is also kept encrypted with a key stored in Supabase Vault, so an admin can reprint a slip.
+alter table public.employee_pins add column if not exists pin_enc bytea;
+do $$ begin
+  if not exists (select 1 from vault.secrets where name = 'fc_pin_key') then
+    perform vault.create_secret(encode(extensions.gen_random_bytes(32), 'hex'), 'fc_pin_key', 'Encrypts time clock PINs so admins can reprint slips');
+  end if;
+end $$;
+create or replace function public.fc_pin_enc(p_pin text) returns bytea
+language sql stable security definer set search_path = public, extensions as $$
+  select extensions.pgp_sym_encrypt(p_pin, (select decrypted_secret from vault.decrypted_secrets where name = 'fc_pin_key'))
+$$;
+revoke all on function public.fc_pin_enc(text) from public, anon, authenticated;
+-- Admin: read current PINs to reprint slips. PINs set before version 2.18 come back empty.
+create or replace function public.get_pins(p_ids uuid[]) returns table (employee_id uuid, pin text)
+language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  return query
+    select p.employee_id,
+           case when p.pin_enc is null then null
+                else extensions.pgp_sym_decrypt(p.pin_enc, (select decrypted_secret from vault.decrypted_secrets where name = 'fc_pin_key')) end
+    from public.employee_pins p where p.employee_id = any(p_ids);
+end $$;
+revoke all on function public.get_pins(uuid[]) from public, anon;
+grant execute on function public.get_pins(uuid[]) to authenticated;
+
+-- Employee trade, for the per diem report (added in version 2.20)
+alter table public.employees add column if not exists trade text;
+
+-- Who entered or changed office punches (added in version 2.24). Filled in by the database, so it can't be faked.
+alter table public.punches add column if not exists entered_by text;
+alter table public.punches add column if not exists edited_by text;
+alter table public.punches add column if not exists edited_at timestamptz;
+create or replace function public.fc_punch_who() returns trigger language plpgsql as $$
+declare who text := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text);
+begin
+  if tg_op = 'INSERT' then
+    new.entered_by := case when new.method = 'admin' then who else null end;
+    new.edited_by := null; new.edited_at := null;
+  else
+    new.entered_by := old.entered_by;
+    if row(new.kind, new.ts, new.site_id, new.job_id, new.note) is distinct from row(old.kind, old.ts, old.site_id, old.job_id, old.note) then
+      new.edited_by := who; new.edited_at := now();
+    else
+      new.edited_by := old.edited_by; new.edited_at := old.edited_at;
+    end if;
+  end if;
+  return new;
+end $$;
+drop trigger if exists fc_punch_who on public.punches;
+create trigger fc_punch_who before insert or update on public.punches for each row execute function public.fc_punch_who();
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 14 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 17 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

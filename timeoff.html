@@ -57,16 +57,7 @@
     </form>
   </div>
   <div class="card done" id="ok" hidden></div>
-  <div class="card">
-    <h2>Change my PIN</h2>
-    <p class="muted small" style="margin:0">Pick your own 6-digit PIN for the time clock and this page. Enter your last 4 of SSN and current PIN at the top first. Avoid easy ones like 111111, 123456 or your birthday.</p>
-    <div class="row">
-      <div><label for="np1">New PIN</label><input id="np1" type="password" inputmode="numeric" maxlength="6" autocomplete="off"></div>
-      <div><label for="np2">New PIN again</label><input id="np2" type="password" inputmode="numeric" maxlength="6" autocomplete="off"></div>
-    </div>
-    <div class="err" id="perr"></div>
-    <button type="button" class="sec" id="chg">Change my PIN</button>
-  </div>
+  
   <div class="card" id="mine" hidden></div>
 </main>
 <script>
@@ -149,17 +140,6 @@ $('f').addEventListener('submit', ev => { ev.preventDefault(); busy($('go'), asy
   await showMine(c);
   $('ok').scrollIntoView({ behavior: 'smooth' });
 }); });
-$('chg').onclick = async () => {
-  const b = $('chg'), pe = t => $('perr').textContent = t; pe(''); b.disabled = true;
-  try {
-    const c = creds(); const n1 = $('np1').value.trim(), n2 = $('np2').value.trim();
-    if (!/^\d{6}$/.test(n1)) throw new Error('Your new PIN must be exactly 6 digits.');
-    if (n1 !== n2) throw new Error("The two new PINs don't match.");
-    await rpc('web_change_pin', { ...c, p_new_pin: n1 });
-    $('pin').value = n1; $('np1').value = ''; $('np2').value = '';
-    $('perr').style.color = 'var(--ok)'; pe('Done. Use your new PIN from now on, here and at the iPad.');
-  } catch (e) { $('perr').style.color = ''; pe(e.message); } finally { b.disabled = false; }
-};
 $('check').onclick = () => busy($('check'), async () => { await showMine(creds()); $('mine').scrollIntoView({ behavior: 'smooth' }); });
 </script>
 </body>
