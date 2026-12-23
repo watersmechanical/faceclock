@@ -2493,8 +2493,99 @@ do $$ begin
   end if;
 end $$;
 
+-- ---------- RFIs (requests for information sent to the GC) ----------
+create table if not exists public.rfis (
+  id            uuid primary key default gen_random_uuid(),
+  job_id        uuid not null references public.jobs(id),
+  rfi_no        int not null,
+  title         text not null,
+  status        text not null default 'draft' check (status in ('draft','submitted','in_review','answered','void')),
+  priority      text,
+  reason        text,
+  rfi_date      date not null default current_date,
+  due_date      date,
+  sent_date     date,
+  sent_from     text,
+  gc_name       text,
+  sent_to       text,
+  cc            text,
+  gc_ref        text,
+  disciplines   text,
+  ref_drawings  text,
+  ref_specs     text,
+  location      text,
+  originated_by text,
+  question      text,
+  solution      text,
+  cost_impact   text,
+  sched_impact  text,
+  answer        text,
+  answered_by   text,
+  answered_on   date,
+  note          text,
+  created_by    text,
+  created_at    timestamptz not null default now(),
+  updated_by    text,
+  updated_at    timestamptz not null default now(),
+  unique (job_id, rfi_no)
+);
+create table if not exists public.rfi_files (
+  id          uuid primary key default gen_random_uuid(),
+  rfi_id      uuid not null references public.rfis(id) on delete cascade,
+  name        text not null,
+  path        text not null,
+  size        bigint,
+  mime        text,
+  uploaded_by text,
+  uploaded_at timestamptz not null default now()
+);
+create index if not exists rfi_files_rfi on public.rfi_files (rfi_id);
+do $$ declare t text; begin
+  foreach t in array array['rfis', 'rfi_files'] loop
+    execute format('alter table public.%I enable row level security', t);
+    execute format('revoke all on public.%I from anon, authenticated', t);
+    execute format('grant select, insert, update, delete on public.%I to authenticated', t);
+    execute format('drop policy if exists fc_admin_all on public.%I', t);
+    execute format('create policy fc_admin_all on public.%I for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin())', t);
+  end loop;
+end $$;
+alter table public.rfis enable row level security;
+alter table public.rfi_files enable row level security;
+
+-- Who made and last changed an RFI. The job and the number cannot change once it exists.
+create or replace function public.rfi_stamp() returns trigger language plpgsql as $$
+declare who text := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text);
+begin
+  if tg_op = 'INSERT' then new.created_by := who; new.created_at := now();
+  else new.created_by := old.created_by; new.created_at := old.created_at; new.job_id := old.job_id; new.rfi_no := old.rfi_no; end if;
+  new.updated_by := who; new.updated_at := now();
+  return new;
+end $$;
+drop trigger if exists rfi_stamp on public.rfis;
+create trigger rfi_stamp before insert or update on public.rfis for each row execute function public.rfi_stamp();
+create or replace function public.rfi_file_stamp() returns trigger language plpgsql as $$
+begin new.uploaded_by := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text); new.uploaded_at := now(); return new; end $$;
+drop trigger if exists rfi_file_stamp on public.rfi_files;
+create trigger rfi_file_stamp before insert on public.rfi_files for each row execute function public.rfi_file_stamp();
+
+-- Makes a new RFI with the next number for that job.
+create or replace function public.rfi_new(p_job uuid, p_title text) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare v_id uuid; v_no int;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if not exists (select 1 from public.jobs where id = p_job) then raise exception 'Choose the job.'; end if;
+  if coalesce(trim(p_title), '') = '' then raise exception 'Give the RFI a title.'; end if;
+  perform pg_advisory_xact_lock(hashtext('rfi_new:' || p_job::text));
+  select coalesce(max(rfi_no), 0) + 1 into v_no from public.rfis where job_id = p_job;
+  insert into public.rfis (job_id, rfi_no, title) values (p_job, v_no, left(trim(p_title), 200)) returning id into v_id;
+  return v_id;
+end $$;
+revoke all on function public.rfi_new(uuid, text) from public, anon;
+grant execute on function public.rfi_new(uuid, text) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 30 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 31 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

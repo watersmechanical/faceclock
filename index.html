@@ -42,7 +42,7 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:13px}
 .narrow{width:100%;max-width:520px}
 h1{font-size:24px;margin:0 0 6px}h2{font-size:20px;margin:0 0 12px}h3{font-size:16px;margin:16px 0 8px}
 .pill{display:inline-block;padding:3px 9px;border-radius:99px;font-size:12px;font-weight:600;background:#e2e8f0;color:#334155}
-.toplink{color:#fff;text-decoration:none;border-radius:8px;padding:7px 14px;font-size:14px;font-weight:700;white-space:nowrap;box-shadow:0 1px 0 rgba(255,255,255,.25) inset}.toplink:hover{filter:brightness(1.12)}.toplink.po{background:#16a34a}.toplink.forms{background:#d97706}.toplink.clock{background:#2563eb}.toplink.co{background:#7c3aed}
+.toplink{color:#fff;text-decoration:none;border-radius:8px;padding:7px 14px;font-size:14px;font-weight:700;white-space:nowrap;box-shadow:0 1px 0 rgba(255,255,255,.25) inset}.toplink:hover{filter:brightness(1.12)}.toplink.po{background:#16a34a}.toplink.forms{background:#d97706}.toplink.clock{background:#2563eb}.toplink.co{background:#7c3aed}.toplink.rfi{background:#0891b2}
 .pill.ok{background:#dcfce7;color:#166534}.pill.warn{background:#fef3c7;color:#92400e}.pill.bad{background:#fee2e2;color:#991b1b}.pill.blue{background:#dbeafe;color:#1e40af}
 .steps{padding-left:20px;line-height:1.5}.steps li{margin-bottom:8px}
 .err{color:var(--bad);font-size:14px;margin-top:8px;white-space:pre-wrap}
@@ -2601,8 +2601,99 @@ do $$ begin
   end if;
 end $$;
 
+-- ---------- RFIs (requests for information sent to the GC) ----------
+create table if not exists public.rfis (
+  id            uuid primary key default gen_random_uuid(),
+  job_id        uuid not null references public.jobs(id),
+  rfi_no        int not null,
+  title         text not null,
+  status        text not null default 'draft' check (status in ('draft','submitted','in_review','answered','void')),
+  priority      text,
+  reason        text,
+  rfi_date      date not null default current_date,
+  due_date      date,
+  sent_date     date,
+  sent_from     text,
+  gc_name       text,
+  sent_to       text,
+  cc            text,
+  gc_ref        text,
+  disciplines   text,
+  ref_drawings  text,
+  ref_specs     text,
+  location      text,
+  originated_by text,
+  question      text,
+  solution      text,
+  cost_impact   text,
+  sched_impact  text,
+  answer        text,
+  answered_by   text,
+  answered_on   date,
+  note          text,
+  created_by    text,
+  created_at    timestamptz not null default now(),
+  updated_by    text,
+  updated_at    timestamptz not null default now(),
+  unique (job_id, rfi_no)
+);
+create table if not exists public.rfi_files (
+  id          uuid primary key default gen_random_uuid(),
+  rfi_id      uuid not null references public.rfis(id) on delete cascade,
+  name        text not null,
+  path        text not null,
+  size        bigint,
+  mime        text,
+  uploaded_by text,
+  uploaded_at timestamptz not null default now()
+);
+create index if not exists rfi_files_rfi on public.rfi_files (rfi_id);
+do $$ declare t text; begin
+  foreach t in array array['rfis', 'rfi_files'] loop
+    execute format('alter table public.%I enable row level security', t);
+    execute format('revoke all on public.%I from anon, authenticated', t);
+    execute format('grant select, insert, update, delete on public.%I to authenticated', t);
+    execute format('drop policy if exists fc_admin_all on public.%I', t);
+    execute format('create policy fc_admin_all on public.%I for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin())', t);
+  end loop;
+end $$;
+alter table public.rfis enable row level security;
+alter table public.rfi_files enable row level security;
+
+-- Who made and last changed an RFI. The job and the number cannot change once it exists.
+create or replace function public.rfi_stamp() returns trigger language plpgsql as $$
+declare who text := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text);
+begin
+  if tg_op = 'INSERT' then new.created_by := who; new.created_at := now();
+  else new.created_by := old.created_by; new.created_at := old.created_at; new.job_id := old.job_id; new.rfi_no := old.rfi_no; end if;
+  new.updated_by := who; new.updated_at := now();
+  return new;
+end $$;
+drop trigger if exists rfi_stamp on public.rfis;
+create trigger rfi_stamp before insert or update on public.rfis for each row execute function public.rfi_stamp();
+create or replace function public.rfi_file_stamp() returns trigger language plpgsql as $$
+begin new.uploaded_by := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text); new.uploaded_at := now(); return new; end $$;
+drop trigger if exists rfi_file_stamp on public.rfi_files;
+create trigger rfi_file_stamp before insert on public.rfi_files for each row execute function public.rfi_file_stamp();
+
+-- Makes a new RFI with the next number for that job.
+create or replace function public.rfi_new(p_job uuid, p_title text) returns uuid
+language plpgsql security definer set search_path = public as $$
+declare v_id uuid; v_no int;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if not exists (select 1 from public.jobs where id = p_job) then raise exception 'Choose the job.'; end if;
+  if coalesce(trim(p_title), '') = '' then raise exception 'Give the RFI a title.'; end if;
+  perform pg_advisory_xact_lock(hashtext('rfi_new:' || p_job::text));
+  select coalesce(max(rfi_no), 0) + 1 into v_no from public.rfis where job_id = p_job;
+  insert into public.rfis (job_id, rfi_no, title) values (p_job, v_no, left(trim(p_title), 200)) returning id into v_id;
+  return v_id;
+end $$;
+revoke all on function public.rfi_new(uuid, text) from public, anon;
+grant execute on function public.rfi_new(uuid, text) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 30 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 31 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -2611,7 +2702,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.43';
+const APP_VERSION = '2.44';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -4242,7 +4333,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 30;
+const SCHEMA_VERSION = 31;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -4316,11 +4407,11 @@ async function tabLeave() {
   const docs = {}; for (const d of (dq.data || [])) (docs[d.request_id] = docs[d.request_id] || []).push(d);
   const pending = r.data.filter(x => x.status === 'pending'), done = r.data.filter(x => x.status !== 'pending');
   const row = (x, act) => `<tr><td><b>${esc((empById(x.employee_id) || {}).name || '?')}</b></td><td>${LEAVE_KIND[x.kind]}</td><td>${esc(leaveDates(x))}</td><td class="num">${Number(x.hours_per_day)} h/day</td><td class="small">${esc(x.note || '')}${(docs[x.id] || []).map((d, i) => ` <button type="button" class="sm sec" data-doc="${d.id}">Doctor's note${(docs[x.id].length > 1) ? ' ' + (i + 1) : ''}</button>`).join('')}</td><td class="small muted">${esc(fmtDT(x.created_at))}</td>
-    <td style="white-space:nowrap">${act ? `<button type="button" class="sm ok" data-ap="${x.id}">Approve</button> <button type="button" class="sm danger" data-dn="${x.id}">Deny</button>` : `${x.status === 'approved' ? '<span class="pill ok">Approved</span>' : '<span class="pill bad">Denied</span>'} <span class="small muted">${esc(x.decision_note || '')}</span> <button type="button" class="ghost sm" data-undo="${x.id}">Change</button>`}</td></tr>`;
+    <td style="white-space:nowrap">${act ? `<button type="button" class="sm ok" data-ap="${x.id}">Approve</button> <button type="button" class="sm danger" data-dn="${x.id}">Deny</button> <button type="button" class="ghost sm" data-lvdel="${x.id}" title="Remove it completely, as if it was never entered">Delete</button>` : `${x.status === 'approved' ? '<span class="pill ok">Approved</span>' : '<span class="pill bad">Denied</span>'} <span class="small muted">${esc(x.decision_note || '')}</span> <button type="button" class="ghost sm" data-undo="${x.id}">Change</button> <button type="button" class="ghost sm" data-lvdel="${x.id}" title="Remove it completely, as if it was never entered">Delete</button>`}</td></tr>`;
   $('#lv-list').classList.remove('muted');
   $('#lv-list').innerHTML = `<h3>Waiting for you (${pending.length})</h3>${pending.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th>Type</th><th>Dates</th><th class="num">Hours</th><th>Reason</th><th>Sent</th><th></th></tr>${pending.map(x => row(x, true)).join('')}</table></div>` : '<p class="muted">Nothing waiting.</p>'}
     <h3>Decided (last 4 months)</h3>${done.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th>Type</th><th>Dates</th><th class="num">Hours</th><th>Reason</th><th>Sent</th><th></th></tr>${done.map(x => row(x, false)).join('')}</table></div>` : '<p class="muted">None yet.</p>'}
-    <p class="small muted">Approved time off shows on Timesheets and in the exports as Sick hours and Other time off.</p>`;
+    <p class="small muted">Approved time off shows on Timesheets and in the exports as Sick hours and Other time off. Entered one by mistake? Click <b>Delete</b> to remove it completely; nothing shows to the employee. <b>Deny</b> is for a real request you are turning down.</p>`;
   const decide = async (id, status) => {
     const note = status === 'denied' ? await askNote('Deny request', 'Reason (optional, the employee sees it)') : '';
     if (note === null) return;
@@ -4338,6 +4429,12 @@ async function tabLeave() {
   });
   $$('[data-ap]').forEach(b => b.onclick = () => decide(b.dataset.ap, 'approved'));
   $$('[data-dn]').forEach(b => b.onclick = () => decide(b.dataset.dn, 'denied'));
+  $$('[data-lvdel]').forEach(b => b.onclick = async () => {
+    const x = r.data.find(y => y.id === b.dataset.lvdel); if (!x) return;
+    if (!(await confirmBox('Delete time off', `Delete ${LEAVE_KIND[x.kind].toLowerCase()} time for ${(empById(x.employee_id) || {}).name || 'this employee'}, ${leaveDates(x)}? It comes off the timesheet and cannot be brought back.${(docs[x.id] || []).length ? " The doctor's note with it is deleted too." : ''}`, 'Delete', true))) return;
+    const d = await db().from('leave_requests').delete().eq('id', x.id);
+    if (d.error) return toast(errMsg(d.error), 'bad'); toast('Deleted', 'ok'); tabLeave(); refreshLeaveBadge();
+  });
   $$('[data-undo]').forEach(b => b.onclick = async () => {
     const u = await db().from('leave_requests').update({ status: 'pending', decision_note: null, decided_at: null }).eq('id', b.dataset.undo);
     if (u.error) return toast(errMsg(u.error), 'bad'); tabLeave(); refreshLeaveBadge();
@@ -4503,7 +4600,7 @@ function renderAdmin(tab) {
   const st = settings(); const temp = S.admin.temp;
   $('#app').innerHTML = `<div class="topbar"><span class="brand">FaceClock</span><span style="color:#94a3b8">${esc(st.company || '')}</span><span class="grow"></span>
     <span class="small hide-sm" style="color:#94a3b8">${esc(S.admin.email || '')}</span>
-    ${temp ? `<button type="button" class="sm" id="ad-back">Back to clock</button>` : `<a class="toplink po" href="po.html">Purchase orders</a><a class="toplink co" href="po.html#gc">Change orders</a><a class="toplink forms" href="forms-admin.html">Employee forms</a><button type="button" class="sec sm" id="ad-kiosk">Use as time clock</button><button type="button" class="sec sm" id="ad-out">Sign out</button>`}
+    ${temp ? `<button type="button" class="sm" id="ad-back">Back to clock</button>` : `<a class="toplink po" href="po.html">Purchase orders</a><a class="toplink co" href="po.html#gc">Change orders</a><a class="toplink rfi" href="po.html#rfi">RFIs</a><a class="toplink forms" href="forms-admin.html">Employee forms</a><button type="button" class="sec sm" id="ad-kiosk">Use as time clock</button><button type="button" class="sec sm" id="ad-out">Sign out</button>`}
   </div>
   <div class="tabs">${TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${k === A.tab ? 'on' : ''}">${l}</button>`).join('')}</div>
   <div class="page" id="page"></div>`;

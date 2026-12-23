@@ -12,7 +12,7 @@
   body { margin:0; font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--soft); }
   header { background:#0f172a; color:#fff; padding:12px 20px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
   a.btnlink { display:inline-block; background:#0d9488; color:#fff; text-decoration:none; font-weight:700; font-size:13px; border-radius:8px; padding:6px 12px; white-space:nowrap; } a.btnlink:hover { filter:brightness(1.1); }
-  #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; margin-left:8px; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; } #nav a.co { background:#7c3aed; }
+  #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; margin-left:8px; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; } #nav a.co { background:#7c3aed; } #nav a.rfi { background:#0891b2; }
   header b { font-size:18px; } header .grow { flex:1; }
   header button { background:#334155; }
   main { max-width:1200px; margin:18px auto; padding:0 14px 60px; }
@@ -52,7 +52,7 @@
 </style>
 </head>
 <body>
-<header><b>Waters Mechanical</b><span class="muted" id="sub">Purchase orders</span><span class="grow"></span><span id="nav" hidden><a class="clock" href="./">Time clock</a><a class="po" href="#pos" id="nav-po">Purchase orders</a><a class="co" href="#gc" id="nav-co">Change orders</a><a class="forms" href="forms-admin.html">Employee forms</a></span><span class="small muted" id="who"></span><button id="out" class="sm" hidden>Sign out</button></header>
+<header><b>Waters Mechanical</b><span class="muted" id="sub">Purchase orders</span><span class="grow"></span><span id="nav" hidden><a class="clock" href="./">Time clock</a><a class="po" href="#pos" id="nav-po">Purchase orders</a><a class="co" href="#gc" id="nav-co">Change orders</a><a class="rfi" href="#rfi" id="nav-rfi">RFIs</a><a class="forms" href="forms-admin.html">Employee forms</a></span><span class="small muted" id="who"></span><button id="out" class="sm" hidden>Sign out</button></header>
 <main>
   <div class="card narrow" id="signin">
     <h1>Office sign-in</h1><p class="muted small">Use your time clock admin email and password.</p>
@@ -104,7 +104,7 @@ function download(name, text, type) { const a = document.createElement('a'); a.h
 function must(r) { if (r.error) throw r.error; return r.data; }
 
 /* ---------- data ---------- */
-const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [], gc: [], gcl: [], gcf: [], dbv: 0 };
+const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [], gc: [], gcl: [], gcf: [], rfi: [], rfif: [], dbv: 0 };
 const A = { tab: 'pos', f: { q: '', status: '', job: '' } };
 const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 9, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
   costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glAccounts: '', cardVendors: 'American Express\nQueensborough', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', gcRate: 1196.59, gcJobs: {},
@@ -130,6 +130,7 @@ async function loadAll() {
   const si = await sb.from('sites').select('id,name,address'); D.sites = si.error ? [] : si.data;
   if (D.dbv >= 27) { const [g1, g2, g3] = await Promise.all([sb.from('gc_changes').select('*').order('co_no'), sb.from('gc_change_lines').select('*').order('line_no'), sb.from('gc_change_files').select('*').order('uploaded_at')]);
     D.gc = g1.error ? [] : g1.data; D.gcl = g2.error ? [] : g2.data; D.gcf = g3.error ? [] : g3.data; }
+  if (D.dbv >= 31) { const [r1, r2] = await Promise.all([sb.from('rfis').select('*').order('rfi_no'), sb.from('rfi_files').select('*').order('uploaded_at')]); D.rfi = r1.error ? [] : r1.data; D.rfif = r2.error ? [] : r2.data; }
   const ai = await sb.rpc('po_ai_status'); D.ai = (!ai.error && ai.data) || {};
   await sb.rpc('po_tickets_sync');   // picks up answers from the reader for tickets sent since last time
   const [tk, tp] = await Promise.all([sb.from('po_tickets').select('*').order('created_at'), sb.from('po_ticket_pages').select('id,ticket_id,page_no,mime,file_id').order('page_no')]);
@@ -176,13 +177,13 @@ const pill = po => `<span class="pill ${STATUS[po.status][1]}">${STATUS[po.statu
 const TABS = [['pos', 'Purchase orders'], ['tickets', 'Delivery tickets'], ['vendors', 'Vendors'], ['reports', 'Committed cost'], ['export', 'Send to Foundation'], ['settings', 'Settings']];
 function render() {
   // Change orders to the GC are their own program: same page and sign-in, but their own button and no PO tabs.
-  const gc = A.tab === 'gc';
-  $('#sub').textContent = gc ? 'Change orders to the GC' : 'Purchase orders'; document.title = (gc ? 'Change orders' : 'Purchase orders') + ' · Waters Mechanical';
-  $('#nav-po').hidden = !gc; $('#nav-co').hidden = gc; $('#tabs').hidden = gc;
-  if (gc) return viewGc();
+  const gc = A.tab === 'gc', rf = A.tab === 'rfi', own = gc || rf;   // RFIs work the same way
+  $('#sub').textContent = gc ? 'Change orders to the GC' : rf ? 'RFIs to the GC' : 'Purchase orders'; document.title = (gc ? 'Change orders' : rf ? 'RFIs' : 'Purchase orders') + ' · Waters Mechanical';
+  $('#nav-po').hidden = !own; $('#nav-co').hidden = gc; $('#nav-rfi').hidden = rf; $('#tabs').hidden = own;
+  if (gc) return viewGc(); if (rf) return viewRfi();
   const ready = exportReady();
   $('#tabs').innerHTML = TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${A.tab === k ? 'on' : ''}">${l}${k === 'export' && (ready.pos.length + ready.cos.length) ? ` <span class="pill warn">${ready.pos.length + ready.cos.length}</span>` : ''}${k === 'tickets' && needPo().length ? ` <span class="pill warn">${needPo().length}</span>` : ''}</button>`).join('');
-  $$('[data-tab]').forEach(b => b.onclick = () => { A.tab = b.dataset.tab; A.edit = null; A.gc = null; try { history.replaceState(null, '', '#' + A.tab); } catch (e) { } render(); });
+  $$('[data-tab]').forEach(b => b.onclick = () => { A.tab = b.dataset.tab; A.edit = null; A.gc = null; A.rfi = null; try { history.replaceState(null, '', '#' + A.tab); } catch (e) { } render(); });
   if (A.edit) return viewEdit();
   ({ pos: viewList, tickets: viewTickets, vendors: viewVendors, reports: viewReports, export: viewExport, settings: viewSettings })[A.tab]();
 }
@@ -1225,6 +1226,163 @@ async function gcPrint(c, lines) {
   w.document.close();
 }
 
+/* ---------- RFIs to the GC (their own program, like change orders) ---------- */
+const RFI_STATUS = { draft: ['Draft', ''], submitted: ['Submitted', 'blue'], in_review: ['In review', 'warn'], answered: ['Answered', 'ok'], void: ['Void', 'bad'] };
+const RFI_REASONS = ['Design Clarification', 'Design Change', 'Field Condition', 'Coordination', 'Substitution', 'Other'], RFI_PRI = ['Low', 'Normal', 'High'];
+const rfiIsOpen = r => r.status === 'submitted' || r.status === 'in_review', rfiLate = r => rfiIsOpen(r) && !!r.due_date && r.due_date < today();
+const rfiPill = r => `<span class="pill ${RFI_STATUS[r.status][1]}">${RFI_STATUS[r.status][0]}</span>${rfiLate(r) ? ' <span class="pill bad">Overdue</span>' : ''}`;
+function viewRfi() {
+  if (D.dbv < 31) { $('#view').innerHTML = '<div class="card"><h2>RFIs</h2><p>One more step: open the time clock admin, click <b>Copy database script</b> on the yellow bar, and run it in Supabase. Then reload this page.</p></div>'; return; }
+  if (A.rfi) return viewRfiEdit();
+  const f = A.rf = A.rf || { job: '', show: '' };
+  const inJob = D.rfi.filter(r => !f.job || r.job_id === f.job), shows = { '': ['All', () => true], open: ['Open', rfiIsOpen], late: ['Overdue', rfiLate], answered: ['Answered', r => r.status === 'answered'], draft: ['Drafts', r => r.status === 'draft'] };
+  const rows = inJob.filter(shows[f.show][1]).sort((a, b) => (job(a.job_id).code || '').localeCompare(job(b.job_id).code || '', undefined, { numeric: true }) || a.rfi_no - b.rfi_no), jobsWith = [...new Set(D.rfi.map(r => r.job_id))];
+  $('#view').innerHTML = `<div class="card"><div class="row">
+      <div><label>Job</label><select id="r-job"><option value="">All jobs</option>${D.jobs.filter(j => j.active || jobsWith.includes(j.id)).map(j => `<option value="${j.id}" ${f.job === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select></div>
+      <div><label>Show</label><div class="row" style="gap:6px">${Object.entries(shows).map(([k, v]) => `<button type="button" class="${f.show === k ? '' : 'sec'} sm" data-show="${k}">${v[0]} (${inJob.filter(v[1]).length})</button>`).join('')}</div></div>
+      <span class="grow"></span><input type="file" id="r-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="r-imp" title="Brings in RFIs from a file, keeping their numbers">Import…</button><button type="button" class="sec" id="r-csv">Download log (CSV)</button><button type="button" class="sec" id="r-print">Print log</button><button type="button" id="r-new">+ New RFI</button></div></div>
+    <div class="card">${rows.length ? `<div class="tablewrap"><table><tr><th>Job</th><th>RFI no</th><th>Title</th><th>Date</th><th>Respond by</th><th>GC's no</th><th>From</th><th>Status</th></tr>
+        ${rows.map(r => `<tr class="click" data-rfi="${r.id}"><td>${esc(jobLabel(r.job_id))}</td><td><b>${r.rfi_no}</b></td><td>${esc(r.title)}${D.rfif.some(x => x.rfi_id === r.id) ? ' <span title="Has documents">📎</span>' : ''}</td><td>${mdy(r.rfi_date)}</td><td>${mdy(r.due_date)}</td><td>${esc(r.gc_ref || '')}</td><td>${esc(r.sent_from || '')}</td><td>${rfiPill(r)}</td></tr>`).join('')}</table></div>`
+        : `<p class="muted">${D.rfi.length ? 'No RFIs match.' : 'No RFIs yet. Click + New RFI to write the first one.'}</p>`}</div>`;
+  $('#r-job').onchange = () => { f.job = $('#r-job').value; render(); }; $$('[data-show]').forEach(b => b.onclick = () => { f.show = b.dataset.show; render(); });
+  $$('[data-rfi]').forEach(tr => tr.onclick = () => rfiOpenEdit(tr.dataset.rfi));
+  const logRows = () => [['Job', 'RFI no', 'Title', 'Status', 'Date', 'Respond by', 'Date sent', "GC's no", 'From', 'Sent to', 'Priority', 'Reason', 'Drawings', 'Specifications', 'Cost impact', 'Schedule impact', 'Answered on', 'Question', 'Answer']].concat(rows.map(r =>
+    [jobLabel(r.job_id), r.rfi_no, r.title, RFI_STATUS[r.status][0] + (rfiLate(r) ? ' (overdue)' : ''), mdy(r.rfi_date), mdy(r.due_date), mdy(r.sent_date), r.gc_ref || '', r.sent_from || '', [r.gc_name, r.sent_to].filter(Boolean).join(', '), r.priority || '', r.reason || '', r.ref_drawings || '', r.ref_specs || '', r.cost_impact || '', r.sched_impact || '', mdy(r.answered_on), r.question || '', r.answer || '']));
+  $('#r-csv').onclick = () => download(`rfi-log-${today()}.csv`, csvText(logRows()));
+  $('#r-print').onclick = () => { const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000); const lr = logRows();
+    w.document.write(`<!DOCTYPE html><html><head><title>RFI log</title><style>body{font-family:Arial,Helvetica,sans-serif;font-size:12px;margin:24px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #ccc;padding:5px 6px;text-align:left;vertical-align:top}th{background:#1A4780;color:#fff}</style></head><body>
+      <h2 style="color:#1A4780;margin:0 0 4px">RFI log</h2><div>${esc(S().company.split('\n')[0])} · ${f.job ? 'Job ' + esc(jobLabel(f.job)) : 'All jobs'}${f.show ? ' · ' + shows[f.show][0] : ''} · ${mdy(today())}</div>
+      <table style="margin-top:10px"><tr>${lr[0].slice(0, 9).map(h => `<th>${esc(h)}</th>`).join('')}</tr>${lr.slice(1).map(r => `<tr>${r.slice(0, 9).map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</table>
+      <script>setTimeout(function(){print()},300)<\/script></body></html>`); w.document.close(); };
+  $('#r-imp').onclick = () => { $('#r-imp-file').value = ''; $('#r-imp-file').click(); };
+  $('#r-imp-file').onchange = async ev => { const fl = ev.target.files[0]; if (!fl) return; let list; try { list = JSON.parse(await fl.text()); if (!Array.isArray(list) || !list.length || list.some(x => x == null || x.rfi_no == null)) throw 0; } catch (e) { return toast('That file is not an RFI import file.', 'bad', 5000); } rfiImport(list); };
+  $('#r-new').onclick = () => { const m = modal(`<h2>New RFI</h2><label>Job</label><select id="rn-job"><option value="">Choose the job</option>${D.jobs.filter(j => j.active).map(j => `<option value="${j.id}" ${f.job === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select>
+      <label>Title</label><input id="rn-title" maxlength="200" placeholder="e.g. Louver sizes on MD401"><div class="small muted" id="rn-no"></div><div class="err" id="rn-err"></div>
+      <div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="rn-go">Create</button></div>`);
+    const no = () => { const j = $('#rn-job', m.el).value; $('#rn-no', m.el).textContent = j ? `This will be RFI ${Math.max(0, ...D.rfi.filter(r => r.job_id === j).map(r => r.rfi_no)) + 1} on this job.` : ''; }; $('#rn-job', m.el).onchange = no; no();
+    $('#rn-go', m.el).onclick = async () => { const r = await sb.rpc('rfi_new', { p_job: $('#rn-job', m.el).value || null, p_title: $('#rn-title', m.el).value });
+      if (r.error) return $('#rn-err', m.el).textContent = errMsg(r.error); m.close(); await loadAll(); rfiOpenEdit(r.data); }; };
+}
+// Brings in RFIs that already exist somewhere else (Project HQ), keeping their numbers so new ones carry on from the last.
+function rfiImport(list) {
+  const byCode = c => D.jobs.find(j => String(j.code).trim().toLowerCase() === String(c == null ? '' : c).trim().toLowerCase());
+  const rows = list.map(x => { const j = byCode(x.job), no = Math.round(Number(x.rfi_no)), st = RFI_STATUS[x.status] ? x.status : 'draft';
+    return { x, j, no, st, why: !j ? `job ${x.job} is not in the time clock's job list` : !(no > 0) ? 'no RFI number' : !String(x.title || '').trim() ? 'no title' : D.rfi.some(r => r.job_id === j.id && r.rfi_no === no) ? 'already here' : '' }; });
+  const ok = rows.filter(r => !r.why), skip = rows.filter(r => r.why);
+  const m = modal(`<h2>Import RFIs</h2><p><b>${ok.length}</b> to bring in${skip.length ? `, <b>${skip.length}</b> skipped` : ''}. Numbers are kept, so the next new one on each job carries on from the highest.</p>
+    <div class="tablewrap" style="max-height:340px;overflow:auto"><table><tr><th>Job</th><th>RFI</th><th>Title</th><th>Status</th><th></th></tr>${rows.map(r => `<tr${r.why ? ' class="muted"' : ''}><td>${esc(r.j ? r.j.code : r.x.job)}</td><td>${r.no || ''}</td><td>${esc(String(r.x.title || '').slice(0, 70))}</td><td>${RFI_STATUS[r.st][0]}</td><td class="small">${r.why ? 'Skipped: ' + esc(r.why) : ''}</td></tr>`).join('')}</table></div>
+    <div class="err" id="ri-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button>${ok.length ? `<button type="button" id="ri-go">Import ${ok.length}</button>` : ''}</div>`);
+  if (!ok.length) return;
+  $('#ri-go', m.el).onclick = async () => { const btn = $('#ri-go', m.el); btn.disabled = true; let done = 0; const str = (v, n) => { const t = String(v == null ? '' : v).trim(); return t ? t.slice(0, n) : null; }, dt = v => /^\d{4}-\d\d-\d\d$/.test(String(v || '')) ? v : null;
+    try { for (const r of ok) { btn.textContent = `Importing ${done + 1} of ${ok.length}…`; const x = r.x;
+        must(await sb.from('rfis').insert({ job_id: r.j.id, rfi_no: r.no, title: str(x.title, 200), status: r.st, priority: str(x.priority, 20), reason: str(x.reason, 100), rfi_date: dt(x.rfi_date) || today(), due_date: dt(x.due_date), sent_date: dt(x.sent_date), sent_from: str(x.sent_from, 200), gc_name: str(x.gc_name, 200), sent_to: str(x.sent_to, 200), cc: str(x.cc, 500), gc_ref: str(x.gc_ref, 60),
+          disciplines: str(x.disciplines, 200), ref_drawings: str(x.ref_drawings, 500), ref_specs: str(x.ref_specs, 500), location: str(x.location, 200), originated_by: str(x.originated_by, 200), question: str(x.question, 20000), solution: str(x.solution, 20000), cost_impact: str(x.cost_impact, 200), sched_impact: str(x.sched_impact, 200),
+          answer: str(x.answer, 20000), answered_by: str(x.answered_by, 200), answered_on: dt(x.answered_on), note: str(x.note, 2000) })); done++; }
+      m.close(); await refresh(); toast(`${done} RFI${done === 1 ? '' : 's'} imported`, 'ok', 5000);
+    } catch (e) { $('#ri-err', m.el).textContent = `Stopped after ${done}: ${errMsg(e)}`; btn.disabled = false; btn.textContent = 'Try the rest again'; await loadAll(); }
+  };
+}
+function rfiOpenEdit(id) {
+  const r = D.rfi.find(x => x.id === id); if (!r) return;
+  const prev = D.rfi.filter(x => x.job_id === r.job_id && x.id !== r.id).sort((a, b) => b.rfi_no - a.rfi_no), last = k => (prev.find(x => x[k]) || {})[k] || '', fresh = r.status === 'draft' && !r.question;
+  A.rfi = { r: { ...r, gc_name: r.gc_name || last('gc_name'), sent_to: r.sent_to || (fresh ? last('sent_to') : ''), sent_from: r.sent_from || (fresh ? last('sent_from') : ''), cc: r.cc || (fresh ? last('cc') : '') } }; render();
+}
+function viewRfiEdit() {
+  const r = A.rfi.r, locked = r.status === 'void', dis = locked ? 'disabled' : '', v = k => esc(r[k] == null ? '' : r[k]);
+  const opt = (list, cur) => ['', ...list, ...(cur && !list.includes(cur) ? [cur] : [])].map(x => `<option value="${esc(x)}" ${x === (cur || '') ? 'selected' : ''}>${esc(x)}</option>`).join('');
+  $('#view').innerHTML = `<div class="card">
+    <div class="row" style="align-items:center"><button type="button" class="sec sm" id="r-back">← All RFIs</button><h1 style="margin:0">Job ${esc(job(r.job_id).code || '')} · RFI ${r.rfi_no}</h1>${rfiPill(r)}<span class="grow"></span><button type="button" class="sec sm" id="r-pdf">Print / PDF</button></div>
+    <div class="small muted" style="margin:4px 0 0">${esc(jobLabel(r.job_id))}</div>
+    <label>Title</label><input id="r-title" maxlength="200" value="${v('title')}" ${dis}>
+    <div class="grid"><div><label>Date</label><input type="date" id="r-date" value="${v('rfi_date')}" ${dis}></div>
+      <div><label>Status</label><select id="r-status">${Object.entries(RFI_STATUS).map(([k, x]) => `<option value="${k}" ${r.status === k ? 'selected' : ''}>${x[0]}</option>`).join('')}</select></div>
+      <div><label>Respond by</label><input type="date" id="r-due" value="${v('due_date')}" ${dis}></div>
+      <div><label>Date sent</label><input type="date" id="r-sent" value="${v('sent_date')}" ${dis}></div></div>
+    <div class="grid"><div><label>Priority</label><select id="r-pri" ${dis}>${opt(RFI_PRI, r.priority)}</select></div>
+      <div><label>Reason</label><input id="r-reason" list="dl-rreasons" value="${v('reason')}" ${dis}><datalist id="dl-rreasons">${RFI_REASONS.map(x => `<option value="${x}">`).join('')}</datalist></div>
+      <div><label>From (who is asking)</label><input id="r-from" value="${v('sent_from')}" ${dis} placeholder="e.g. Chris Woods"></div>
+      <div><label>GC's RFI no (when they give one)</label><input id="r-ref" value="${v('gc_ref')}" ${dis} placeholder="e.g. RFI-0212"></div></div>
+    <div class="grid"><div><label>General contractor</label><input id="r-gc" value="${v('gc_name')}" ${dis} placeholder="e.g. ACC Construction Co."></div>
+      <div><label>Sent to (name or email)</label><input id="r-to" value="${v('sent_to')}" ${dis}></div>
+      <div><label>Copies to</label><input id="r-cc" value="${v('cc')}" ${dis}></div></div>
+    <div class="grid"><div><label>Reference drawings</label><input id="r-dwg" value="${v('ref_drawings')}" ${dis} placeholder="e.g. M-401, M-505"></div>
+      <div><label>Reference specifications</label><input id="r-spec" value="${v('ref_specs')}" ${dis} placeholder="e.g. 23 64 26 §3.1.4"></div>
+      <div><label>Location</label><input id="r-loc" value="${v('location')}" ${dis}></div>
+      <div><label>Disciplines</label><input id="r-disc" value="${v('disciplines')}" ${dis} placeholder="e.g. Mechanical"></div></div>
+    <label>Question</label><textarea id="r-q" rows="7" ${dis}>${v('question')}</textarea>
+    <label>Proposed solution</label><textarea id="r-sol" rows="4" ${dis}>${v('solution')}</textarea>
+    <datalist id="dl-impact"><option value="No"><option value="Yes"><option value="Yes, to be determined"></datalist>
+    <div class="grid"><div><label>Cost impact</label><input id="r-cost" list="dl-impact" value="${v('cost_impact')}" ${dis}></div><div><label>Schedule impact</label><input id="r-sched" list="dl-impact" value="${v('sched_impact')}" ${dis}></div>
+      <div><label>Originated by (if not us)</label><input id="r-orig" value="${v('originated_by')}" ${dis}></div></div>
+    <h3>Answer</h3>
+    <textarea id="r-ans" rows="4" ${dis} placeholder="Type the GC's answer here when it comes back.">${v('answer')}</textarea>
+    <div class="grid"><div><label>Answered by</label><input id="r-ansby" value="${v('answered_by')}" ${dis}></div><div><label>Answered on</label><input type="date" id="r-anson" value="${v('answered_on')}" ${dis}></div>
+      <div style="grid-column:span 2"><label>Office note (never printed)</label><input id="r-note" value="${v('note')}" ${dis}></div></div>
+    <div class="err" id="r-err"></div>
+    <div class="row" style="margin-top:8px">${locked ? '' : '<button type="button" id="r-save">Save</button>'}${r.status === 'draft' ? '<button type="button" class="ok" id="r-send">Save and mark as sent to the GC</button>' : ''}${rfiIsOpen(r) ? '<button type="button" class="ok" id="r-answered">Save and mark as answered</button>' : ''}<span class="grow"></span><button type="button" class="ghost" id="r-del">Delete</button></div></div>
+    <div class="card" id="r-docs"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Documents</h2><input type="file" id="rd-file" multiple hidden><button type="button" id="rd-add">+ Attach files</button></div>
+      <p class="small muted" style="margin:4px 0 8px">Marked-up drawings, sketches, photos, the GC's response. Up to 25 MB each.</p>
+      ${D.rfif.filter(x => x.rfi_id === r.id).length ? `<table>${D.rfif.filter(x => x.rfi_id === r.id).map(x => `<tr><td><a href="#" data-ropen="${x.id}"><b>${esc(x.name)}</b></a></td><td class="small muted">${fileSize(x.size)}</td><td class="small muted">${esc(String(x.uploaded_by || '').split('@')[0])} ${mdy(x.uploaded_at)}</td><td class="num"><button type="button" class="ghost sm" data-rrm="${x.id}">Remove</button></td></tr>`).join('')}</table>` : '<p class="muted">Nothing attached yet.</p>'}
+      <div class="err" id="rd-err"></div></div>`;
+  const err = t => { $('#r-err').textContent = t || ''; };
+  const read = () => { Object.assign(r, { title: $('#r-title').value, rfi_date: $('#r-date').value, status: $('#r-status').value, due_date: $('#r-due').value, sent_date: $('#r-sent').value, priority: $('#r-pri').value, reason: $('#r-reason').value, sent_from: $('#r-from').value, gc_ref: $('#r-ref').value, gc_name: $('#r-gc').value, sent_to: $('#r-to').value, cc: $('#r-cc').value,
+    ref_drawings: $('#r-dwg').value, ref_specs: $('#r-spec').value, location: $('#r-loc').value, disciplines: $('#r-disc').value, question: $('#r-q').value, solution: $('#r-sol').value, cost_impact: $('#r-cost').value, sched_impact: $('#r-sched').value, originated_by: $('#r-orig').value, answer: $('#r-ans').value, answered_by: $('#r-ansby').value, answered_on: $('#r-anson').value, note: $('#r-note').value }); };
+  $('#r-back').onclick = () => { A.rfi = null; render(); };
+  const save = async to => {
+    read(); err(); if (!r.title.trim()) return err('Give the RFI a title.'); if (!r.rfi_date) return err('Enter the date.');
+    const status = to || r.status, t = k => String(r[k] || '').trim() || null;
+    if (status !== 'draft' && status !== 'void' && !t('question')) return err('Type the question first.');
+    if (to === 'answered' && !t('answer')) return err('Type the answer first, or attach the GC\'s response and set the status to Answered.');
+    const row = { title: r.title.trim().slice(0, 200), rfi_date: r.rfi_date, status, due_date: r.due_date || null, sent_date: r.sent_date || (to === 'submitted' ? today() : null), priority: t('priority'), reason: t('reason'), sent_from: t('sent_from'), gc_ref: t('gc_ref'), gc_name: t('gc_name'), sent_to: t('sent_to'), cc: t('cc'),
+      ref_drawings: t('ref_drawings'), ref_specs: t('ref_specs'), location: t('location'), disciplines: t('disciplines'), question: t('question'), solution: t('solution'), cost_impact: t('cost_impact'), sched_impact: t('sched_impact'), originated_by: t('originated_by'), answer: t('answer'), answered_by: t('answered_by'),
+      answered_on: r.answered_on || (status === 'answered' ? today() : null), note: t('note') };
+    try { must(await sb.from('rfis').update(row).eq('id', r.id)); await loadAll(); toast(to === 'submitted' ? 'Saved and marked as sent' : to === 'answered' ? 'Saved and marked as answered' : 'Saved', 'ok'); rfiOpenEdit(r.id); } catch (e) { err(errMsg(e)); }
+  };
+  if ($('#r-save')) $('#r-save').onclick = () => save(); if ($('#r-send')) $('#r-send').onclick = () => save('submitted'); if ($('#r-answered')) $('#r-answered').onclick = () => save('answered');
+  if (locked) $('#r-status').onchange = async () => { try { must(await sb.from('rfis').update({ status: $('#r-status').value }).eq('id', r.id)); await loadAll(); rfiOpenEdit(r.id); } catch (e) { err(errMsg(e)); } };
+  $('#r-del').onclick = async () => { if (!await confirmBox('Delete RFI', `Delete RFI ${r.rfi_no} on job ${job(r.job_id).code} and its documents for good? If it went to the GC, mark it Void instead so the number stays in the log.`, 'Delete', true)) return;
+    try { const paths = D.rfif.filter(x => x.rfi_id === r.id).map(x => x.path); if (paths.length) await sb.storage.from(BUCKET).remove(paths); must(await sb.from('rfis').delete().eq('id', r.id)); A.rfi = null; await refresh(); toast('Deleted', 'ok'); } catch (e) { err(errMsg(e)); } };
+  $('#r-pdf').onclick = () => { if (!locked) read(); rfiPrint(r); };
+  const derr = t => { $('#rd-err').textContent = t || ''; };
+  $('#rd-add').onclick = () => $('#rd-file').click();
+  $('#rd-file').onchange = async ev => { const files = [...ev.target.files]; ev.target.value = ''; if (!files.length) return; derr(); const big = files.find(x => x.size > MAX_FILE); if (big) return derr(`"${big.name}" is over 25 MB.`);
+    if (!locked) read(); $('#rd-add').disabled = true;
+    try { for (const fl of files) { const safe = fl.name.replace(/[^\w.\- ]+/g, '_').slice(-120), path = `rfi/${r.id}/${(crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random().toString(36).slice(2))}-${safe}`;
+        const up = await sb.storage.from(BUCKET).upload(path, fl, { contentType: fl.type || 'application/octet-stream', upsert: false }); if (up.error) throw up.error;
+        const ins = await sb.from('rfi_files').insert({ rfi_id: r.id, name: fl.name.slice(0, 200), path, size: fl.size, mime: fl.type || null }); if (ins.error) { await sb.storage.from(BUCKET).remove([path]); throw ins.error; } }
+      const q = await sb.from('rfi_files').select('*').order('uploaded_at'); if (!q.error) D.rfif = q.data; toast(`${files.length} file${files.length === 1 ? '' : 's'} attached`, 'ok'); render();
+    } catch (x) { $('#rd-add').disabled = false; derr(/bucket/i.test(errMsg(x)) ? 'Document storage is not set up yet. Run the database update again.' : errMsg(x)); } };
+  $$('[data-ropen]').forEach(a => a.onclick = async ev => { ev.preventDefault(); const x = D.rfif.find(y => y.id === a.dataset.ropen), w = window.open('', '_blank'), q = await sb.storage.from(BUCKET).createSignedUrl(x.path, 300);
+    if (q.error) { if (w) w.close(); return derr(errMsg(q.error)); } if (w) w.location = q.data.signedUrl; else location.href = q.data.signedUrl; });
+  $$('[data-rrm]').forEach(b => b.onclick = async () => { const x = D.rfif.find(y => y.id === b.dataset.rrm); if (!await confirmBox('Remove document', `Remove "${x.name}"? The file is deleted for good.`, 'Remove', true)) return;
+    if (!locked) read(); const q = await sb.storage.from(BUCKET).remove([x.path]); if (q.error) return derr(errMsg(q.error)); const d = await sb.from('rfi_files').delete().eq('id', x.id); if (d.error) return derr(errMsg(d.error)); D.rfif = D.rfif.filter(y => y.id !== x.id); render(); });
+}
+// The RFI that goes to the GC, with room for their answer. The office note is left off.
+async function rfiPrint(r) {
+  const s = S(), nl = x => esc(x || '').replace(/\n/g, '<br>'), files = D.rfif.filter(x => x.rfi_id === r.id);
+  const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000);
+  const logo = s.printLogo ? await logoData() : '', refs = [['Drawings', r.ref_drawings], ['Specifications', r.ref_specs], ['Location', r.location], ['Disciplines', r.disciplines]].filter(x => String(x[1] || '').trim());
+  w.document.write(`<!DOCTYPE html><html><head><title>RFI ${r.rfi_no} - Job ${esc(job(r.job_id).code || '')}</title><style>
+    body{font-family:Arial,Helvetica,sans-serif;font-size:12.5px;color:#000;margin:28px}h1{font-size:22px;margin:0;color:#1A4780}table{border-collapse:collapse;width:100%}
+    .top td{vertical-align:top;border:0;padding:0}.box{border:1px solid #999;padding:8px 10px;min-height:70px}.lbl{font-size:10px;text-transform:uppercase;color:#555;letter-spacing:.04em;margin-bottom:3px}
+    .sec{border:1px solid #999;margin-top:12px;break-inside:avoid}.sec .hd{background:#1A4780;color:#fff;padding:5px 8px;font-size:11px;font-weight:bold;text-transform:uppercase;letter-spacing:.04em}.sec .bd{padding:8px 10px;line-height:1.45}.r{text-align:right}
+    .ln{border-bottom:1px solid #999;height:24px}@media print{body{margin:10mm}}</style></head><body>
+    <table class="top"><tr><td style="width:55%">${logo ? `<img src="${logo}" alt="" style="height:64px;display:block;margin-bottom:6px">` : ''}<div style="${logo ? 'font-weight:bold' : 'font-size:18px;font-weight:bold;color:#1A4780'}">${nl(s.company.split('\n')[0])}</div><div>${nl(s.company.split('\n').slice(1).join('\n'))}</div></td>
+      <td class="r"><h1>REQUEST FOR INFORMATION</h1><div style="font-size:16px;margin-top:4px"><b>RFI No. ${r.rfi_no}</b></div><div>Date: ${mdy(r.rfi_date)}</div>${r.due_date ? `<div><b>Respond by: ${mdy(r.due_date)}</b></div>` : ''}${r.gc_ref ? `<div>Contractor's RFI no.: ${esc(r.gc_ref)}</div>` : ''}${r.priority ? `<div>Priority: ${esc(r.priority)}</div>` : ''}
+        ${r.status === 'void' ? '<div style="color:#b91c1c;font-weight:bold;font-size:20px">VOID</div>' : r.status === 'draft' ? '<div style="color:#b45309;font-weight:bold">DRAFT</div>' : ''}</td></tr></table>
+    <table class="top" style="margin-top:14px"><tr><td style="width:49%"><div class="box"><div class="lbl">To</div><b>${esc(r.gc_name || '')}</b>${r.sent_to ? '<br>Attn: ' + esc(r.sent_to) : ''}${r.cc ? '<br>Copies to: ' + esc(r.cc) : ''}<div class="lbl" style="margin-top:6px">From</div>${esc(r.sent_from || s.company.split('\n')[0])}${r.originated_by ? '<br>Originated by: ' + esc(r.originated_by) : ''}</div></td><td style="width:2%"></td>
+      <td style="width:49%"><div class="box"><div class="lbl">Project</div><b>${esc(job(r.job_id).name || '')}</b><br>Our job no. ${esc(job(r.job_id).code || '')}${r.reason ? '<br>Reason: ' + esc(r.reason) : ''}${refs.map(x => `<br>${x[0]}: ${esc(x[1])}`).join('')}</div></td></tr></table>
+    <p style="font-size:14px;margin-bottom:0"><b>${esc(r.title || '')}</b></p>
+    <div class="sec"><div class="hd">Question</div><div class="bd">${nl(r.question) || '&nbsp;'}</div></div>
+    ${String(r.solution || '').trim() ? `<div class="sec"><div class="hd">Proposed solution</div><div class="bd">${nl(r.solution)}</div></div>` : ''}
+    ${r.cost_impact || r.sched_impact ? `<p><b>Cost impact:</b> ${esc(r.cost_impact || 'Not stated')} &nbsp;&nbsp;&nbsp; <b>Schedule impact:</b> ${esc(r.sched_impact || 'Not stated')}</p>` : ''}
+    ${files.length ? `<p><b>Attachments:</b> ${files.map(x => esc(x.name)).join(', ')}</p>` : ''}
+    <div class="sec"><div class="hd">Response</div><div class="bd">${String(r.answer || '').trim() ? nl(r.answer) : '<div class="ln"></div><div class="ln"></div><div class="ln"></div><div class="ln"></div><div class="ln"></div>'}
+      <table class="top" style="margin-top:14px"><tr><td style="width:60%">Answered by: ${r.answered_by ? `<b>${esc(r.answered_by)}</b>` : '______________________________'}</td><td>Date: ${r.answered_on ? `<b>${mdy(r.answered_on)}</b>` : '____________'}</td></tr></table></div></div>
+    <script>setTimeout(function(){print()},350)<\/script></body></html>`);
+  w.document.close();
+}
+
 /* ---------- sign-in ---------- */
 async function start() {
   const { data: { session } } = await sb.auth.getSession();
@@ -1240,7 +1398,7 @@ async function start() {
     D.dbv = v.data;
     await loadAll();
   } catch (e) { $('#out').hidden = false; return err(errMsg(e)); }
-  if (/^#(pos|tickets|gc|vendors|export|settings)$/.test(location.hash) && !start.linked) { A.tab = location.hash.slice(1); start.linked = true; }
+  if (/^#(pos|tickets|gc|rfi|vendors|export|settings)$/.test(location.hash) && !start.linked) { A.tab = location.hash.slice(1); start.linked = true; }
   $('#signin').hidden = true; $('#app').hidden = false; $('#out').hidden = false; $('#nav').hidden = false; $('#who').textContent = session.user.email; render();
 }
 $('#si').onsubmit = async e => {
@@ -1256,7 +1414,7 @@ $('#si').onsubmit = async e => {
 // Signing out here signs the time clock and the forms page out on this computer too (and only on this computer)
 $('#out').onclick = async () => { await sb.auth.signOut({ scope: 'local' }); A.edit = null; start(); };
 // The Purchase orders and Change orders buttons switch programs without leaving the page
-window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (!/^(pos|gc|tickets|vendors|export|settings)$/.test(h) || $('#app').hidden || h === A.tab) return; A.tab = h; A.edit = null; A.gc = null; render(); });
+window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (!/^(pos|gc|rfi|tickets|vendors|export|settings)$/.test(h) || $('#app').hidden || h === A.tab) return; A.tab = h; A.edit = null; A.gc = null; A.rfi = null; render(); });
 sb.auth.onAuthStateChange(ev => { if (ev === 'SIGNED_OUT' && !$('#app').hidden) setTimeout(() => { A.edit = null; start(); }, 0); });
 start();
 </script>
