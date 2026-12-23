@@ -511,7 +511,8 @@ function applyQuote(E, q, fileName) {
   const po = E.po, notes = [], warn = [], qn = v => (v == null || v === '' || !isFinite(Number(v)) ? null : Number(v)), cut = (s, n) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().slice(0, n);
   const qv = q.vendor || {}, v = matchVendor(qv);
   if (v) { po.vendor_id = v.id; notes.push(`Vendor: ${v.name} (${v.vendor_no}), matched from "${cut(qv.name, 80)}".`); if (v.terms && (!po.terms || po.terms === S().terms)) po.terms = v.terms; }
-  else { po.vendor_id = ''; warn.push(cut(qv.name, 80) ? `The quote is from "${cut(qv.name, 80)}", which was not found in your vendor list. Choose the vendor, or add them.` : 'The vendor name could not be read. Choose the vendor.'); }
+  else if (cut(qv.name, 80)) { po.vendor_id = ''; warn.push(`The quote is from "${cut(qv.name, 80)}", which was not found in your vendor list. Choose the vendor, or add them.`); }
+  else warn.push('The vendor name could not be read. Check the vendor.');
   if (!po.job_id) { const j = matchJob(q.job_ref); if (j) { po.job_id = j.id; notes.push(`Job: ${jobLabel(j.id)}, from "${cut(q.job_ref, 60)}" on the quote.`); } }
   if (!String(po.description || '').trim()) po.description = cut(q.description, 60);
   if (!String(po.instructions || '').trim() && cut(q.quote_no, 40)) po.instructions = `Per your quote ${cut(q.quote_no, 40)}${/^\d{4}-\d\d-\d\d$/.test(q.quote_date || '') ? ' dated ' + mdy(q.quote_date) : ''}.`;
