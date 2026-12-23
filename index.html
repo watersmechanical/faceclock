@@ -2706,7 +2706,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.52';
+const APP_VERSION = '2.53';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -3929,6 +3929,88 @@ async function vzCard() {
 
 /* ===================== employee import (CSV / Excel) ===================== */
 const XLSX_URL = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
+/* ---------- import past time from Foundation Field Log (Submitted Time report, Export To CSV) ---------- */
+const FL_NOTE = 'Imported from Field Log';
+const flWords = s => String(s || '').toLowerCase().replace(/&amp;/g, '&').replace(/[^a-z ]+/g, ' ').split(/\s+/).filter(t => t && !/^(jr|sr|ii|iii|iv)$/.test(t));
+// Field Log has "Steven J Toro"; the time clock may have "Steven Toro". Exact name first, then without middle initials, then first and last name.
+function flMatch(name, emps) {
+  const w = flWords(name); if (!w.length) return null;
+  const list = emps.map(e => ({ e, w: flWords(e.name) })).filter(x => x.w.length), key = a => a.join(' '), strip = a => a.filter((t, i) => !(t.length === 1 && i > 0)), ends = a => { const s = strip(a); return s[0] + ' ' + s[s.length - 1]; };
+  for (const same of [x => key(x.w) === key(w), x => key(strip(x.w)) === key(strip(w)), x => ends(x.w) === ends(w), x => x.w[0] === w[0] && strip(x.w).slice(1).some(t => strip(w).slice(1).includes(t))]) { const hit = list.filter(same); if (hit.length === 1) return hit[0].e; if (hit.length > 1) return null; }
+  return null;
+}
+function flParse(text) {
+  const rows = parseCSV(text); if (!rows.length) return null;
+  const H = rows[0].map(h => String(h).trim().toLowerCase()), c = { date: H.indexOf('date'), job: H.indexOf('job'), emp: H.indexOf('employee'), tin: H.indexOf('time in'), hrs: H.indexOf('hours'), earn: H.indexOf('earn code'), brk: H.indexOf('break') };
+  if (c.date < 0 || c.emp < 0 || c.hrs < 0) return null;
+  const tm = s => { const m = /^(\d{1,2}):(\d\d)\s*(am|pm)$/i.exec(String(s || '').trim()); return m ? (Number(m[1]) % 12 + (/pm/i.test(m[3]) ? 12 : 0)) * 60 + Number(m[2]) : null; }, out = [];
+  for (const r of rows.slice(1)) { const m = /^(\d\d)\/(\d\d)\/(\d{4})$/.exec(String(r[c.date] || '').trim()); if (!m) continue;
+    const job = String(c.job >= 0 ? r[c.job] || '' : '').replace(/&amp;/g, '&').trim();
+    out.push({ day: `${m[3]}-${m[1]}-${m[2]}`, name: String(r[c.emp] || '').trim(), job, jobCode: job.split(' - ')[0].trim(), tin: c.tin >= 0 ? tm(r[c.tin]) : null, hours: Number(r[c.hrs]) || 0, brk: c.brk >= 0 ? Number(r[c.brk]) || 0 : 0, earn: String(c.earn >= 0 ? r[c.earn] || '' : '').trim().toUpperCase() }); }
+  return out;
+}
+// One person, one day of Field Log lines -> clock in, break, clock out. Built so the time clock comes to the same hours Field Log paid.
+function flDayPunches(emp, day, lines, st) {
+  lines = lines.slice().sort((a, b) => (a.tin == null ? 1e9 : a.tin) - (b.tin == null ? 1e9 : b.tin));
+  const hrs = lines.reduce((a, l) => a + l.hours, 0), brks = lines.reduce((a, l) => a + l.brk, 0);
+  const extra = st.autoLunch && hrs * 60 > st.autoLunchAfterHours * 60 ? Math.max(0, st.autoLunchMinutes - Math.round(brks * 60)) : 0;   // so the time clock's own lunch rule takes nothing more off
+  const d0 = parseYmd(day), at = min => new Date(d0.getFullYear(), d0.getMonth(), d0.getDate(), 0, min).toISOString(), out = []; let cur = null;
+  lines.forEach((l, i) => {
+    let start = l.tin != null ? l.tin : cur != null ? cur : 7 * 60; if (cur != null && start < cur) start = cur;
+    const work = Math.round(l.hours * 60), brk = Math.round(l.brk * 60) + (i === lines.length - 1 ? extra : 0), end = start + work + brk, j = S.data.jobs.find(x => String(x.code).trim() === l.jobCode);
+    const base = { employee_id: emp.id, method: 'admin', job_id: j ? j.id : null, site_id: j && j.site_id ? j.site_id : null, note: FL_NOTE + (j || !l.job ? '' : ' (job ' + l.job.slice(0, 60) + ')') }, id = k => `fl-${emp.id}-${day}-${i}-${k}`;
+    out.push({ ...base, kind: 'in', ts: at(start), client_id: id('in') });
+    if (brk > 0) { const mid = start + Math.floor(work / 2); out.push({ ...base, kind: 'break_start', ts: at(mid), client_id: id('bs') }, { ...base, kind: 'break_end', ts: at(mid + brk), client_id: id('be') }); }
+    out.push({ ...base, kind: 'out', ts: at(end), client_id: id('out') }); cur = end;
+  });
+  return out;
+}
+function flImportDialog() {
+  const y = new Date().getFullYear();
+  const m = openModal(`${modalHead('Import past time from Field Log')}
+    <p class="small muted" style="margin-top:0">In Field Log open <b>Submitted Time</b>, set the dates, choose all jobs and employees, click <b>View Report</b> then <b>Export To CSV</b>. Choose that file here. Only people who are active in the time clock are brought in.</p>
+    <div class="row" style="align-items:flex-end"><div class="grow"><label>Field Log file (CSV)</label><input type="file" id="fl-file" accept=".csv,text/csv"></div>
+      <div><label>From</label><input type="date" id="fl-from" value="${y}-01-01"></div><div><label>To</label><input type="date" id="fl-to" value="${ymd(new Date())}"></div></div>
+    <div id="fl-out" class="small" style="margin-top:10px"></div><div class="err" id="fl-err"></div>
+    <div class="row" style="margin-top:12px;justify-content:flex-end"><button type="button" class="sec" data-close>Close</button><button type="button" id="fl-go" disabled>Import</button></div>`, { sticky: true });
+  const el = m.el, out = $('#fl-out', el), err = t => { $('#fl-err', el).textContent = t || ''; }; let plan = null, lines = null;
+  const read = async () => {
+    err(); plan = null; $('#fl-go', el).disabled = true; if (!lines) return; const from = $('#fl-from', el).value, to = $('#fl-to', el).value; if (!from || !to || to < from) return err('Check the From and To dates.');
+    out.innerHTML = 'Checking against the time clock…';
+    try {
+      const st = settings(), active = S.data.employees.filter(e => e.active), inRange = lines.filter(l => l.day >= from && l.day <= to);
+      const have = await fetchAll(() => db().from('punches').select('id,employee_id,ts,client_id').gte('ts', parseYmd(from).toISOString()).lt('ts', addDays(parseYmd(to), 2).toISOString()).order('ts').order('id'));
+      const lq = await db().from('punch_locks').select('starts,ends').is('unlocked_at', null); const locks = lq.error ? [] : lq.data;
+      const mine = new Set(), done = new Set(); for (const p of have) (String(p.client_id || '').startsWith('fl-') ? done : mine).add(p.employee_id + '|' + ymd(new Date(p.ts)));
+      const locked = day => { const t = parseYmd(day).getTime() + 12 * 3600e3; return locks.some(k => t >= new Date(k.starts).getTime() && t < new Date(k.ends).getTime()); };
+      const people = new Map(), tally = { off: 0, zero: 0, clock: 0, done: 0, locked: 0 }, days = new Map();
+      for (const l of inRange) {
+        let p = people.get(l.name); if (!p) people.set(l.name, p = { name: l.name, emp: flMatch(l.name, active), known: !!flMatch(l.name, S.data.employees), lines: 0, hours: 0, days: 0 });
+        if (!p.emp) { p.lines++; p.hours += l.hours; continue; }
+        if (l.earn && l.earn !== 'REG' && l.earn !== 'OT') { tally.off++; continue; } if (!(l.hours > 0)) { tally.zero++; continue; }
+        const k = p.emp.id + '|' + l.day; if (done.has(k)) { tally.done++; continue; } if (mine.has(k)) { tally.clock++; continue; } if (locked(l.day)) { tally.locked++; continue; }
+        p.lines++; p.hours += l.hours; if (!days.has(k)) { days.set(k, { emp: p.emp, day: l.day, lines: [] }); p.days++; } days.get(k).lines.push(l);
+      }
+      const rows = [...people.values()].sort((a, b) => a.name.localeCompare(b.name)), punches = []; for (const d of days.values()) punches.push(...flDayPunches(d.emp, d.day, d.lines, st));
+      const noJob = new Set(); for (const d of days.values()) for (const l of d.lines) if (l.jobCode && !S.data.jobs.some(j => String(j.code).trim() === l.jobCode)) noJob.add(l.job);
+      plan = { punches, days: days.size };
+      out.innerHTML = `<p><b>${days.size}</b> days of time for <b>${rows.filter(p => p.emp && p.days).length}</b> people are ready to import (${(rows.filter(p => p.emp).reduce((a, p) => a + p.hours, 0)).toFixed(2)} hours), ${esc(parseYmd(from).toLocaleDateString())} to ${esc(parseYmd(to).toLocaleDateString())}.</p>
+        <div class="tablewrap" style="max-height:260px;overflow:auto"><table><tr><th>Field Log name</th><th>Time clock employee</th><th class="num">Days</th><th class="num">Hours</th></tr>
+        ${rows.map(p => `<tr class="${p.emp ? '' : 'muted'}"><td>${esc(p.name)}</td><td>${p.emp ? esc(p.emp.name) : p.known ? 'Not active, left out' : 'Not in the time clock, left out'}</td><td class="num">${p.emp ? p.days : ''}</td><td class="num">${p.hours.toFixed(2)}</td></tr>`).join('')}</table></div>
+        <p class="muted">Left out: ${[tally.done && `${tally.done} lines already imported`, tally.clock && `${tally.clock} lines on days the person already has time clock punches`, tally.off && `${tally.off} sick or vacation lines (add those under Time off)`, tally.locked && `${tally.locked} lines in approved, locked weeks`, tally.zero && `${tally.zero} lines with no hours`].filter(Boolean).join('; ') || 'nothing else'}.
+        ${noJob.size ? `<br><span class="err">These jobs are not in the time clock, so their time comes in with no job: ${esc([...noJob].join(', '))}. Add them under Jobs first if you want them tied to the job.</span>` : ''}
+        <br>Imported time is marked "${FL_NOTE}" and is left out of the Foundation timecard file.</p>`;
+      $('#fl-go', el).disabled = !punches.length; $('#fl-go', el).textContent = punches.length ? `Import ${days.size} days` : 'Import';
+    } catch (e) { out.innerHTML = ''; err(errMsg(e)); }
+  };
+  $('#fl-file', el).onchange = async ev => { const f = ev.target.files[0]; lines = null; if (!f) return; const parsed = flParse(await f.text()); if (!parsed || !parsed.length) { out.innerHTML = ''; return err('That is not a Field Log Submitted Time export. It needs Date, Employee and Hours columns.'); } lines = parsed; read(); };
+  $('#fl-from', el).onchange = read; $('#fl-to', el).onchange = read;
+  $('#fl-go', el).onclick = async () => { if (!plan || !plan.punches.length) return; const btn = $('#fl-go', el); btn.disabled = true; err(); let n = 0;
+    try { for (let i = 0; i < plan.punches.length; i += 400) { btn.textContent = `Importing… ${Math.round(i / plan.punches.length * 100)}%`; const r = await db().from('punches').upsert(plan.punches.slice(i, i + 400), { onConflict: 'client_id', ignoreDuplicates: true }); if (r.error) throw r.error; n = Math.min(plan.punches.length, i + 400); }
+      toast(`Imported ${plan.days} days of time from Field Log`, 'ok', 6000); lines = lines; await read(); btn.textContent = 'Done';
+    } catch (e) { err(`Stopped part way (${n} of ${plan.punches.length} punches in): ${errMsg(e)}. It is safe to click Import again.`); btn.disabled = false; btn.textContent = 'Import the rest'; }
+  };
+}
 function parseCSV(text) {
   const rows = []; let row = [], f = '', q = false;
   text = text.replace(/^﻿/, '');
@@ -4857,6 +4939,7 @@ async function exportFoundation(ts) {
   for (const t of ts) {
     for (const s of t.shifts) {
       if (ymd(s.in) < A.from || ymd(s.in) > A.to || !s.workMin) continue;
+      if ((s.punches || []).some(p => String(p.note || '').startsWith(FL_NOTE))) continue;   // already paid through Field Log
       if (!t.emp.emp_code) noCode.add(t.emp.name);
       const reg = s.regMin || 0, ot = s.otMin || 0;
       const j = S.data.jobs.find(x => x.id === s.job);
@@ -6156,10 +6239,10 @@ function tabSettings() {
     <div id="vz-box" class="muted">Loading…</div></div>
 
     <div class="card" style="margin-top:14px"><h2>Data</h2>
-    <div class="row"><button type="button" class="sec" id="s-backup">Download full backup (JSON)</button><button type="button" class="sec" id="s-purge">Delete old photos now</button><button type="button" class="sec" id="s-sql">Copy database setup script</button></div>
+    <div class="row"><button type="button" class="sec" id="s-backup">Download full backup (JSON)</button><button type="button" class="sec" id="s-fl">Import past time from Field Log…</button><button type="button" class="sec" id="s-purge">Delete old photos now</button><button type="button" class="sec" id="s-sql">Copy database setup script</button></div>
     <p class="muted small">All data lives in your Supabase database. Supabase also keeps daily backups on paid plans. FaceClock ${APP_VERSION}.</p></div>`;
   $('#s-copy').onclick = () => copyText(setupLink());
-  alertsCard(); vzCard();
+  alertsCard(); vzCard(); $('#s-fl').onclick = flImportDialog;
   $('#s-consent-std').onclick = () => { $('#s-consent').value = DEFAULT_CONSENT; };
   $('#s-sql').onclick = () => copyText($('#setup-sql').textContent.trim());
   $('#s-purge').onclick = async () => { const r = await db().rpc('purge_old_photos', { p_days: settings().photoDays }); if (r.error) return toast(errMsg(r.error), 'bad'); toast(`Removed ${r.data} old photo(s)`, 'ok'); };
