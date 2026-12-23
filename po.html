@@ -35,6 +35,7 @@
   tr.click { cursor:pointer; } tr.click:hover { background:#f8fafc; }
   .tablewrap { overflow-x:auto; }
   .pill { display:inline-block; padding:1px 9px; border-radius:99px; font-size:12px; font-weight:600; background:#e2e8f0; color:#334155; white-space:nowrap; }
+  .ai { border:1px solid #bfdbfe; background:#eff6ff; border-radius:8px; padding:10px 12px; margin:10px 0 2px; } .ai.w { border-color:#fcd34d; background:#fffbeb; } .ai ul { margin:6px 0; padding-left:20px; } .ai ul.aw { color:#92400e; font-weight:600; }
   .pill.ok { background:#dcfce7; color:var(--ok); } .pill.warn { background:#fef3c7; color:var(--warn); } .pill.bad { background:#fee2e2; color:var(--bad); } .pill.blue { background:#dbeafe; color:#1d4ed8; }
   .tabs { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; }
   .tabs button { background:#e2e8f0; color:var(--ink); } .tabs button.on { background:var(--brand); color:#fff; }
@@ -101,7 +102,7 @@ function must(r) { if (r.error) throw r.error; return r.data; }
 const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001 };
 const A = { tab: 'pos', f: { q: '', status: '', job: '' } };
 const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 9, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
-  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glExport: false, printPrefix: 'WM', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
+  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
 const S = () => ({ ...DEF, ...(D.set || {}) });
 async function loadAll() {
   const [v, j, p, c, l, s, fl] = await Promise.all([
@@ -110,6 +111,7 @@ async function loadAll() {
     sb.from('po_lines').select('*').order('line_no'), sb.from('po_settings').select('*').eq('id', 1).maybeSingle(), sb.from('po_files').select('*').order('uploaded_at')]);
   D.files = must(fl); D.vendors = must(v); D.jobs = must(j); D.pos = must(p); D.changes = must(c); D.lines = must(l);
   const st = must(s) || {}; D.set = st.data || {}; D.nextNo = st.next_no || 1001;
+  const ai = await sb.rpc('po_ai_status'); D.ai = (!ai.error && ai.data) || {};
 }
 const vendor = id => D.vendors.find(x => x.id === id) || {};
 const job = id => D.jobs.find(x => x.id === id) || {};
@@ -230,7 +232,9 @@ function viewEdit() {
   const t = isNew ? null : totals(po);
   $('#view').innerHTML = `<div class="card">
     <div class="row" style="align-items:center"><button type="button" class="sec sm" id="back">← All POs</button><h1 style="margin:0">${po.kind === 'sub' ? 'Subcontract' : 'Purchase order'} ${isNew ? '(new)' : esc(po.po_no)}</h1>${isNew ? '' : pill(po)}<span class="grow"></span>
+      ${locked ? '' : '<button type="button" class="sm" id="ai-read" title="Reads a quote (PDF, scan or photo) and fills in this PO for you to check">Fill in from a quote</button><input type="file" id="ai-file" accept="application/pdf,image/*,.pdf" hidden>'}
       ${isNew ? '' : '<button type="button" class="sec sm" id="print">Print / PDF</button>'}</div>
+    <div id="ai-box">${locked ? '' : aiBanner(E)}</div>
     ${po.exported_at ? '<p class="small muted" style="margin:8px 0 0">This PO has been sent to Foundation, so it can\'t be edited here. Use a change order to change it.</p>' : locked ? `<p class="small muted" style="margin:8px 0 0">This PO is ${STATUS[po.status][0].toLowerCase()}. Reopen it as a draft to edit it.</p>` : ''}
     <div class="grid">
       <div><label>Vendor</label><select id="e-vendor" ${locked ? 'disabled' : ''}><option value="">— Choose vendor —</option>${D.vendors.filter(v => v.active || v.id === po.vendor_id).map(v => `<option value="${v.id}" ${po.vendor_id === v.id ? 'selected' : ''}>${esc(v.name)} (${esc(v.vendor_no)})</option>`).join('')}</select></div>
@@ -275,6 +279,26 @@ function viewEdit() {
   $('#e-vendor').onchange = () => { read(); const v = vendor(po.vendor_id); vendorDefaults(E.lines, v); if (v.terms && (!po.terms || po.terms === S().terms)) po.terms = v.terms; render(); };
   $('#back').onclick = () => { A.edit = null; render(); };
   const err = t => { $('#e-err').textContent = t || ''; };
+  if ($('#ai-read')) {
+    $('#ai-read').onclick = () => { if (!D.ai.has_key) return toast('The quote reader is not set up yet. Add the Claude API key on the Settings tab.', 'bad', 6000); $('#ai-file').value = ''; $('#ai-file').click(); };
+    $('#ai-file').onchange = async ev => {
+      const f = ev.target.files[0]; if (!f) return; ev.target.value = ''; read();
+      if (cleanLines(E.lines).length && !await confirmBox('Replace the items?', 'The items already on this PO will be replaced with what is read from the quote.', 'Replace')) return;
+      const box = $('#ai-box'), btn = $('#ai-read'), say = t => { box.innerHTML = `<div class="ai"><b>Reading ${esc(f.name)}…</b> <span class="muted">${esc(t)}</span></div>`; };
+      btn.disabled = true; E.reading = true; say('This usually takes 10 to 40 seconds. Keep this page open.');
+      try {
+        const q = await askClaude(f, sec => { if (A.edit === E && $('#ai-box')) say(`${sec} seconds so far. Keep this page open.`); });
+        if (A.edit !== E) return;
+        if (q.readable === false) throw new Error('That does not look like a quote: ' + String(q.problem || 'it could not be read').slice(0, 200));
+        if ($('#e-vendor')) read();
+        applyQuote(E, q, f.name); E.pending = (E.pending || []).filter(x => x.name !== f.name).concat([f]);
+        E.reading = false; D.ai.month = (D.ai.month || 0) + 1; render(); toast('Filled in from the quote. Check it over.', 'ok', 4000);
+      } catch (x) { E.reading = false; if (A.edit !== E) return; if ($('#ai-read')) $('#ai-read').disabled = false; if ($('#ai-box')) $('#ai-box').innerHTML = `<div class="ai w"><b>The quote was not read.</b> ${esc(errMsg(x))}</div>`; }
+    };
+    if ($('#ai-x')) $('#ai-x').onclick = () => { read(); E.ai = null; render(); };
+    if ($('#ai-addv')) $('#ai-addv').onclick = () => { read(); vendorForm(null, E.ai.vendor, id => { if (A.edit !== E) return; po.vendor_id = id; const v = vendor(id); vendorDefaults(E.lines, v); if (v.terms && (!po.terms || po.terms === S().terms)) po.terms = v.terms;
+      if (E.ai) { E.ai.vendor = null; E.ai.warn = E.ai.warn.filter(w => !/vendor/i.test(w)); E.ai.notes.unshift(`Vendor: ${v.name} (${v.vendor_no}), added from the quote.`); } render(); }); };
+  }
   const save = async issue => {
     read(); err();
     if (!po.vendor_id) return err('Choose the vendor.');
@@ -294,7 +318,9 @@ function viewEdit() {
       if (!id) { row.po_no = must(await sb.rpc('po_next_no')); row.status = 'draft'; id = must(await sb.from('pos').insert(row).select('id').single()).id; if (issue) row.status = 'issued'; }
       must(await sb.rpc('po_save_lines', { p_po: id, p_co: 0, p_lines: lines }));
       delete row.po_no; must(await sb.from('pos').update(row).eq('id', id));
-      await loadAll(); toast(issue ? 'PO issued' : 'Saved', 'ok'); openPo(id);
+      let lost = '';
+      for (const f of E.pending || []) { try { await uploadDoc(id, 0, f); } catch (x) { lost = f.name; } }
+      await loadAll(); toast(lost ? `Saved, but ${lost} could not be attached. Attach it under Documents.` : issue ? 'PO issued' : 'Saved', lost ? 'bad' : 'ok', lost ? 7000 : 0); openPo(id);
     } catch (e) { err(errMsg(e)); }
   };
   const setStatus = async (st, msg) => { try { must(await sb.from('pos').update({ status: st }).eq('id', po.id)); await loadAll(); toast(msg, 'ok'); openPo(po.id); } catch (e) { err(errMsg(e)); } };
@@ -386,12 +412,7 @@ function wireDocs(po, coNo) {
     try {
       for (const f of files) {
         $('#doc-add').textContent = `Uploading ${done + 1} of ${files.length}…`;
-        const safe = f.name.replace(/[^\w.\- ]+/g, '_').slice(-120);
-        const path = `${po.id}/${coNo}/${(crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random().toString(36).slice(2))}-${safe}`;
-        const up = await sb.storage.from(BUCKET).upload(path, f, { contentType: f.type || 'application/octet-stream', upsert: false });
-        if (up.error) throw up.error;
-        const ins = await sb.from('po_files').insert({ po_id: po.id, co_no: coNo, name: f.name.slice(0, 200), path, size: f.size, mime: f.type || null });
-        if (ins.error) { await sb.storage.from(BUCKET).remove([path]); throw ins.error; }
+        await uploadDoc(po.id, coNo, f);
         done++;
       }
       toast(`${done} file${done === 1 ? '' : 's'} attached`, 'ok');
@@ -408,21 +429,153 @@ function wireDocs(po, coNo) {
     await loadAll(); openPo(po.id, coNo || undefined); toast('Removed', 'ok'); });
 }
 
+/* ---------- quote reader: Claude reads an uploaded quote and fills in the PO for the office to check ---------- */
+const AI_MAX = 6 * 1024 * 1024;
+const AI_PROMPT = `You are reading a document a vendor or subcontractor sent to Waters Mechanical, Inc., a mechanical/HVAC contractor (the buyer). It is usually a quote, proposal, order confirmation or invoice. Pull out what is needed to write a purchase order.
+
+Reply with ONE JSON object and nothing else (no code fences, no comments), in exactly this shape:
+{"readable":true,"problem":null,"doc_type":"quote","vendor":{"name":null,"address":null,"city":null,"state":null,"zip":null,"phone":null,"email":null,"contact":null},"quote_no":null,"quote_date":null,"job_ref":null,"terms":null,"description":null,"lines":[{"item_no":null,"description":"","qty":1,"um":"EA","unit_cost":0,"amount":0,"is_freight":false}],"subtotal":null,"tax":null,"total":null,"notes":null}
+
+Rules:
+- The vendor is the company that issued the document. It is never Waters Mechanical.
+- Copy what the document says. If something is not on the document use null. Never guess or work out a value that is not printed, except: if a line shows an amount but no unit price, set unit_cost to amount divided by qty.
+- Numbers are plain numbers: no $ signs, no commas. Dates are YYYY-MM-DD.
+- lines: one entry for each priced line, in the order shown. Keep the vendor's wording for the description but keep it under 120 characters. um is the unit as printed (EA, FT, LF, LB, LS and so on); use LS with qty 1 for a lump sum. If the document only gives one lump-sum price, return one line for it.
+- Freight, shipping, delivery or handling charges are their own line with is_freight true.
+- Do not put subtotal, sales tax or the total in lines. Put them in subtotal, tax and total.
+- Leave out lines the vendor marked as optional, alternate or not included, and mention them in notes.
+- job_ref: any job name, job number or project the vendor wrote on it. terms: payment terms as printed.
+- description: up to 60 characters saying what is being bought, for example "Spiral duct and fittings, level 2".
+- notes: one or two short sentences on lead time, how long the price is good for, exclusions or anything the buyer should check. null if nothing.
+- If the document is not a quote, proposal, order or invoice, or you cannot read it, set readable to false and say why in problem.`;
+
+const digits = s => String(s || '').replace(/\D/g, '');
+const vnorm = s => String(s || '').toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9 ]+/g, ' ').replace(/\b(inc|incorporated|llc|co|corp|corporation|company|ltd|the|of|and)\b/g, ' ').replace(/\s+/g, ' ').trim();
+// Finds the one vendor on our list that the quote is from. Returns null when there is none or it is not clear which.
+function matchVendor(qv) {
+  const n = vnorm(qv && qv.name); if (!n) return null;
+  const one = list => { const act = list.filter(v => v.active); return list.length === 1 ? list[0] : act.length === 1 ? act[0] : null; };
+  let hit = one(D.vendors.filter(v => vnorm(v.name) === n)); if (hit) return hit;
+  const ph = digits(qv.phone).slice(-10);
+  if (ph.length === 10) { hit = one(D.vendors.filter(v => digits(v.phone).slice(-10) === ph)); if (hit) return hit; }
+  hit = one(D.vendors.filter(v => { const a = vnorm(v.name); return a.length >= 4 && n.length >= 4 && (a.startsWith(n + ' ') || n.startsWith(a + ' ')); })); if (hit) return hit;
+  const tk = new Set(n.split(' ')); let best = null, bs = 0, tie = false;
+  for (const v of D.vendors) { const b = new Set(vnorm(v.name).split(' ').filter(Boolean)); if (!b.size) continue; let same = 0; for (const x of b) if (tk.has(x)) same++;
+    const sc = same / (tk.size + b.size - same); if (sc > bs) { bs = sc; best = v; tie = false; } else if (sc === bs && sc > 0) tie = true; }
+  return bs >= 0.6 && !tie ? best : null;
+}
+function matchJob(ref) {
+  const t = String(ref || '').toLowerCase(); if (!t.trim()) return null;
+  const hit = D.jobs.filter(j => j.active).filter(j => (j.code && new RegExp('(^|[^a-z0-9])' + String(j.code).toLowerCase().replace(/[^a-z0-9]/g, '\\$&') + '([^a-z0-9]|$)').test(t)) || (j.name && j.name.trim().length >= 4 && t.includes(j.name.trim().toLowerCase())));
+  return hit.length === 1 ? hit[0] : null;
+}
+const b64 = blob => new Promise((ok, no) => { const fr = new FileReader(); fr.onload = () => ok(String(fr.result).split(',')[1] || ''); fr.onerror = () => no(new Error('Could not open that file.')); fr.readAsDataURL(blob); });
+async function fileForAi(f) {
+  if (f.type === 'application/pdf' || /\.pdf$/i.test(f.name)) {
+    if (f.size > AI_MAX) throw new Error('That PDF is over 6 MB, which is too big to read. You can still attach it to the PO after saving.');
+    return { media: 'application/pdf', data: await b64(f) };
+  }
+  if (!/^image\//.test(f.type) && !/\.(jpe?g|png|webp|gif|heic|heif)$/i.test(f.name)) throw new Error('Only PDFs and pictures can be read. Other files can be attached after saving.');
+  // Phone photos are far bigger than needed, so shrink them first
+  const url = URL.createObjectURL(f);
+  try {
+    const img = await new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => no(new Error('This device cannot open that kind of picture. Save it as a JPG or PDF and try again.')); i.src = url; });
+    const k = Math.min(1, 2200 / Math.max(img.naturalWidth, img.naturalHeight)), c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(img.naturalWidth * k)); c.height = Math.max(1, Math.round(img.naturalHeight * k));
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(img, 0, 0, c.width, c.height);
+    const blob = await new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.86)); if (!blob) throw new Error('Could not prepare that picture.');
+    return { media: 'image/jpeg', data: await b64(blob) };
+  } finally { URL.revokeObjectURL(url); }
+}
+async function askClaude(f, onTick) {
+  const doc = await fileForAi(f);
+  const id = must(await sb.rpc('po_read_start', { p_name: f.name, p_media: doc.media, p_data: doc.data, p_prompt: AI_PROMPT, p_model: S().aiModel }));
+  const t0 = Date.now();
+  for (;;) {
+    await new Promise(r => setTimeout(r, AI_WAIT));
+    const r = must(await sb.rpc('po_read_result', { p_id: id }));
+    if (r.status === 'done') {
+      const m = String(r.text || '').match(/\{[\s\S]*\}/); let q = null;
+      try { q = m && JSON.parse(m[0]); } catch (e) { q = null; }
+      if (!q || typeof q !== 'object') throw new Error(r.stop === 'max_tokens' ? 'That document is too long to read in one go. Enter it by hand, or split it.' : 'The reader gave an answer that could not be used. Try again.');
+      return q;
+    }
+    if (r.status === 'error') throw new Error(r.message || 'The document could not be read.');
+    if (Date.now() - t0 > 200000) throw new Error('Reading took too long. Try again.');
+    if (onTick) onTick(Math.round((Date.now() - t0) / 1000));
+  }
+}
+let AI_WAIT = 2000;
+// Puts what was read into the PO being edited. Nothing is saved; the office checks it and saves.
+function applyQuote(E, q, fileName) {
+  const po = E.po, notes = [], warn = [], qn = v => (v == null || v === '' || !isFinite(Number(v)) ? null : Number(v)), cut = (s, n) => String(s == null ? '' : s).replace(/\s+/g, ' ').trim().slice(0, n);
+  const qv = q.vendor || {}, v = matchVendor(qv);
+  if (v) { po.vendor_id = v.id; notes.push(`Vendor: ${v.name} (${v.vendor_no}), matched from "${cut(qv.name, 80)}".`); if (v.terms && (!po.terms || po.terms === S().terms)) po.terms = v.terms; }
+  else { po.vendor_id = ''; warn.push(cut(qv.name, 80) ? `The quote is from "${cut(qv.name, 80)}", which was not found in your vendor list. Choose the vendor, or add them.` : 'The vendor name could not be read. Choose the vendor.'); }
+  if (!po.job_id) { const j = matchJob(q.job_ref); if (j) { po.job_id = j.id; notes.push(`Job: ${jobLabel(j.id)}, from "${cut(q.job_ref, 60)}" on the quote.`); } }
+  if (!String(po.description || '').trim()) po.description = cut(q.description, 60);
+  if (!String(po.instructions || '').trim() && cut(q.quote_no, 40)) po.instructions = `Per your quote ${cut(q.quote_no, 40)}${/^\d{4}-\d\d-\d\d$/.test(q.quote_date || '') ? ' dated ' + mdy(q.quote_date) : ''}.`;
+  if (!String(po.terms || '').trim() && cut(q.terms, 40)) po.terms = cut(q.terms, 40);
+  const tax = qn(q.tax) || 0, lines = [];
+  (Array.isArray(q.lines) ? q.lines : []).forEach((l, i) => {
+    const d = cut(l && l.description, 200); if (!d) return;
+    let qty = qn(l.qty); if (qty == null || qty === 0) qty = 1;
+    const amt = qn(l.amount); let uc = qn(l.unit_cost); if (uc == null) uc = amt != null ? r2(amt / qty * 10000) / 10000 : 0;
+    const mine = r2(qty * uc);
+    if (amt != null && Math.abs(mine - amt) > 0.02) warn.push(`Line ${lines.length + 1}: the quote shows ${money(amt)}, but quantity × unit cost comes to ${money(mine)}.`);
+    lines.push({ item_no: cut(l.item_no, 30), description: d, qty, um: cut(l.um, 6).toUpperCase() || 'EA', unit_cost: uc, amount: mine, taxable: tax > 0 && !l.is_freight, gl_account: '', cost_code: '', cost_class: '' });
+  });
+  if (lines.length) { vendorDefaults(lines, vendor(po.vendor_id)); E.lines = lines; } else warn.push('No priced lines could be read. Enter the items by hand.');
+  const sub = r2(lines.reduce((a, l) => a + l.amount, 0)), base = r2(lines.filter(l => l.taxable).reduce((a, l) => a + l.amount, 0));
+  if (tax > 0 && base > 0) { const pct = Math.round(tax / base * 10000) / 100; if (pct > 0 && pct <= 15) { po.tax_pct = Math.abs(pct - Math.round(pct * 4) / 4) < 0.03 ? Math.round(pct * 4) / 4 : pct; } }
+  const mineTax = r2(base * Number(po.tax_pct || 0) / 100), total = qn(q.total);
+  if (lines.length) {
+    const mine = r2(sub + mineTax);
+    if (total == null) notes.push(`No total was found on the quote to check against. These lines come to ${money(mine)}.`);
+    else if (Math.abs(mine - total) <= 0.05) notes.push(`The lines add up to the quote total, ${money(total)}${mineTax ? ', including ' + money(mineTax) + ' sales tax' : ''}.`);
+    else warn.push(`The quote total is ${money(total)}, but these lines${mineTax ? ' with tax' : ''} come to ${money(mine)}. Check the lines${tax ? ' and the tax' : ''}.`);
+    if (!tax) notes.push('No sales tax was shown on the quote, so no line is marked taxable.');
+  }
+  if (cut(q.notes, 300)) notes.push('From the quote: ' + cut(q.notes, 300));
+  E.ai = { file: fileName, notes, warn, vendor: v ? null : { name: cut(qv.name, 120), address1: cut(qv.address, 120), city: cut(qv.city, 60), state: cut(qv.state, 2).toUpperCase(), zip: cut(qv.zip, 10), phone: cut(qv.phone, 30), email: cut(qv.email, 120), contact: cut(qv.contact, 80) } };
+}
+function aiBanner(E) {
+  const a = E.ai; if (!a) return '';
+  return `<div class="ai ${a.warn.length ? 'w' : ''}"><div class="row" style="align-items:center"><b class="grow">Filled in from ${esc(a.file)}. Check every field before you save.</b><button type="button" class="ghost sm" id="ai-x">Hide</button></div>
+    ${a.warn.length ? `<ul class="aw">${a.warn.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}${a.notes.length ? `<ul>${a.notes.map(x => `<li>${esc(x)}</li>`).join('')}</ul>` : ''}
+    <div class="small muted">${esc(a.file)} will be attached to the PO when you save.${a.vendor && a.vendor.name ? ' <button type="button" class="sec sm" id="ai-addv">Add this vendor</button>' : ''}</div></div>`;
+}
+async function uploadDoc(poId, coNo, f) {
+  const safe = f.name.replace(/[^\w.\- ]+/g, '_').slice(-120);
+  const path = `${poId}/${coNo}/${(crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random().toString(36).slice(2))}-${safe}`;
+  const up = await sb.storage.from(BUCKET).upload(path, f, { contentType: f.type || 'application/octet-stream', upsert: false });
+  if (up.error) throw up.error;
+  const ins = await sb.from('po_files').insert({ po_id: poId, co_no: coNo, name: f.name.slice(0, 200), path, size: f.size, mime: f.type || null });
+  if (ins.error) { await sb.storage.from(BUCKET).remove([path]); throw ins.error; }
+}
+
 /* ---------- print ---------- */
-function printDoc(poId, coNo) {
+// The logo is read once and written into the printed page itself, so it is always there before the print box opens
+let LOGO = null;
+function logoData() {
+  if (!LOGO) LOGO = fetch('wm-logo.png').then(r => r.ok ? r.blob() : Promise.reject()).then(b => new Promise((ok, no) => { const fr = new FileReader(); fr.onload = () => ok(fr.result); fr.onerror = no; fr.readAsDataURL(b); })).catch(() => { LOGO = null; return ''; });
+  return LOGO;
+}
+async function printDoc(poId, coNo) {
   const po = D.pos.find(p => p.id === poId), v = vendor(po.vendor_id), s = S(), co = coNo ? D.changes.find(c => c.po_id === poId && c.co_no === coNo) : null;
   const lines = linesOf(poId, coNo), sub = sum(lines), tax = coNo ? 0 : r2(sum(lines.filter(l => l.taxable)) * Number(po.tax_pct || 0) / 100);
   const t = totals(po), before = co ? r2(t.orig + t.cos.filter(c => c.status === 'approved' && c.co_no < coNo).reduce((a, c) => a + sum(linesOf(poId, c.co_no)), 0)) : 0;
   const nl = x => esc(x || '').replace(/\n/g, '<br>');
   const title = co ? `CHANGE ORDER ${coNo}` : po.kind === 'sub' ? 'SUBCONTRACT' : 'PURCHASE ORDER';
   const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000);
+  const logo = s.printLogo ? await logoData() : '';
   w.document.write(`<!DOCTYPE html><html><head><title>${esc(title)} ${esc(S().printPrefix + po.po_no)}</title><style>
     body{font-family:Arial,Helvetica,sans-serif;font-size:12.5px;color:#000;margin:28px}h1{font-size:22px;margin:0;color:#1A4780}table{border-collapse:collapse;width:100%}
     .top td{vertical-align:top;border:0;padding:0}.box{border:1px solid #999;padding:8px 10px;min-height:86px}.lbl{font-size:10px;text-transform:uppercase;color:#555;letter-spacing:.04em;margin-bottom:3px}
     .items th{background:#1A4780;color:#fff;text-align:left;padding:5px 6px;font-size:11px}.items td{border-bottom:1px solid #ccc;padding:5px 6px;vertical-align:top}.r{text-align:right}
     .tot td{padding:3px 6px;border:0}.sig{margin-top:44px}.void{color:#b91c1c;font-size:28px;font-weight:bold;border:3px solid #b91c1c;display:inline-block;padding:2px 14px;transform:rotate(-6deg)}
     @media print{body{margin:10mm}}</style></head><body>
-    <table class="top"><tr><td style="width:55%"><div style="font-size:18px;font-weight:bold;color:#1A4780">${nl(s.company.split('\n')[0])}</div><div>${nl(s.company.split('\n').slice(1).join('\n'))}</div></td>
+    <table class="top"><tr><td style="width:55%">${logo ? `<img src="${logo}" alt="" style="height:64px;display:block;margin-bottom:6px">` : ''}<div style="${logo ? 'font-weight:bold' : 'font-size:18px;font-weight:bold;color:#1A4780'}">${nl(s.company.split('\n')[0])}</div><div>${nl(s.company.split('\n').slice(1).join('\n'))}</div></td>
       <td class="r"><h1>${esc(title)}</h1><div style="font-size:16px;margin-top:4px"><b>${co ? 'To ' + (po.kind === 'sub' ? 'subcontract' : 'PO') + ' no. ' : 'No. '}${esc(S().printPrefix + po.po_no)}</b></div><div>Date: ${mdy(co ? co.co_date : po.po_date)}</div>${!co && po.delivery_date ? `<div>Needed by: ${mdy(po.delivery_date)}</div>` : ''}
         ${(co ? co.status : po.status) === 'void' ? '<div class="void">VOID</div>' : (co ? co.status === 'pending' : po.status === 'draft') ? '<div style="color:#b45309;font-weight:bold">DRAFT, NOT ISSUED</div>' : ''}</td></tr></table>
     <table class="top" style="margin-top:14px"><tr><td style="width:49%"><div class="box"><div class="lbl">Vendor</div><b>${esc(v.name || '')}</b><br>${nl([v.address1, v.address2, [v.city, v.state].filter(Boolean).join(', ') + (v.zip ? ' ' + v.zip : '')].filter(x => x && x.trim()).join('\n'))}${v.contact ? '<br>Attn: ' + esc(v.contact) : ''}${v.phone ? '<br>' + esc(v.phone) : ''}</div></td>
@@ -435,7 +588,7 @@ function printDoc(poId, coNo) {
       : `<tr><td>Subtotal</td><td class="r">${money(sub)}</td></tr>${tax ? `<tr><td>Sales tax (${Number(po.tax_pct)}%)</td><td class="r">${money(tax)}</td></tr>` : ''}<tr><td><b>Total</b></td><td class="r"><b>${money(sub + tax)}</b></td></tr>${po.kind === 'sub' && Number(po.retainage_pct) ? `<tr><td>Retainage</td><td class="r">${Number(po.retainage_pct)}%</td></tr>` : ''}`}</table>
     ${!co && po.instructions ? `<p><b>Instructions:</b><br>${nl(po.instructions)}</p>` : ''}${s.notes ? `<p style="font-size:11.5px;color:#333">${nl(s.notes)}</p>` : ''}
     <table class="top sig"><tr><td style="width:48%">Authorized by: ______________________________<br><span style="font-size:11px">${nl(s.company.split('\n')[0])}</span></td><td style="width:4%"></td><td style="width:48%">${co || po.kind === 'sub' ? 'Accepted by: ______________________________<br><span style="font-size:11px">' + esc(v.name || '') + '</span>' : ''}</td></tr></table>
-    <script>setTimeout(function(){print()},300)<\/script></body></html>`);
+    <script>setTimeout(function(){print()},350)<\/script></body></html>`);
   w.document.close();
 }
 
@@ -448,14 +601,15 @@ function viewVendors() {
     $$('[data-v]').forEach(tr => tr.onclick = () => vendorForm(D.vendors.find(v => v.id === tr.dataset.v))); };
   $('#v-q').oninput = draw; $('#v-add').onclick = () => vendorForm(null); $('#v-imp').onclick = vendorImport; draw();
 }
-function vendorForm(v) {
+function vendorForm(v, pre, onSaved) {
+  const p0 = v || pre || null;
   const f = (id, label, val, extra) => `<div><label>${label}</label><input id="${id}" value="${esc(val || '')}" ${extra || ''}></div>`;
-  const m = modal(`<h2>${v ? 'Edit vendor' : 'Add vendor'}</h2><div class="grid">${f('vf-no', 'Vendor no (same as Foundation)', v && v.vendor_no, 'maxlength="30"')}${f('vf-name', 'Name', v && v.name)}</div>
-    ${f('vf-a1', 'Address', v && v.address1)}${f('vf-a2', 'Address line 2', v && v.address2)}
-    <div class="grid">${f('vf-city', 'City', v && v.city)}${f('vf-st', 'State', v && v.state, 'maxlength="2"')}${f('vf-zip', 'Zip', v && v.zip)}</div>
-    <div class="grid">${f('vf-con', 'Contact', v && v.contact)}${f('vf-ph', 'Phone', v && v.phone)}${f('vf-em', 'Email', v && v.email, 'type="email"')}</div>
-    ${f('vf-terms', 'Usual terms', v && v.terms)}
-    <h3>Filled in on this vendor's POs</h3><div class="grid">${f('vf-gl', 'Default G/L account', v && v.gl_account)}${f('vf-cc', 'Default cost code', v && v.cost_code)}${f('vf-cl', 'Default cost class', v && v.cost_class)}</div>
+  const m = modal(`<h2>${v ? 'Edit vendor' : 'Add vendor'}</h2>${pre ? '<p class="small muted">Read from the quote. Check it, and type the vendor number from Foundation.</p>' : ''}<div class="grid">${f('vf-no', 'Vendor no (same as Foundation)', p0 && p0.vendor_no, 'maxlength="30"')}${f('vf-name', 'Name', p0 && p0.name)}</div>
+    ${f('vf-a1', 'Address', p0 && p0.address1)}${f('vf-a2', 'Address line 2', p0 && p0.address2)}
+    <div class="grid">${f('vf-city', 'City', p0 && p0.city)}${f('vf-st', 'State', p0 && p0.state, 'maxlength="2"')}${f('vf-zip', 'Zip', p0 && p0.zip)}</div>
+    <div class="grid">${f('vf-con', 'Contact', p0 && p0.contact)}${f('vf-ph', 'Phone', p0 && p0.phone)}${f('vf-em', 'Email', p0 && p0.email, 'type="email"')}</div>
+    ${f('vf-terms', 'Usual terms', p0 && p0.terms)}
+    <h3>Filled in on this vendor's POs</h3><div class="grid">${f('vf-gl', 'Default G/L account', p0 && p0.gl_account)}${f('vf-cc', 'Default cost code', p0 && p0.cost_code)}${f('vf-cl', 'Default cost class', p0 && p0.cost_class)}</div>
     <label style="font-weight:normal"><input type="checkbox" id="vf-act" ${!v || v.active ? 'checked' : ''}> Active</label>
     <div class="err" id="vf-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="vf-go">Save</button></div>`);
   $('#vf-go', m.el).onclick = async () => {
@@ -463,9 +617,9 @@ function vendorForm(v) {
     const row = { vendor_no: g('vf-no'), name: g('vf-name'), address1: g('vf-a1') || null, address2: g('vf-a2') || null, city: g('vf-city') || null, state: g('vf-st').toUpperCase() || null, zip: g('vf-zip') || null, contact: g('vf-con') || null, phone: g('vf-ph') || null, email: g('vf-em') || null, terms: g('vf-terms') || null, gl_account: g('vf-gl') || null, cost_code: g('vf-cc').split(/\s/)[0] || null, cost_class: g('vf-cl').split(/\s/)[0] || null, active: $('#vf-act', m.el).checked };
     if (!row.vendor_no || !row.name) return $('#vf-err', m.el).textContent = 'Vendor number and name are required.';
     if (D.vendors.some(x => x.id !== (v && v.id) && x.vendor_no.toLowerCase() === row.vendor_no.toLowerCase())) return $('#vf-err', m.el).textContent = 'Another vendor already has that number.';
-    const r = v ? await sb.from('po_vendors').update(row).eq('id', v.id) : await sb.from('po_vendors').insert(row);
+    const r = v ? await sb.from('po_vendors').update(row).eq('id', v.id) : await sb.from('po_vendors').insert(row).select('id').single();
     if (r.error) return $('#vf-err', m.el).textContent = errMsg(r.error);
-    m.close(); await refresh(); toast('Vendor saved', 'ok');
+    m.close(); if (onSaved) { await loadAll(); toast('Vendor saved', 'ok'); return onSaved(r.data.id); } await refresh(); toast('Vendor saved', 'ok');
   };
 }
 function parseCsv(text) {
@@ -573,7 +727,8 @@ function viewSettings() {
   const s = S();
   $('#view').innerHTML = `<div class="card"><h2>Settings</h2>
     <div class="grid"><div><label>Next PO number</label><input id="s-next" class="num" inputmode="numeric" value="${esc(D.nextNo)}"><div class="small muted">Set this to one more than your last Foundation PO number.</div></div>
-      <div><label>Letters in front of the PO number on the printed copy</label><input id="s-pre" maxlength="8" value="${esc(s.printPrefix)}"><div class="small muted">Printed copy only. Foundation gets the plain number.</div></div>
+      <div><label>Letters in front of the PO number on the printed copy</label><input id="s-pre" maxlength="8" value="${esc(s.printPrefix)}"><div class="small muted">Printed copy only. Foundation gets the plain number.</div>
+        <label style="font-weight:normal;margin:8px 0 0"><input type="checkbox" id="s-logo" ${s.printLogo ? 'checked' : ''}> Put the Waters Mechanical logo at the top of the printed copy</label></div>
       <div><label>Usual terms</label><input id="s-terms" value="${esc(s.terms)}"></div><div><label>Usual sales tax %</label><input id="s-tax" class="num" inputmode="decimal" value="${esc(s.taxPct)}"></div></div>
     <div class="grid"><div><label>Company name and address (top of the printed PO)</label><textarea id="s-co" rows="5">${esc(s.company)}</textarea></div>
       <div><label>Usual ship-to address</label><textarea id="s-ship" rows="5">${esc(s.shipTo)}</textarea></div>
@@ -586,12 +741,31 @@ function viewSettings() {
         <label style="font-weight:normal;margin:6px 0 0"><input type="checkbox" id="s-gl" ${s.glExport ? 'checked' : ''}> Add the G/L account as a last column in both files</label></div></div>
     <p class="small muted">Leave the heading row off unless Foundation's import is set to skip the first line. Leave the G/L column off unless you add a G/L account column to the end of both import layouts; without it Foundation uses its own default account. The two Type values are what Foundation expects in its "Type - P/O or Sub" column.</p>
     <div class="err" id="s-err"></div><button type="button" id="s-save">Save settings</button></div>
+    <div class="card"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Quote reader</h2>${D.ai.has_key ? '<span class="pill ok">Ready</span>' : '<span class="pill warn">Not set up</span>'}</div>
+      <p class="small">Lets <b>Fill in from a quote</b> on a PO read a vendor's quote (PDF, scan or phone photo) and fill in the vendor, items and prices for you to check. It uses Claude through a Claude API account, which is billed apart from the Claude app.${D.ai.has_key ? ` <b>${Number(D.ai.month || 0)}</b> read so far this month.` : ''}</p>
+      ${D.ai.net === false ? '<p class="err">The pg_net extension is turned off in Supabase, so the reader cannot run. Turn it on under Database → Extensions.</p>' : ''}
+      <div class="grid"><div><label>Claude API key</label><input id="ai-key" type="password" autocomplete="off" spellcheck="false" placeholder="${D.ai.has_key ? 'A key is saved. Paste a new one to replace it.' : 'Starts with sk-ant-'}"><div class="small muted">Kept locked in the database. It is never shown again and never sent to the browser.</div></div>
+        <div><label>Model</label><input id="ai-model" value="${esc(s.aiModel)}" spellcheck="false"><div class="small muted">claude-sonnet-5-6 reads scans and photos well. claude-haiku-5-5 costs less.</div></div></div>
+      <div class="err" id="ai-err"></div><div class="row"><button type="button" id="ai-save">Save</button>${D.ai.has_key ? '<button type="button" class="sec" id="ai-rm">Remove the key</button>' : ''}</div>
+      <details style="margin-top:8px"><summary class="small">How to get the key</summary><ol class="small"><li>On a Claude Max, Ultra or Team plan: in the Claude app go to Settings → Billing, find API credits, and link a Claude Console organization. That gives the reader monthly credits at no extra cost. On other plans, buy credits in the Console instead.</li>
+        <li>Open the Claude Console (platform.claude.com), go to API keys, and create a key named PO reader.</li><li>Copy the key and paste it in the box here. Do not put it in an email or a chat.</li></ol></details></div>
     <div class="card"><h2>Foundation import layout</h2><p class="small">Set this up once in Foundation under <b>Genies → Import → P/S ImportGenie → PO/Sub With Item Detail</b>. Choose file type <b>Double Quotes - Comma Delimited</b> and add the columns in exactly this order.</p>
       <div class="grid"><div><b>Header Information</b><ol class="small"><li>PO/Sub No</li><li>CO No</li><li>Transaction Date</li><li>Vendor</li><li>Type - P/O or Sub</li><li>Job</li><li>Description</li><li>Amount</li><li>Delivery Date</li><li>Retainage Percent</li>${s.glExport ? '<li>G/L account</li>' : ''}</ol></div>
       <div><b>Item Detail Information</b><ol class="small"><li>P/O Sub No</li><li>CO No</li><li>Item No</li><li>Description</li><li>Quantity</li><li>UM</li><li>Unit Cost</li><li>Extended Cost</li><li>Job No</li><li>Phase No</li><li>Cost Code No</li><li>Cost Class No</li>${s.glExport ? '<li>G/L account</li>' : ''}</ol></div></div></div>`;
+  const aiErr = t => { $('#ai-err').textContent = t || ''; };
+  $('#ai-save').onclick = async () => {
+    aiErr(); const key = $('#ai-key').value.trim(), model = $('#ai-model').value.trim() || DEF.aiModel;
+    if (!/^claude-[a-z0-9.-]{3,60}$/.test(model)) return aiErr('Check the model name. It looks like claude-sonnet-5-6.');
+    if (!key && !D.ai.has_key && model === S().aiModel) return aiErr('Paste the Claude API key first.');
+    if (key) { const r = await sb.rpc('po_ai_set_key', { p_key: key }); if (r.error) return aiErr(errMsg(r.error)); }
+    if (model !== S().aiModel) { const r = await sb.from('po_settings').update({ data: { ...D.set, aiModel: model } }).eq('id', 1); if (r.error) return aiErr(errMsg(r.error)); }
+    await refresh(); toast(key ? 'Key saved. The quote reader is ready.' : 'Saved', 'ok');
+  };
+  if ($('#ai-rm')) $('#ai-rm').onclick = async () => { if (!await confirmBox('Remove the key', 'Remove the Claude API key? Fill in from a quote will stop working until a key is added again.', 'Remove', true)) return;
+    const r = await sb.rpc('po_ai_set_key', { p_key: '' }); if (r.error) return aiErr(errMsg(r.error)); await refresh(); toast('Key removed', 'ok'); };
   $('#s-save').onclick = async () => {
     const next = Math.floor(num($('#s-next').value)); if (!(next > 0)) return $('#s-err').textContent = 'Check the next PO number.';
-    const data = { company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), costCodes: $('#s-codes').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked, glExport: $('#s-gl').checked, printPrefix: $('#s-pre').value.trim() };
+    const data = { company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), costCodes: $('#s-codes').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked, glExport: $('#s-gl').checked, printPrefix: $('#s-pre').value.trim(), printLogo: $('#s-logo').checked, aiModel: S().aiModel };
     const r = await sb.from('po_settings').update({ data, next_no: next }).eq('id', 1); if (r.error) return $('#s-err').textContent = errMsg(r.error);
     await refresh(); toast('Settings saved', 'ok');
   };

@@ -1981,6 +1981,114 @@ begin
   return n;
 end $$;
 
+-- ----- Quote reader: reads an uploaded quote with Claude and hands back the fields for a PO -----
+-- The Claude API key is kept in the Vault (like the email key). It is never sent back to the browser.
+create table if not exists public.po_reads (
+  id          uuid primary key default gen_random_uuid(),
+  request_id  bigint,
+  file_name   text,
+  model       text,
+  created_at  timestamptz not null default now(),
+  created_by  text
+);
+alter table public.po_reads enable row level security;
+
+create or replace function public.po_ai_status() returns jsonb
+language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  return jsonb_build_object(
+    'has_key', exists (select 1 from vault.decrypted_secrets where name = 'anthropic_api_key' and decrypted_secret like 'sk-ant-%'),
+    'net', exists (select 1 from pg_extension where extname = 'pg_net'),
+    'month', (select count(*) from public.po_reads where created_at >= date_trunc('month', now())));
+end $$;
+
+create or replace function public.po_ai_set_key(p_key text) returns void
+language plpgsql security definer set search_path = public, extensions as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if coalesce(trim(p_key), '') = '' then
+    delete from vault.secrets where name = 'anthropic_api_key';
+    return;
+  end if;
+  if trim(p_key) !~ '^sk-ant-[A-Za-z0-9_-]{20,}$' then raise exception 'That does not look like a Claude API key (it starts with sk-ant-).'; end if;
+  if exists (select 1 from vault.secrets where name = 'anthropic_api_key') then
+    perform vault.update_secret((select id from vault.secrets where name = 'anthropic_api_key'), trim(p_key));
+  else
+    perform vault.create_secret(trim(p_key), 'anthropic_api_key', 'Reads quotes into purchase orders');
+  end if;
+end $$;
+
+-- Sends one document (PDF or picture, base64) to Claude. The answer is picked up with po_read_result.
+create or replace function public.po_read_start(p_name text, p_media text, p_data text, p_prompt text, p_model text default null) returns uuid
+language plpgsql security definer set search_path = public, extensions as $$
+declare v_key text; v_model text; v_doc jsonb; v_req bigint; v_id uuid;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_media not in ('application/pdf', 'image/jpeg', 'image/png', 'image/webp', 'image/gif') then raise exception 'Only PDFs and pictures can be read.'; end if;
+  if coalesce(length(p_data), 0) < 100 then raise exception 'That file is empty.'; end if;
+  if length(p_data) > 12000000 then raise exception 'That file is too big to read. It can still be attached.'; end if;
+  if coalesce(trim(p_prompt), '') = '' then raise exception 'Nothing to ask.'; end if;
+  select decrypted_secret into v_key from vault.decrypted_secrets where name = 'anthropic_api_key';
+  if v_key is null or v_key not like 'sk-ant-%' then raise exception 'The quote reader is not set up yet. Add the Claude API key in Settings.'; end if;
+  if not exists (select 1 from pg_extension where extname = 'pg_net') then raise exception 'The quote reader needs the pg_net extension turned on in Supabase.'; end if;
+  if (select count(*) from public.po_reads where created_at > now() - interval '1 hour') >= 60 then raise exception 'Too many documents have been read in the last hour. Try again later.'; end if;
+  v_model := coalesce(nullif(trim(p_model), ''), 'claude-sonnet-5-6');
+  if v_model !~ '^claude-[a-z0-9.-]{3,60}$' then raise exception 'Check the model name in Settings.'; end if;
+  v_doc := jsonb_build_object('type', case when p_media = 'application/pdf' then 'document' else 'image' end,
+                              'source', jsonb_build_object('type', 'base64', 'media_type', p_media, 'data', p_data));
+  select net.http_post(
+    url := 'https://api.anthropic.com/v1/messages',
+    headers := jsonb_build_object('x-api-key', v_key, 'anthropic-version', '2023-06-01', 'content-type', 'application/json'),
+    body := jsonb_build_object('model', v_model, 'max_tokens', 8000, 'messages', jsonb_build_array(
+              jsonb_build_object('role', 'user', 'content', jsonb_build_array(v_doc, jsonb_build_object('type', 'text', 'text', left(p_prompt, 20000)))))),
+    timeout_milliseconds := 150000) into v_req;
+  insert into public.po_reads (request_id, file_name, model, created_by)
+    values (v_req, left(p_name, 200), v_model, coalesce(auth.jwt() ->> 'email', ''))
+    returning id into v_id;
+  delete from public.po_reads where created_at < now() - interval '400 days';
+  return v_id;
+end $$;
+
+create or replace function public.po_read_result(p_id uuid) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare r public.po_reads; v_status int; v_content text; v_timed boolean; v_err text; v_found boolean := false; j jsonb; v_text text; v_msg text;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  select * into r from public.po_reads where id = p_id;
+  if r.id is null then raise exception 'That read was not found.'; end if;
+  select true, status_code, content, timed_out, error_msg into v_found, v_status, v_content, v_timed, v_err from net._http_response where id = r.request_id;
+  if not coalesce(v_found, false) then
+    if r.created_at < now() - interval '4 minutes' then return jsonb_build_object('status', 'error', 'message', 'Reading took too long. Try again.'); end if;
+    return jsonb_build_object('status', 'pending');
+  end if;
+  if coalesce(v_timed, false) or v_status is null then
+    return jsonb_build_object('status', 'error', 'message', 'Could not reach Claude to read the document. Try again.', 'detail', v_err);
+  end if;
+  begin j := v_content::jsonb; exception when others then j := null; end;
+  if v_status <> 200 then
+    v_msg := coalesce(j -> 'error' ->> 'message', left(v_content, 300), 'no details');
+    return jsonb_build_object('status', 'error', 'code', v_status, 'message', case
+      when v_status = 401 then 'Claude did not accept the API key. Check it in Settings.'
+      when v_status = 404 then 'Claude does not know the model name in Settings.'
+      when v_status = 429 then 'Claude is busy or the account is over its limit. Try again in a minute.'
+      when v_status in (500, 529) then 'Claude is having trouble right now. Try again in a minute.'
+      when v_msg ilike '%credit balance%' then 'The Claude API account is out of credits.'
+      else 'Claude could not read it: ' || v_msg end, 'detail', v_msg);
+  end if;
+  select string_agg(b ->> 'text', '') into v_text from jsonb_array_elements(coalesce(j -> 'content', '[]'::jsonb)) b where b ->> 'type' = 'text';
+  return jsonb_build_object('status', 'done', 'text', coalesce(v_text, ''), 'stop', j ->> 'stop_reason', 'usage', j -> 'usage');
+end $$;
+
+revoke all on function public.po_ai_status() from public, anon;
+revoke all on function public.po_ai_set_key(text) from public, anon;
+revoke all on function public.po_read_start(text, text, text, text, text) from public, anon;
+revoke all on function public.po_read_result(uuid) from public, anon;
+grant execute on function public.po_ai_status() to authenticated;
+grant execute on function public.po_ai_set_key(text) to authenticated;
+grant execute on function public.po_read_start(text, text, text, text, text) to authenticated;
+grant execute on function public.po_read_result(uuid) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
 create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 25 $$;
 grant execute on function public.fc_schema_version() to authenticated;
