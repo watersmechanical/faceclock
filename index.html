@@ -79,6 +79,7 @@ h1{font-size:24px;margin:0 0 6px}h2{font-size:20px;margin:0 0 12px}h3{font-size:
 .k-cam video{width:100%;height:100%;object-fit:cover;transform:scaleX(-1)}
 .k-cam .ring{position:absolute;width:min(62%,360px);aspect-ratio:3/4;border:4px solid rgba(255,255,255,.55);border-radius:50%;transition:border-color .2s}
 .k-cam .ring.seen{border-color:#60a5fa}.k-cam .ring.match{border-color:#22c55e}
+.fbox{position:absolute;display:none;box-sizing:border-box;border:4px solid #22c55e;border-radius:12px;pointer-events:none;transition:left .15s linear,top .15s linear,width .15s linear,height .15s linear}.fbox.far{border-color:#3b82f6}.fbox.warn{border-color:#f59e0b}
 .k-cam .msg{position:absolute;left:0;right:0;bottom:0;padding:16px;text-align:center;font-size:22px;font-weight:600;background:linear-gradient(transparent,rgba(0,0,0,.75))}
 .k-side{flex:1;display:flex;flex-direction:column;gap:14px;min-width:240px;max-width:380px;min-height:0}
 .k-box{background:#111c33;border-radius:18px;padding:14px;min-height:0}
@@ -1428,7 +1429,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.31';
+const APP_VERSION = '2.32';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -1870,6 +1871,52 @@ const Face = {
     return faceapi.detectSingleFace(video, new faceapi.TinyFaceDetectorOptions({ inputSize, scoreThreshold: 0.5 })).withFaceLandmarks().withFaceDescriptor();
   }
 };
+/* ---------- standing guide: is the face the right size, in the middle and lit? ---------- */
+const GUIDE_MSG = { far: 'Step closer', close: 'Step back a little', side: 'Move to the middle of the picture', dark: 'Too dark. Turn on a light or face the light.', backlit: 'The light is behind you. Turn to face the light.', none: 'Look at the camera' };
+// Average brightness (0-255) of the whole picture and of the face box
+function faceLuma(video, box, vw, vh) {
+  try {
+    const c = faceLuma.c || (faceLuma.c = document.createElement('canvas')); c.width = 64; c.height = 48;
+    const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(video, 0, 0, 64, 48);
+    const d = x.getImageData(0, 0, 64, 48).data; let all = 0, face = 0, n = 0;
+    const bx0 = box ? box.x / vw * 64 : 0, bx1 = box ? (box.x + box.width) / vw * 64 : 0, by0 = box ? box.y / vh * 48 : 0, by1 = box ? (box.y + box.height) / vh * 48 : 0;
+    for (let yy = 0; yy < 48; yy++) for (let xx = 0; xx < 64; xx++) {
+      const i = (yy * 64 + xx) * 4, l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      all += l; if (box && xx >= bx0 && xx < bx1 && yy >= by0 && yy < by1) { face += l; n++; }
+    }
+    return { all: all / (64 * 48), face: n ? face / n : null };
+  } catch (e) { return { all: 128, face: null }; }
+}
+// state: ok | far | close | side | dark | backlit | none.  minH = smallest face, as a share of the picture's short side.
+function faceGuide(det, video, minH = 0.2) {
+  const vw = (det && det.detection.imageWidth) || video.videoWidth, vh = (det && det.detection.imageHeight) || video.videoHeight;
+  if (!vw || !vh) return { state: 'none', msg: GUIDE_MSG.none };
+  const b = det ? det.detection.box : null, L = faceLuma(video, b, vw, vh);
+  const g = k => ({ state: k, msg: GUIDE_MSG[k] || '' });
+  if (!det) return g(L.all < 45 ? 'dark' : 'none');
+  const cx = (b.x + b.width / 2) / vw, cy = (b.y + b.height / 2) / vh;
+  if (b.height / vh > 0.85 || b.width / vw > 0.85) return g('close');
+  if (b.height / Math.min(vw, vh) < minH) return g('far');
+  if (cx < 0.2 || cx > 0.8 || cy < 0.15 || cy > 0.85 || b.x < -0.03 * vw || b.y < -0.03 * vh || b.x + b.width > 1.03 * vw || b.y + b.height > 1.03 * vh) return g('side');
+  if (L.face != null && L.face < 60 && L.all > L.face * 1.7) return g('backlit');
+  if (L.all < 45) return g('dark');
+  return g('ok');
+}
+// Draws the box around the face on top of a mirrored, cropped-to-fill <video>. Green = good, blue = too far, orange = something to fix.
+function faceBox(video, det, state) {
+  const host = video && video.parentElement; if (!host) return;
+  let el = host.querySelector('.fbox');
+  if (!det) { if (el) el.style.display = 'none'; return; }
+  if (!el) { el = document.createElement('div'); host.appendChild(el); }
+  const vw = det.detection.imageWidth || video.videoWidth, vh = det.detection.imageHeight || video.videoHeight; if (!vw || !vh) return;
+  const r = video.getBoundingClientRect(), hr = host.getBoundingClientRect(), b = det.detection.box;
+  const sc = Math.max(r.width / vw, r.height / vh), ox = (r.width - vw * sc) / 2, oy = (r.height - vh * sc) / 2;
+  el.className = 'fbox ' + (state === 'ok' ? '' : state === 'far' ? 'far' : 'warn');
+  el.style.display = 'block';
+  el.style.left = (r.left - hr.left + r.width - (ox + (b.x + b.width) * sc)) + 'px';   // mirrored
+  el.style.top = (r.top - hr.top + oy + b.y * sc) + 'px';
+  el.style.width = (b.width * sc) + 'px'; el.style.height = (b.height * sc) + 'px';
+}
 function dist(a, b) { let s = 0; for (let i = 0; i < a.length; i++) { const d = a[i] - b[i]; s += d * d; } return Math.sqrt(s); }
 function bestMatch(desc, exceptId) {
   let best = null;
@@ -2071,14 +2118,16 @@ function handleDetection(det) {
   if (!K.active || K.panel || K.paused) return;
   const st = settings();
   const graceMs = 1500;   // a brief miss (blinking, turning the head, dim light) keeps the match
+  const guide = faceGuide(det, K.video); faceBox(K.video, det, guide.state);
   if (!det) {
     if (K.cand && Date.now() - K.cand.seen < graceMs) return;
-    K.cand = null; K.unknown = 0; K.blink = null; setRing(''); setMsg('Look at the camera'); return;
+    K.cand = null; K.unknown = 0; K.blink = null; setRing(''); setMsg(guide.msg); return;
   }
   const m = bestMatch(det.descriptor);
   if (!m || m.dist >= st.matchThreshold) {
     if (K.cand && Date.now() - K.cand.seen < graceMs) return;
     K.cand = null; setRing('seen');
+    if (guide.state !== 'ok') { K.unknown = 0; setMsg(guide.msg); return; }   // tell them what to fix before calling it "not recognised"
     if (++K.unknown >= 4) setMsg(S.data.employees.some(e => e.face_descriptors && e.face_descriptors.length) ? 'Face not recognised. Use your PIN or ask a manager.' : 'No faces enrolled yet. A manager can enroll employees.');
     else setMsg('Hold still…');
     return;
@@ -2098,7 +2147,7 @@ function handleDetection(det) {
     if (openNow) { if (b.closed) b.done = true; b.open = true; }
     else if (shut && b.open) b.closed = true;
     if (!b.done) {
-      setMsg(Date.now() - b.start > 5000 ? `${first}, blink once slowly, or tap PIN` : `Hi ${first}, please blink`);
+      setMsg(guide.state === 'far' ? `${first}, step closer and blink` : Date.now() - b.start > 5000 ? `${first}, blink once slowly, or tap PIN` : `Hi ${first}, please blink`);
       return;
     }
   }
@@ -2482,12 +2531,15 @@ function printConsent(emp, c) {
 /* capture N face samples from a running <video>; calls onMsg(text) and onProgress(n) */
 const ENROLL_PROMPTS = ['Look straight at the camera', 'Turn your head slightly left', 'Turn your head slightly right', 'Tilt your chin up a little', 'Tilt your chin down a little', 'Look straight again'];
 async function captureSamples(video, isRunning, onMsg, onProgress, n = 6) {
-  const samples = []; let lastAt = 0;
+  const samples = []; let lastAt = 0, hint = '';
   while (isRunning() && samples.length < n) {
-    onMsg(ENROLL_PROMPTS[samples.length] || 'Hold still');
+    onMsg(hint || ENROLL_PROMPTS[samples.length] || 'Hold still');
     if (Date.now() - lastAt < 900) { await new Promise(r => setTimeout(r, 150)); continue; }
     let d = null; try { d = video.readyState >= 2 ? await Face.detect(video, 416) : null; } catch (e) { }
     if (!isRunning()) break;
+    const guide = faceGuide(d, video, 0.26); faceBox(video, d, guide.state);
+    hint = guide.state === 'ok' || guide.state === 'none' ? '' : guide.msg;     // a good first scan needs a close, centred, well-lit face
+    if (hint) { await new Promise(r => setTimeout(r, 150)); continue; }
     if (d && d.detection.score > 0.6) { samples.push(Array.from(d.descriptor, x => Math.round(x * 1e5) / 1e5)); lastAt = Date.now(); onProgress(samples.length); }
     else await new Promise(r => setTimeout(r, 150));
   }
@@ -2673,11 +2725,12 @@ async function mobilePunch(emp, kind) {
   while (running && Date.now() - t0 < 20000) {
     let d = null; try { d = v.readyState >= 2 ? await Face.detect(v) : null; } catch (e) { }
     if (!running) return;
+    const guide = faceGuide(d, v); faceBox(v, d, guide.state);
     if (d) {
       const best = Math.min(...emp.face_descriptors.map(x => dist(d.descriptor, x)));
       if (best < settings().matchThreshold) { if (++hits >= 2) { photo = snapPhoto(v); score = best; break; } msg('Hold still…'); }
-      else { hits = 0; msg('That doesn\'t look like ' + emp.name.split(' ')[0] + '. Try again in better light.'); }
-    } else msg('Look at the camera');
+      else { hits = 0; msg(guide.state !== 'ok' ? guide.msg : 'That doesn\'t look like ' + emp.name.split(' ')[0] + '. Try again in better light.'); }
+    } else msg(guide.msg);
     await new Promise(r => setTimeout(r, 250));
   }
   if (!running) return;
