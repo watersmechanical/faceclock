@@ -1767,8 +1767,188 @@ do $$ begin
 exception when others then raise notice 'Could not schedule the problems email: %', sqlerrm;
 end $$;
 
+-- ===== Version 2.35: purchase orders and change orders (the po.html office page) =====
+create table if not exists public.po_vendors (
+  id         uuid primary key default gen_random_uuid(),
+  vendor_no  text not null check (char_length(vendor_no) between 1 and 30),
+  name       text not null,
+  address1   text, address2 text, city text, state text, zip text,
+  contact    text, phone text, email text, terms text,
+  active     boolean not null default true,
+  created_at timestamptz not null default now()
+);
+create unique index if not exists po_vendors_no on public.po_vendors (lower(vendor_no));
+
+create table if not exists public.po_settings (
+  id      int primary key default 1 check (id = 1),
+  next_no bigint not null default 1001,
+  data    jsonb not null default '{}'::jsonb
+);
+insert into public.po_settings (id) values (1) on conflict (id) do nothing;
+
+create table if not exists public.pos (
+  id            uuid primary key default gen_random_uuid(),
+  po_no         text not null unique,
+  kind          text not null default 'po' check (kind in ('po', 'sub')),
+  vendor_id     uuid not null references public.po_vendors(id),
+  job_id        uuid references public.jobs(id) on delete set null,
+  po_date       date not null default current_date,
+  delivery_date date,
+  description   text,
+  ship_to       text,
+  instructions  text,
+  terms         text,
+  retainage_pct numeric not null default 0 check (retainage_pct between 0 and 100),
+  tax_pct       numeric not null default 0 check (tax_pct between 0 and 30),
+  status        text not null default 'draft' check (status in ('draft', 'issued', 'closed', 'void')),
+  created_by    text,
+  created_at    timestamptz not null default now(),
+  updated_by    text,
+  updated_at    timestamptz not null default now(),
+  exported_at   timestamptz,
+  exported_by   text
+);
+-- Change orders to a PO or subcontract (CO 1, 2, 3...). The original PO is "CO 0".
+create table if not exists public.po_changes (
+  id          uuid primary key default gen_random_uuid(),
+  po_id       uuid not null references public.pos(id) on delete cascade,
+  co_no       int not null check (co_no > 0),
+  co_date     date not null default current_date,
+  description text,
+  status      text not null default 'pending' check (status in ('pending', 'approved', 'void')),
+  created_by  text,
+  created_at  timestamptz not null default now(),
+  exported_at timestamptz,
+  exported_by text,
+  unique (po_id, co_no)
+);
+create table if not exists public.po_lines (
+  id          uuid primary key default gen_random_uuid(),
+  po_id       uuid not null references public.pos(id) on delete cascade,
+  co_no       int not null default 0 check (co_no >= 0),
+  line_no     int not null,
+  item_no     text,
+  description text not null,
+  qty         numeric not null default 1,
+  um          text,
+  unit_cost   numeric not null default 0,
+  amount      numeric not null default 0,
+  job_id      uuid references public.jobs(id) on delete set null,
+  phase       text,
+  cost_code   text,
+  cost_class  text,
+  taxable     boolean not null default false
+);
+create index if not exists po_lines_po on public.po_lines (po_id, co_no, line_no);
+
+-- Documents attached to a PO or change order (quotes, drawings, signed copies). The files are in a private storage bucket.
+create table if not exists public.po_files (
+  id          uuid primary key default gen_random_uuid(),
+  po_id       uuid not null references public.pos(id) on delete cascade,
+  co_no       int not null default 0,
+  name        text not null check (char_length(name) <= 200),
+  path        text not null unique,
+  size        bigint,
+  mime        text,
+  uploaded_by text,
+  uploaded_at timestamptz not null default now()
+);
+create index if not exists po_files_po on public.po_files (po_id, co_no);
+
+-- Office (admin) logins only
+do $$ declare t text; begin
+  foreach t in array array['po_vendors', 'po_settings', 'pos', 'po_changes', 'po_lines', 'po_files'] loop
+    execute format('alter table public.%I enable row level security', t);
+    execute format('revoke all on public.%I from anon, authenticated', t);
+    execute format('grant select, insert, update, delete on public.%I to authenticated', t);
+    execute format('drop policy if exists fc_admin_all on public.%I', t);
+    execute format('create policy fc_admin_all on public.%I for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin())', t);
+  end loop;
+end $$;
+
+-- Who created and last changed each PO and change order
+create or replace function public.po_stamp() returns trigger language plpgsql as $$
+declare who text := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text);
+begin
+  if tg_op = 'INSERT' then
+    new.created_by := who; new.created_at := now();
+    if tg_table_name = 'pos' then new.updated_by := who; new.updated_at := now(); end if;
+  else
+    new.created_by := old.created_by; new.created_at := old.created_at;
+    if tg_table_name = 'pos' then new.updated_by := who; new.updated_at := now(); end if;
+  end if;
+  if new.exported_at is distinct from (case when tg_op = 'UPDATE' then old.exported_at end) then
+    new.exported_by := case when new.exported_at is null then null else who end;
+  end if;
+  return new;
+end $$;
+drop trigger if exists po_stamp on public.pos;
+create trigger po_stamp before insert or update on public.pos for each row execute function public.po_stamp();
+drop trigger if exists po_stamp on public.po_changes;
+create trigger po_stamp before insert or update on public.po_changes for each row execute function public.po_stamp();
+
+-- The next PO number in the running sequence (skips any number already used)
+create or replace function public.po_next_no() returns text
+language plpgsql security definer set search_path = public as $$
+declare n bigint;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  loop
+    update public.po_settings set next_no = next_no + 1 where id = 1 returning next_no - 1 into n;
+    exit when not exists (select 1 from public.pos where po_no = n::text);
+  end loop;
+  return n::text;
+end $$;
+
+-- Replaces all the lines of one PO (p_co = 0) or one change order in a single step
+create or replace function public.po_save_lines(p_po uuid, p_co int, p_lines jsonb) returns int
+language plpgsql security definer set search_path = public as $$
+declare n int;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if not exists (select 1 from public.pos where id = p_po) then raise exception 'That PO was not found.'; end if;
+  if p_co > 0 and not exists (select 1 from public.po_changes where po_id = p_po and co_no = p_co) then raise exception 'That change order was not found.'; end if;
+  if p_co = 0 and exists (select 1 from public.pos where id = p_po and exported_at is not null) then
+    raise exception 'This PO has already been sent to Foundation. Use a change order to change it.';
+  end if;
+  if p_co > 0 and exists (select 1 from public.po_changes where po_id = p_po and co_no = p_co and exported_at is not null) then
+    raise exception 'This change order has already been sent to Foundation. Add another change order instead.';
+  end if;
+  delete from public.po_lines where po_id = p_po and co_no = p_co;
+  insert into public.po_lines (po_id, co_no, line_no, item_no, description, qty, um, unit_cost, amount, job_id, phase, cost_code, cost_class, taxable)
+  select p_po, p_co, row_number() over (order by a.ord), nullif(trim(x.item_no), ''), x.description, coalesce(x.qty, 1), nullif(trim(x.um), ''),
+         coalesce(x.unit_cost, 0), round(coalesce(x.amount, coalesce(x.qty, 1) * coalesce(x.unit_cost, 0)), 2),
+         x.job_id, nullif(trim(x.phase), ''), nullif(trim(x.cost_code), ''), nullif(trim(x.cost_class), ''), coalesce(x.taxable, false)
+  from jsonb_array_elements(coalesce(p_lines, '[]'::jsonb)) with ordinality as a(el, ord)
+       cross join lateral jsonb_to_record(a.el)
+         as x(item_no text, description text, qty numeric, um text, unit_cost numeric, amount numeric, job_id uuid, phase text, cost_code text, cost_class text, taxable boolean)
+  where coalesce(trim(x.description), '') <> ''
+  order by a.ord;
+  get diagnostics n = row_count;
+  return n;
+end $$;
+revoke all on function public.po_next_no() from public, anon;
+revoke all on function public.po_save_lines(uuid, int, jsonb) from public, anon;
+grant execute on function public.po_next_no() to authenticated;
+grant execute on function public.po_save_lines(uuid, int, jsonb) to authenticated;
+
+create or replace function public.po_file_stamp() returns trigger language plpgsql as $$
+begin
+  new.uploaded_by := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text); new.uploaded_at := now();
+  return new;
+end $$;
+drop trigger if exists po_file_stamp on public.po_files;
+create trigger po_file_stamp before insert on public.po_files for each row execute function public.po_file_stamp();
+do $$ begin
+  insert into storage.buckets (id, name, public, file_size_limit) values ('po-docs', 'po-docs', false, 26214400) on conflict (id) do nothing;
+  drop policy if exists po_docs_admin on storage.objects;
+  create policy po_docs_admin on storage.objects for all to authenticated
+    using (bucket_id = 'po-docs' and public.fc_is_admin()) with check (bucket_id = 'po-docs' and public.fc_is_admin());
+exception when others then raise notice 'Could not set up document storage: %', sqlerrm;
+end $$;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 23 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 24 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -1777,7 +1957,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.34';
+const APP_VERSION = '2.35';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -3120,7 +3300,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 23;
+const SCHEMA_VERSION = 24;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
