@@ -107,7 +107,7 @@ function must(r) { if (r.error) throw r.error; return r.data; }
 const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [] };
 const A = { tab: 'pos', f: { q: '', status: '', job: '' } };
 const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 9, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
-  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glAccounts: '', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
+  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glAccounts: '', cardVendors: 'American Express\nQueensborough', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
 const S = () => ({ ...DEF, ...(D.set || {}) });
 async function loadAll() {
   const [v, j, p, c, l, s, fl] = await Promise.all([
@@ -116,6 +116,16 @@ async function loadAll() {
     sb.from('po_lines').select('*').order('line_no'), sb.from('po_settings').select('*').eq('id', 1).maybeSingle(), sb.from('po_files').select('*').order('uploaded_at')]);
   D.files = must(fl); D.vendors = must(v); D.jobs = must(j); D.pos = must(p); D.changes = must(c); D.lines = must(l);
   const st = must(s) || {}; D.set = st.data || {}; D.nextNo = st.next_no || 1001;
+  // Tidy accounts and codes that were saved as "6,500.00" before this was handled
+  if (!loadAll.tidied) { loadAll.tidied = true;
+    for (const v of D.vendors) { const fix = {}; if (v.gl_account && glClean(v.gl_account) !== v.gl_account) fix.gl_account = glClean(v.gl_account) || null;
+      for (const k of ['cost_code', 'cost_class']) if (v[k] && codeClean(v[k]) !== v[k]) fix[k] = codeClean(v[k]) || null;
+      if (Object.keys(fix).length) { const r = await sb.from('po_vendors').update(fix).eq('id', v.id); if (!r.error) Object.assign(v, fix); } }
+    const open = new Set(D.pos.filter(p => !p.exported_at).map(p => p.id));
+    for (const l of D.lines) if (open.has(l.po_id) && l.gl_account && glClean(l.gl_account) !== l.gl_account) { const g = glClean(l.gl_account) || null, r = await sb.from('po_lines').update({ gl_account: g }).eq('id', l.id); if (!r.error) l.gl_account = g; }
+    if (D.set && D.set.glAccounts) { const t = D.set.glAccounts.split('\n').map(x => { const m = x.trim().match(/^(\S+)(.*)$/); return m ? glClean(m[1]) + m[2] : ''; }).filter(Boolean).join('\n');
+      if (t !== D.set.glAccounts) { const r = await sb.from('po_settings').update({ data: { ...D.set, glAccounts: t } }).eq('id', 1); if (!r.error) D.set.glAccounts = t; } }
+  }
   const si = await sb.from('sites').select('id,name,address'); D.sites = si.error ? [] : si.data;
   const ai = await sb.rpc('po_ai_status'); D.ai = (!ai.error && ai.data) || {};
   await sb.rpc('po_tickets_sync');   // picks up answers from the reader for tickets sent since last time
@@ -126,6 +136,14 @@ async function loadAll() {
 }
 const vendor = id => D.vendors.find(x => x.id === id) || {};
 const job = id => D.jobs.find(x => x.id === id) || {};
+// Numbers pasted from Excel or Foundation often arrive as "6,500.00". Accounts and codes are kept as the plain number: 6500.
+const codeClean = v => { let t = String(v == null ? '' : v).trim().split(/\s/)[0]; if (/^[\d,]+(\.\d*)?$/.test(t)) t = t.replace(/,/g, '').replace(/\.0*$/, ''); return t; };
+const glClean = v => { const t = codeClean(v); return /^\d+\.\d+$/.test(t) ? t.split('.')[0] : t.replace(/[.,]+$/, ''); };
+// Company credit cards are set up as vendors (American Express, Queensborough). A PO on one of them also says who it was bought from,
+// and that name goes at the front of the description: "Home Depot - drill bits".
+const isCard = v => { const n = String((v && v.name) || '').toLowerCase(); return !!n && S().cardVendors.split('\n').map(x => x.trim().toLowerCase()).filter(Boolean).some(x => n.includes(x)); };
+const cardDesc = (from, desc) => [String(from || '').trim(), String(desc || '').trim()].filter(Boolean).join(' - ').slice(0, 60);
+function splitCardDesc(d) { const i = String(d || '').indexOf(' - '); return i > 0 ? [d.slice(0, i), d.slice(i + 3)] : [String(d || ''), '']; }
 // Ship-to: the job's site address by default, or the office. Either can be typed over.
 const OFFICE_SHIP = 'Waters Mechanical, Inc.\n802 Walter L Dasher Road\nGlennville, GA 30427';
 const officeShip = () => S().shipTo || OFFICE_SHIP;
@@ -195,7 +213,7 @@ const blankLine = (prev, v) => ({ item_no: '', description: '', qty: 1, um: prev
 // Fill empty G/L account, cost code and cost class on every line from the vendor's defaults (never overwrites what was typed)
 function vendorDefaults(lines, v) { if (!v) return; for (const l of lines) for (const k of ['gl_account', 'cost_code', 'cost_class']) if (!String(l[k] || '').trim() && v[k]) l[k] = v[k]; }
 const CAP = { cost_code: new Map(), cost_class: new Map(), gl_account: new Map() };
-const glList = () => S().glAccounts.split('\n').map(x => x.trim()).filter(Boolean).map(x => { const m = x.match(/^(\S+)\s*(?:[-–:]\s*)?(.*)$/); return [m[1], m[2] || '']; });
+const glList = () => S().glAccounts.split('\n').map(x => x.trim()).filter(Boolean).map(x => { const m = x.match(/^(\S+)\s*(?:[-–:]\s*)?(.*)$/); return [glClean(m[1]), m[2] || '']; });
 const capText = (f, val) => { const k = String(val || '').trim().split(/\s/)[0]; return k && CAP[f].get(k) || ''; };
 function newPo(kind) {
   if (!D.vendors.some(v => v.active)) return toast('Add a vendor first (Vendors tab)', 'bad', 4000);
@@ -208,7 +226,8 @@ function openPo(id, coNo) {
   const co = coNo ? D.changes.find(c => c.po_id === id && c.co_no === coNo) : null;
   const lines = linesOf(id, co ? co.co_no : 0).map(l => ({ ...l }));
   const js = jobShip(po.job_id), ship = !String(po.ship_to || '').trim() || (js && sameText(po.ship_to, js)) ? 'job' : sameText(po.ship_to, officeShip()) ? 'office' : 'custom';
-  A.edit = { po: { ...po }, lines: lines.length ? lines : [blankLine(null, vendor(po.vendor_id))], co: co ? { ...co } : null, ship };
+  A.edit = { po: { ...po }, lines: lines.length ? lines : [blankLine(null, vendor(po.vendor_id))], co: co ? { ...co } : null, ship, from: '' };
+  if (!co && isCard(vendor(po.vendor_id))) { const [f, d] = splitCardDesc(po.description); A.edit.from = f; A.edit.po.description = d; }
   render();
 }
 function codeLists(jobId) {
@@ -247,7 +266,7 @@ function wireLines(lines, onChange, redraw, getVendor) {
   $$('[data-del]').forEach(b => b.onclick = () => { lines.splice(Number(b.dataset.del), 1); if (!lines.length) lines.push(blankLine(null, getVendor && getVendor())); redraw(); });
   if ($('#add-line')) $('#add-line').onclick = () => { lines.push(blankLine(lines[lines.length - 1], getVendor && getVendor())); redraw(); const ins = $$('.lines [data-f=description]'); ins[ins.length - 1].focus(); };
 }
-const cleanLines = lines => lines.filter(l => String(l.description || '').trim()).map(l => ({ item_no: l.item_no || '', description: String(l.description).trim(), qty: num(l.qty), um: l.um || '', unit_cost: num(l.unit_cost), amount: r2(num(l.qty) * num(l.unit_cost)), phase: l.phase || '', cost_code: String(l.cost_code || '').trim().split(/\s/)[0] || '', cost_class: String(l.cost_class || '').trim().split(/\s/)[0] || '', gl_account: String(l.gl_account || '').trim().split(/\s/)[0] || '', taxable: !!l.taxable }));
+const cleanLines = lines => lines.filter(l => String(l.description || '').trim()).map(l => ({ item_no: l.item_no || '', description: String(l.description).trim(), qty: num(l.qty), um: l.um || '', unit_cost: num(l.unit_cost), amount: r2(num(l.qty) * num(l.unit_cost)), phase: l.phase || '', cost_code: String(l.cost_code || '').trim().split(/\s/)[0] || '', cost_class: codeClean(l.cost_class), gl_account: glClean(l.gl_account), taxable: !!l.taxable }));
 
 function viewEdit() {
   if (A.edit.co) return viewCo();
@@ -270,7 +289,8 @@ function viewEdit() {
       <div><label>Sales tax %</label><input id="e-tax" class="num" inputmode="decimal" value="${esc(po.tax_pct)}" ${locked ? 'disabled' : ''}></div>
       ${po.kind === 'sub' ? `<div><label>Retainage %</label><input id="e-ret" class="num" inputmode="decimal" value="${esc(po.retainage_pct)}" ${locked ? 'disabled' : ''}></div>` : ''}
     </div>
-    <label>Description (shows in Foundation)</label><input id="e-desc" maxlength="60" value="${esc(po.description || '')}" ${locked ? 'disabled' : ''} placeholder="e.g. Ductwork for level 2">
+    ${isCard(vendor(po.vendor_id)) ? `<label>Purchased from (the store or supplier, since ${esc(vendor(po.vendor_id).name)} is a card)</label><input id="e-from" maxlength="40" value="${esc(E.from || '')}" ${locked ? 'disabled' : ''} placeholder="e.g. Home Depot">` : ''}
+    <label>Description (shows in Foundation)</label><input id="e-desc" maxlength="60" value="${esc(po.description || '')}" ${locked ? 'disabled' : ''} placeholder="e.g. Ductwork for level 2">${isCard(vendor(po.vendor_id)) ? '<div class="small muted" id="e-comb"></div>' : ''}
     <div class="grid"><div><label>Ship to</label>${locked ? '' : `<div class="row" style="gap:6px;margin-bottom:4px"><button type="button" class="sm ${E.ship === 'job' ? '' : 'sec'}" id="ship-job">Job site</button><button type="button" class="sm ${E.ship === 'office' ? '' : 'sec'}" id="ship-off">Office</button><span class="small muted" style="align-self:center">${E.ship === 'custom' ? 'Typed in' : ''}</span></div>`}
       <textarea id="e-ship" rows="4" ${locked ? 'disabled' : ''}>${esc(po.ship_to || '')}</textarea>${!locked && E.ship === 'job' && po.job_id && !jobAddress(po.job_id) ? '<div class="small" style="color:var(--warn)">This job has no site address yet, so the office address is shown. Add the address under Sites in the time clock, and set the job\'s Job site.</div>' : !locked && E.ship === 'job' && !po.job_id ? '<div class="small muted">Changes to the job site address when you choose the job.</div>' : ''}</div>
       <div><label>Instructions to the vendor</label><textarea id="e-ins" rows="3" ${locked ? 'disabled' : ''}>${esc(po.instructions || '')}</textarea></div></div>
@@ -296,7 +316,9 @@ function viewEdit() {
     ${t.cos.length ? `<div class="tablewrap"><table><tr><th>CO</th><th>Date</th><th>Description</th><th class="num">Amount</th><th>Status</th></tr>${t.cos.map(c => `<tr class="click" data-co="${c.co_no}"><td><b>${c.co_no}</b></td><td>${mdy(c.co_date)}</td><td>${esc(c.description || '')}</td><td class="num">${money(sum(linesOf(po.id, c.co_no)))}</td>
       <td><span class="pill ${c.status === 'approved' ? 'ok' : c.status === 'void' ? 'bad' : 'warn'}">${c.status[0].toUpperCase() + c.status.slice(1)}</span>${c.exported_at ? ' <span class="pill blue">In Foundation</span>' : ''}</td></tr>`).join('')}</table></div>` : '<p class="muted">No change orders on this PO.</p>'}</div>`}`;
   const read = () => { Object.assign(po, { vendor_id: $('#e-vendor').value, job_id: $('#e-job').value, po_date: $('#e-date').value, delivery_date: $('#e-del').value, terms: $('#e-terms').value, tax_pct: num($('#e-tax').value),
-    retainage_pct: $('#e-ret') ? num($('#e-ret').value) : 0, description: $('#e-desc').value, ship_to: $('#e-ship').value, instructions: $('#e-ins').value }); };
+    retainage_pct: $('#e-ret') ? num($('#e-ret').value) : 0, description: $('#e-desc').value, ship_to: $('#e-ship').value, instructions: $('#e-ins').value }); if ($('#e-from')) E.from = $('#e-from').value; };
+  if ($('#e-from')) { const comb = () => { const c = cardDesc($('#e-from').value, $('#e-desc').value), full = [$('#e-from').value.trim(), $('#e-desc').value.trim()].filter(Boolean).join(' - ');
+      $('#e-comb').textContent = c ? `Goes to Foundation as: ${c}${full.length > 60 ? ' (cut to 60 characters)' : ''}` : ''; }; $('#e-from').oninput = comb; $('#e-desc').oninput = comb; comb(); }
   const tot = () => { const sub = r2(E.lines.reduce((a, l) => a + r2(num(l.qty) * num(l.unit_cost)), 0)); const tax = r2(E.lines.filter(l => l.taxable).reduce((a, l) => a + r2(num(l.qty) * num(l.unit_cost)), 0) * num($('#e-tax').value) / 100);
     $('#t-sub').textContent = money(sub); $('#t-tax').textContent = money(tax); $('#t-tot').textContent = money(sub + tax); };
   const drawLines = () => { $('#lines').innerHTML = linesTable(E.lines, locked, false); wireLines(E.lines, tot, drawLines, () => vendor($('#e-vendor').value)); tot(); };
@@ -307,7 +329,7 @@ function viewEdit() {
     $('#ship-off').onclick = () => { read(); E.ship = 'office'; po.ship_to = officeShip(); render(); };
     $('#e-ship').oninput = () => { if (E.ship !== 'custom') { E.ship = 'custom'; $('#ship-job').className = 'sm sec'; $('#ship-off').className = 'sm sec'; } };
   }
-  $('#e-vendor').onchange = () => { read(); const v = vendor(po.vendor_id); vendorDefaults(E.lines, v); if (v.terms && (!po.terms || po.terms === S().terms)) po.terms = v.terms; render(); };
+  $('#e-vendor').onchange = () => { read(); const v = vendor(po.vendor_id); if (isCard(v) && !String(E.from || '').trim() && E.ai && E.ai.vendor && E.ai.vendor.name) E.from = E.ai.vendor.name.slice(0, 40); vendorDefaults(E.lines, v); if (v.terms && (!po.terms || po.terms === S().terms)) po.terms = v.terms; render(); };
   $('#back').onclick = () => { A.edit = null; render(); };
   const err = t => { $('#e-err').textContent = t || ''; };
   if ($('#ai-read')) {
@@ -333,6 +355,8 @@ function viewEdit() {
   const save = async issue => {
     read(); err();
     if (!po.vendor_id) return err('Choose the vendor.');
+    const card = isCard(vendor(po.vendor_id));
+    if (card && !String(E.from || '').trim()) return err(`Enter who this was purchased from. ${vendor(po.vendor_id).name} is a card, so the PO needs the store or supplier.`);
     if (!po.po_date) return err('Enter the date.');
     const lines = cleanLines(E.lines);
     if (!lines.length) return err('Add at least one item with a description.');
@@ -342,7 +366,7 @@ function viewEdit() {
       if (miss >= 0) return err(po.job_id ? `Line ${miss + 1} needs a cost code and a cost class before issuing.` : `This PO has no job, so line ${miss + 1} needs a G/L account before issuing. Or choose the job.`);
       if (lines.some(l => !l.amount)) return err('Every line needs an amount before issuing.');
     }
-    const row = { kind: po.kind, vendor_id: po.vendor_id, job_id: po.job_id || null, po_date: po.po_date, delivery_date: po.delivery_date || null, description: po.description.trim() || null, ship_to: po.ship_to.trim() || null,
+    const row = { kind: po.kind, vendor_id: po.vendor_id, job_id: po.job_id || null, po_date: po.po_date, delivery_date: po.delivery_date || null, description: (card ? cardDesc(E.from, po.description) : po.description.trim()) || null, ship_to: po.ship_to.trim() || null,
       instructions: po.instructions.trim() || null, terms: po.terms.trim() || null, retainage_pct: po.retainage_pct, tax_pct: po.tax_pct, status: issue ? 'issued' : 'draft' };
     try {
       let id = po.id, newNo = '';
@@ -613,7 +637,7 @@ async function printDoc(poId, coNo) {
     <table class="top"><tr><td style="width:55%">${logo ? `<img src="${logo}" alt="" style="height:64px;display:block;margin-bottom:6px">` : ''}<div style="${logo ? 'font-weight:bold' : 'font-size:18px;font-weight:bold;color:#1A4780'}">${nl(s.company.split('\n')[0])}</div><div>${nl(s.company.split('\n').slice(1).join('\n'))}</div></td>
       <td class="r"><h1>${esc(title)}</h1><div style="font-size:16px;margin-top:4px"><b>${co ? 'To ' + (po.kind === 'sub' ? 'subcontract, PO' : 'PO') + ' no. ' : 'PO No. '}${esc(S().printPrefix + po.po_no)}</b></div><div>Date: ${mdy(co ? co.co_date : po.po_date)}</div>${!co && po.delivery_date ? `<div>Needed by: ${mdy(po.delivery_date)}</div>` : ''}
         ${(co ? co.status : po.status) === 'void' ? '<div class="void">VOID</div>' : (co ? co.status === 'pending' : po.status === 'draft') ? '<div style="color:#b45309;font-weight:bold">DRAFT, NOT ISSUED</div>' : ''}</td></tr></table>
-    <table class="top" style="margin-top:14px"><tr><td style="width:49%"><div class="box"><div class="lbl">Vendor</div><b>${esc(v.name || '')}</b><br>${nl([v.address1, v.address2, [v.city, v.state].filter(Boolean).join(', ') + (v.zip ? ' ' + v.zip : '')].filter(x => x && x.trim()).join('\n'))}${v.contact ? '<br>Attn: ' + esc(v.contact) : ''}${v.phone ? '<br>' + esc(v.phone) : ''}</div></td>
+    <table class="top" style="margin-top:14px"><tr><td style="width:49%"><div class="box"><div class="lbl">Vendor</div>${isCard(v) && String(po.description || '').includes(' - ') ? `<b>${esc(splitCardDesc(po.description)[0])}</b><br>Paid with the ${esc(v.name || '')} card` : `<b>${esc(v.name || '')}</b><br>${nl([v.address1, v.address2, [v.city, v.state].filter(Boolean).join(', ') + (v.zip ? ' ' + v.zip : '')].filter(x => x && x.trim()).join('\n'))}${v.contact ? '<br>Attn: ' + esc(v.contact) : ''}${v.phone ? '<br>' + esc(v.phone) : ''}`}</div></td>
       <td style="width:2%"></td><td style="width:49%"><div class="box"><div class="lbl">${co && !String(po.ship_to || '').trim() ? 'Job' : 'Ship to'}</div>${String(po.ship_to || '').trim() ? nl(po.ship_to) + '<br>' : ''}${po.job_id ? `<b>Job ${esc(jobLabel(po.job_id))}</b>` : ''}${!co && po.terms ? '<br>Terms: ' + esc(po.terms) : ''}</div></td></tr></table>
     ${co ? `<p><b>Change:</b> ${esc(co.description || '')}</p>` : po.description ? `<p><b>${esc(po.description)}</b></p>` : '<p></p>'}
     <table class="items"><tr><th style="width:30px">#</th><th style="width:80px">Item</th><th>Description</th><th class="r" style="width:60px">Qty</th><th style="width:50px">Unit</th><th class="r" style="width:90px">Unit cost</th><th class="r" style="width:100px">Amount</th></tr>
@@ -653,7 +677,7 @@ function vendorForm(v, pre, onSaved) {
     <div class="err" id="vf-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="vf-go">Save</button></div>`);
   $('#vf-go', m.el).onclick = async () => {
     const g = id => $('#' + id, m.el).value.trim();
-    const row = { vendor_no: g('vf-no'), name: g('vf-name'), address1: g('vf-a1') || null, address2: g('vf-a2') || null, city: g('vf-city') || null, state: g('vf-st').toUpperCase() || null, zip: g('vf-zip') || null, contact: g('vf-con') || null, phone: g('vf-ph') || null, email: g('vf-em') || null, terms: g('vf-terms') || null, gl_account: g('vf-gl') || null, cost_code: g('vf-cc').split(/\s/)[0] || null, cost_class: g('vf-cl').split(/\s/)[0] || null, active: $('#vf-act', m.el).checked };
+    const row = { vendor_no: g('vf-no'), name: g('vf-name'), address1: g('vf-a1') || null, address2: g('vf-a2') || null, city: g('vf-city') || null, state: g('vf-st').toUpperCase() || null, zip: g('vf-zip') || null, contact: g('vf-con') || null, phone: g('vf-ph') || null, email: g('vf-em') || null, terms: g('vf-terms') || null, gl_account: glClean(g('vf-gl')) || null, cost_code: codeClean(g('vf-cc')) || null, cost_class: codeClean(g('vf-cl')) || null, active: $('#vf-act', m.el).checked };
     if (!row.vendor_no || !row.name) return $('#vf-err', m.el).textContent = 'Vendor number and name are required.';
     if (D.vendors.some(x => x.id !== (v && v.id) && x.vendor_no.toLowerCase() === row.vendor_no.toLowerCase())) return $('#vf-err', m.el).textContent = 'Another vendor already has that number.';
     const r = v ? await sb.from('po_vendors').update(row).eq('id', v.id) : await sb.from('po_vendors').insert(row).select('id').single();
@@ -683,7 +707,7 @@ function vendorImport() {
     const add = [], upd = []; const seen = new Set();
     for (const r of rows) { const k = r[0].toLowerCase(); if (seen.has(k)) continue; seen.add(k);
       const row = { vendor_no: r[0].slice(0, 30), name: r[1], address1: r[2] || null, city: r[3] || null, state: (r[4] || '').toUpperCase().slice(0, 2) || null, zip: r[5] || null, phone: r[6] || null, email: r[7] || null };
-      if (r[8]) row.gl_account = r[8]; if (r[9]) row.cost_code = r[9].split(/\s/)[0]; if (r[10]) row.cost_class = r[10].split(/\s/)[0];
+      if (r[8]) row.gl_account = glClean(r[8]); if (r[9]) row.cost_code = codeClean(r[9]); if (r[10]) row.cost_class = codeClean(r[10]);
       const ex = D.vendors.find(v => v.vendor_no.toLowerCase() === k); if (ex) upd.push([ex.id, row]); else add.push(row); }
     try { if (add.length) must(await sb.from('po_vendors').insert(add)); for (const [id, row] of upd) must(await sb.from('po_vendors').update(row).eq('id', id)); }
     catch (e) { return $('#vi-err', m.el).textContent = errMsg(e); }
@@ -755,7 +779,7 @@ function viewExport() {
     : needGl(pos, cos) && !S().glExport ? 'A PO in this list has no job, so Foundation needs its G/L account. In Settings, tick "Add the G/L account as a last column in both files", and add that column to the end of both import layouts in Foundation.' : '';
   if (warn.length || stop) $('#x-err').textContent = [stop].concat(warn).filter(Boolean).join(' ');
   if (stop && $('#x-go')) $('#x-go').disabled = true;
-  $$('[data-gl]').forEach(inp => inp.onchange = async () => { const [id, co] = inp.dataset.gl.split('|'), val = inp.value.trim().split(/\s/)[0] || null; inp.disabled = true;
+  $$('[data-gl]').forEach(inp => inp.onchange = async () => { const [id, co] = inp.dataset.gl.split('|'), val = glClean(inp.value) || null; inp.disabled = true;
     const r = await sb.from('po_lines').update({ gl_account: val }).eq('po_id', id).eq('co_no', Number(co)); if (r.error) { inp.disabled = false; return $('#x-err').textContent = errMsg(r.error); }
     await refresh(); toast(val ? 'G/L account set' : 'G/L account cleared', 'ok'); });
   if ($('#x-go')) $('#x-go').onclick = () => { const f = foundationFiles(pos, cos); const tag = today();
@@ -785,7 +809,8 @@ function viewSettings() {
       <div><label>Office ship-to address</label><textarea id="s-ship" rows="5">${esc(officeShip())}</textarea><div class="small muted">POs ship to the job's site address unless you click Office on the PO.</div></div>
       <div><label>Cost classes (one per line: number - name)</label><textarea id="s-cc" rows="5">${esc(s.costClasses)}</textarea></div>
       <div><label>Cost codes (one per line: number - description)</label><textarea id="s-codes" rows="5">${esc(s.costCodes)}</textarea></div>
-      <div><label>G/L accounts to pick from (one per line: number - name)</label><textarea id="s-gls" rows="5" placeholder="e.g. 6500 - Shop supplies">${esc(s.glAccounts)}</textarea><div class="small muted">Used on POs with no job. You can still type any account on a PO.</div></div></div>
+      <div><label>G/L accounts to pick from (one per line: number - name)</label><textarea id="s-gls" rows="5" placeholder="e.g. 6500 - Shop supplies">${esc(s.glAccounts)}</textarea><div class="small muted">Used on POs with no job. You can still type any account on a PO.</div></div>
+      <div><label>Credit card vendors (one per line, part of the name is enough)</label><textarea id="s-cards" rows="3">${esc(s.cardVendors)}</textarea><div class="small muted">A PO on one of these asks who it was purchased from, and puts that at the front of the description.</div></div></div>
     <label>Note printed at the bottom of every PO</label><textarea id="s-notes" rows="2">${esc(s.notes)}</textarea>
     <h3>Foundation files</h3>
     <div class="grid"><div><label>Type value for a purchase order</label><input id="s-tp" value="${esc(s.typePo)}"></div><div><label>Type value for a subcontract</label><input id="s-ts" value="${esc(s.typeSub)}"></div>
@@ -822,7 +847,7 @@ function viewSettings() {
     const r = await sb.rpc('po_ai_set_key', { p_key: '' }); if (r.error) return aiErr(errMsg(r.error)); await refresh(); toast('Key removed', 'ok'); };
   $('#s-save').onclick = async () => {
     const next = Math.floor(num($('#s-next').value)); if (!(next > 0)) return $('#s-err').textContent = 'Check the next PO number.';
-    const data = { company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), costCodes: $('#s-codes').value.trim(), glAccounts: $('#s-gls').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked, glExport: $('#s-gl').checked, printPrefix: $('#s-pre').value.trim(), printLogo: $('#s-logo').checked, aiModel: S().aiModel };
+    const data = { company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), costCodes: $('#s-codes').value.trim(), glAccounts: $('#s-gls').value.trim(), cardVendors: $('#s-cards').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked, glExport: $('#s-gl').checked, printPrefix: $('#s-pre').value.trim(), printLogo: $('#s-logo').checked, aiModel: S().aiModel };
     const r = await sb.from('po_settings').update({ data, next_no: next }).eq('id', 1); if (r.error) return $('#s-err').textContent = errMsg(r.error);
     await refresh(); toast('Settings saved', 'ok');
   };
