@@ -519,9 +519,9 @@ async function fileForAi(f) {
     return { media: 'image/jpeg', data: await b64(blob) };
   } finally { URL.revokeObjectURL(url); }
 }
-async function askClaude(f, onTick) {
+async function askClaude(f, onTick, prompt) {
   const doc = await fileForAi(f);
-  const id = must(await sb.rpc('po_read_start', { p_name: f.name, p_media: doc.media, p_data: doc.data, p_prompt: AI_PROMPT, p_model: S().aiModel }));
+  const id = must(await sb.rpc('po_read_start', { p_name: f.name, p_media: doc.media, p_data: doc.data, p_prompt: prompt || AI_PROMPT, p_model: S().aiModel }));
   const t0 = Date.now();
   for (;;) {
     await new Promise(r => setTimeout(r, AI_WAIT));
@@ -845,7 +845,7 @@ async function fileTicket(t) {
     if (pg.file_id) continue;
     const d = must(await sb.from('po_ticket_pages').select('data').eq('id', pg.id).single());
     if (!d || !d.data) continue;
-    const name = `Delivery ticket ${day} ${t.employee_name || ''}${pgs.length > 1 ? ' page ' + pg.page_no : ''}`.replace(/\s+/g, ' ').trim() + '.jpg';
+    const name = `Delivery ticket ${day} ${t.employee_name || ''}${pgs.length > 1 ? ' page ' + pg.page_no : ''}`.replace(/\s+/g, ' ').trim() + (pg.mime === 'application/pdf' ? '.pdf' : '.jpg');
     const fid = await uploadDoc(t.po_id, 0, new File([b64Blob(d.data, pg.mime || 'image/jpeg')], name, { type: pg.mime || 'image/jpeg' }));
     must(await sb.from('po_ticket_pages').update({ file_id: fid, data: null }).eq('id', pg.id));
   }
@@ -873,11 +873,66 @@ async function viewTicket(t) {
     const out = [];
     for (const pg of pagesOf(t.id)) {
       const f = pg.file_id && D.files.find(x => x.id === pg.file_id);
-      if (f) { const r = await sb.storage.from(BUCKET).createSignedUrl(f.path, 300); if (r.error) throw r.error; out.push(r.data.signedUrl); }
-      else { const d = must(await sb.from('po_ticket_pages').select('data').eq('id', pg.id).single()); if (d && d.data) out.push(`data:${pg.mime || 'image/jpeg'};base64,${d.data}`); }
+      if (f) { const r = await sb.storage.from(BUCKET).createSignedUrl(f.path, 300); if (r.error) throw r.error; out.push(pg.mime === 'application/pdf' ? { pdf: r.data.signedUrl } : r.data.signedUrl); }
+      else { const d = must(await sb.from('po_ticket_pages').select('data').eq('id', pg.id).single()); if (d && d.data) out.push(pg.mime === 'application/pdf' ? { pdf: URL.createObjectURL(b64Blob(d.data, 'application/pdf')) } : `data:${pg.mime || 'image/jpeg'};base64,${d.data}`); }
     }
-    $('#tk-img', m.el).innerHTML = out.length ? out.map((u, i) => `<a href="${esc(u)}" target="_blank" rel="noopener"><img src="${esc(u)}" alt="Page ${i + 1}" style="max-width:100%;border:1px solid var(--line);border-radius:6px;margin-bottom:8px"></a>`).join('') : '<p class="muted">The photo is no longer stored.</p>';
+    $('#tk-img', m.el).innerHTML = out.length ? out.map((u, i) => u.pdf ? `<p><a href="${esc(u.pdf)}" target="_blank" rel="noopener"><b>Open the PDF (page ${i + 1})</b></a></p>` : `<a href="${esc(u)}" target="_blank" rel="noopener"><img src="${esc(u)}" alt="Page ${i + 1}" style="max-width:100%;border:1px solid var(--line);border-radius:6px;margin-bottom:8px"></a>`).join('') : '<p class="muted">The photo is no longer stored.</p>';
   } catch (e) { $('#tk-img', m.el).innerHTML = `<p class="err">${esc(errMsg(e))}</p>`; }
+}
+const TICKET_PROMPT = `This is a delivery ticket, packing slip or bill of lading for material delivered to Waters Mechanical, Inc. (the customer).
+
+Reply with ONE JSON object and nothing else (no code fences), in exactly this shape:
+{"readable":true,"po_numbers":[],"vendor":null,"ticket_no":null,"date":null,"items":[{"description":"","qty":null}],"notes":null}
+
+Rules:
+- po_numbers: every value printed or handwritten as the CUSTOMER'S purchase order number (labels such as PO, P.O. No, Cust PO, Customer PO, Purchase Order, Your Order). Waters Mechanical PO numbers usually start with WM. Copy each one exactly as written. Do not include the vendor's own order, invoice, ticket, tracking or job numbers. Use an empty list if there is none or you are not sure.
+- vendor: the company that sold or shipped the material. ticket_no: the vendor's ticket or packing slip number. date: YYYY-MM-DD.
+- items: up to 30 lines of what was delivered, with the quantity as printed.
+- notes: anything written about shortages, backorders or damage, otherwise null.
+- If something is not on the ticket use null. Never guess. If you cannot read it, set readable to false.`;
+// The one PO these numbers point to: as written, without the printed letters (WM), or digits only. Same rule the field page uses.
+function findPoByNumbers(nums) {
+  const pfx = String(S().printPrefix || '').toUpperCase().replace(/[^A-Z0-9]/g, ''), c = new Set();
+  for (const n of nums || []) { const v = String(n || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); if (!v) continue; c.add(v); if (pfx && v.startsWith(pfx) && v.length > pfx.length) c.add(v.slice(pfx.length)); const d = v.replace(/\D/g, ''); if (d.length >= 3) c.add(d); }
+  const hit = D.pos.filter(p => p.status !== 'void' && c.has(String(p.po_no).toUpperCase().replace(/[^A-Z0-9]/g, '')));
+  return hit.length === 1 ? hit[0] : null;
+}
+// The office adds a delivery ticket that came by email, fax or hand.
+function ticketForm() {
+  const pos = D.pos.filter(p => p.status !== 'void'), files = [];
+  const m = modal(`<h2>Add a delivery ticket</h2>
+    <label>Ticket (photos or a PDF, up to 4 files)</label><input type="file" id="tf-file" accept="image/*,application/pdf,.pdf" multiple><div class="small muted" id="tf-names"></div>
+    <div class="grid"><div><label>PO</label><select id="tf-po"><option value="">${D.ai.has_key ? 'Let the reader find the PO number' : 'Not sure yet'}</option>${pos.map(p => `<option value="${p.id}">${esc(p.po_no)} · ${esc(vendor(p.vendor_id).name || '')}${p.description ? ' · ' + esc(p.description) : ''}</option>`).join('')}</select></div>
+      <div><label>Job</label><select id="tf-job"><option value="">—</option>${D.jobs.filter(j => j.active).map(j => `<option value="${j.id}">${esc(jobLabel(j.id))}</option>`).join('')}</select></div></div>
+    <label>Did everything arrive in good shape?</label><select id="tf-ok"><option value="yes">Yes, all of it</option><option value="no">No, something is missing or damaged</option></select>
+    <label>Note</label><input id="tf-note" maxlength="500" placeholder="Optional. Required if something is missing or damaged.">
+    <div class="err" id="tf-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="tf-go">Add ticket</button></div>`);
+  const q = id => $('#' + id, m.el), err = t => { q('tf-err').textContent = t || ''; };
+  q('tf-po').onchange = () => { const p = D.pos.find(x => x.id === q('tf-po').value); if (p && p.job_id) q('tf-job').value = p.job_id; };
+  q('tf-file').onchange = () => { files.length = 0; files.push(...q('tf-file').files); q('tf-names').textContent = files.map(f => f.name).join(', '); };
+  q('tf-go').onclick = async () => {
+    err(); const note = q('tf-note').value.trim(), problem = q('tf-ok').value === 'no', poId = q('tf-po').value || null;
+    if (!files.length) return err('Choose the ticket file first.');
+    if (files.length > 4) return err('Up to 4 files at a time.');
+    if (problem && !note) return err('Say what is missing or damaged.');
+    q('tf-go').disabled = true; const say = t => { q('tf-go').textContent = t; };
+    try {
+      say('Saving…'); const pages = [];
+      for (const f of files) { const d = await fileForAi(f); pages.push({ mime: d.media, data: d.data }); }
+      const who = 'Office' + ($('#who').textContent ? ' (' + $('#who').textContent.split('@')[0] + ')' : '');
+      const t = must(await sb.from('po_tickets').insert({ employee_name: who, job_id: q('tf-job').value || null, note: note || null, problem, po_id: poId, matched_by: poId ? 'office' : null }).select('*').single());
+      for (let i = 0; i < pages.length; i++) must(await sb.from('po_ticket_pages').insert({ ticket_id: t.id, page_no: i + 1, mime: pages[i].mime, data: pages[i].data }));
+      let found = null, msg = 'Ticket added';
+      if (!poId && D.ai.has_key) {
+        say('Looking for the PO number…');
+        try { const r = await askClaude(files[0], null, TICKET_PROMPT); found = findPoByNumbers(r.po_numbers);
+          must(await sb.from('po_tickets').update({ read: r, read_at: new Date().toISOString(), po_id: found ? found.id : null, matched_by: found ? 'reader' : null, job_id: t.job_id || (found && found.job_id) || null }).eq('id', t.id));
+          msg = found ? `Ticket added and matched to PO ${found.po_no}` : 'Ticket added. No PO number could be matched, so it is waiting for you to pick the PO.';
+        } catch (x) { msg = 'Ticket added, but it could not be read: ' + errMsg(x); }
+      } else if (poId) msg = 'Ticket added to PO ' + (D.pos.find(p => p.id === poId) || {}).po_no;
+      m.close(); A.tk = found || poId ? 'all' : 'need'; await refresh(); toast(msg, found || poId ? 'ok' : '', 6000);
+    } catch (x) { q('tf-go').disabled = false; say('Add ticket'); err(errMsg(x)); }
+  };
 }
 function ticketRead(t) {
   const r = t.read || {}, bits = [];
@@ -897,8 +952,8 @@ function viewTickets() {
     return `<option value="">Choose the PO</option>${same.length ? `<optgroup label="Job ${esc(jobLabel(t.job_id))}">${same.map(o).join('')}</optgroup>` : ''}${rest.length ? `<optgroup label="Other jobs">${rest.map(o).join('')}</optgroup>` : ''}`; };
   $('#view').innerHTML = `<div class="card"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Delivery tickets</h2>
       <select id="tk-f" style="width:auto"><option value="need" ${A.tk === 'need' ? 'selected' : ''}>Need a PO (${need})</option><option value="prob" ${A.tk === 'prob' ? 'selected' : ''}>Missing or damaged (${D.tickets.filter(t => t.problem).length})</option><option value="all" ${A.tk === 'all' ? 'selected' : ''}>All (${D.tickets.length})</option></select>
-      <button type="button" class="sec sm" id="tk-re">Refresh</button></div>
-    <p class="small muted" style="margin:6px 0 10px">Foremen send these from <b>${esc(location.origin + location.pathname.replace(/[^/]*$/, ''))}ticket.html</b>. A ticket with a PO number that can be read is put on that PO's documents by itself. The rest wait here.</p>
+      <button type="button" class="sm" id="tk-add">+ Add a ticket</button><button type="button" class="sec sm" id="tk-re">Refresh</button></div>
+    <p class="small muted" style="margin:6px 0 10px">The office can add one here with <b>+ Add a ticket</b>. Foremen send these from <b>${esc(location.origin + location.pathname.replace(/[^/]*$/, ''))}ticket.html</b>. A ticket with a PO number that can be read is put on that PO's documents by itself. The rest wait here.</p>
     ${rows.length ? `<div class="tablewrap"><table><tr><th>Sent</th><th>Job</th><th>On the ticket</th><th>From the foreman</th><th>PO</th><th></th></tr>${rows.map(t => { const po = D.pos.find(p => p.id === t.po_id); return `<tr data-tk="${t.id}">
       <td><b>${esc(stamp(t.created_at))}</b><div class="small muted">${esc(t.employee_name || '')}</div></td><td>${esc(jobLabel(t.job_id))}</td><td class="small">${ticketRead(t)}</td>
       <td class="small">${t.problem ? '<span class="pill warn">Missing or damaged</span><br>' : 'Everything arrived'}${t.note ? `${t.problem ? '' : '<br>'}${esc(t.note)}` : ''}</td>
@@ -909,6 +964,7 @@ function viewTickets() {
   const err = x => { $('#tk-err').textContent = x ? errMsg(x) : ''; };
   $('#tk-f').onchange = () => { A.tk = $('#tk-f').value; render(); };
   $('#tk-re').onclick = async () => { $('#tk-re').disabled = true; try { await refresh(); } catch (e) { err(e); } };
+  $('#tk-add').onclick = () => ticketForm();
   $$('[data-tk]').forEach(tr => { const t = D.tickets.find(x => x.id === tr.dataset.tk);
     $('[data-view]', tr).onclick = () => viewTicket(t);
     if ($('[data-chg]', tr)) $('[data-chg]', tr).onclick = ev => { ev.preventDefault(); $('[data-pick]', tr).hidden = false; };
