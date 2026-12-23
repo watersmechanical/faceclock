@@ -1264,8 +1264,56 @@ do $$ begin
 exception when others then raise notice 'Could not schedule the emails: %', sqlerrm;
 end $$;
 
+-- ===== Version 2.31: punch review queue =====
+-- How close the face match was (lower is closer), and who checked a punch in the Review tab.
+alter table public.punches add column if not exists match_dist real;
+alter table public.punches add column if not exists reviewed_by text;
+alter table public.punches add column if not exists reviewed_at timestamptz;
+
+create or replace function public.fc_punch_who() returns trigger language plpgsql as $$
+declare who text := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text);
+begin
+  if tg_op = 'INSERT' then
+    new.entered_by := case when new.method = 'admin' then who else null end;
+    new.edited_by := null; new.edited_at := null;
+    new.reviewed_by := null; new.reviewed_at := null;
+    if new.method not in ('face', 'mobile') then new.match_dist := null; end if;
+  else
+    new.entered_by := old.entered_by;
+    new.match_dist := old.match_dist;
+    if row(new.kind, new.ts, new.site_id, new.job_id, new.note) is distinct from row(old.kind, old.ts, old.site_id, old.job_id, old.note) then
+      new.edited_by := who; new.edited_at := now();
+      new.reviewed_by := null; new.reviewed_at := null;        -- a changed punch needs a fresh look
+    else
+      new.edited_by := old.edited_by; new.edited_at := old.edited_at;
+      if coalesce(current_setting('fc.review', true), '') <> '1' then
+        new.reviewed_by := old.reviewed_by; new.reviewed_at := old.reviewed_at;   -- only review_punches() can mark a punch reviewed
+      end if;
+    end if;
+  end if;
+  return new;
+end $$;
+
+-- Admin: mark punches as reviewed (or put them back in the queue).
+create or replace function public.review_punches(p_ids uuid[], p_done boolean default true) returns int
+language plpgsql security definer set search_path = public as $$
+declare n int; who text := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text);
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  perform set_config('fc.review', '1', true);
+  update public.punches
+     set reviewed_by = case when p_done then who end,
+         reviewed_at = case when p_done then now() end
+   where id = any(p_ids);
+  get diagnostics n = row_count;
+  perform set_config('fc.review', '', true);
+  return n;
+end $$;
+revoke all on function public.review_punches(uuid[], boolean) from public, anon;
+grant execute on function public.review_punches(uuid[], boolean) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 20 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 21 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

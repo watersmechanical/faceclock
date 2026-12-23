@@ -1370,8 +1370,56 @@ do $$ begin
 exception when others then raise notice 'Could not schedule the emails: %', sqlerrm;
 end $$;
 
+-- ===== Version 2.31: punch review queue =====
+-- How close the face match was (lower is closer), and who checked a punch in the Review tab.
+alter table public.punches add column if not exists match_dist real;
+alter table public.punches add column if not exists reviewed_by text;
+alter table public.punches add column if not exists reviewed_at timestamptz;
+
+create or replace function public.fc_punch_who() returns trigger language plpgsql as $$
+declare who text := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text);
+begin
+  if tg_op = 'INSERT' then
+    new.entered_by := case when new.method = 'admin' then who else null end;
+    new.edited_by := null; new.edited_at := null;
+    new.reviewed_by := null; new.reviewed_at := null;
+    if new.method not in ('face', 'mobile') then new.match_dist := null; end if;
+  else
+    new.entered_by := old.entered_by;
+    new.match_dist := old.match_dist;
+    if row(new.kind, new.ts, new.site_id, new.job_id, new.note) is distinct from row(old.kind, old.ts, old.site_id, old.job_id, old.note) then
+      new.edited_by := who; new.edited_at := now();
+      new.reviewed_by := null; new.reviewed_at := null;        -- a changed punch needs a fresh look
+    else
+      new.edited_by := old.edited_by; new.edited_at := old.edited_at;
+      if coalesce(current_setting('fc.review', true), '') <> '1' then
+        new.reviewed_by := old.reviewed_by; new.reviewed_at := old.reviewed_at;   -- only review_punches() can mark a punch reviewed
+      end if;
+    end if;
+  end if;
+  return new;
+end $$;
+
+-- Admin: mark punches as reviewed (or put them back in the queue).
+create or replace function public.review_punches(p_ids uuid[], p_done boolean default true) returns int
+language plpgsql security definer set search_path = public as $$
+declare n int; who text := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text);
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  perform set_config('fc.review', '1', true);
+  update public.punches
+     set reviewed_by = case when p_done then who end,
+         reviewed_at = case when p_done then now() end
+   where id = any(p_ids);
+  get diagnostics n = row_count;
+  perform set_config('fc.review', '', true);
+  return n;
+end $$;
+revoke all on function public.review_punches(uuid[], boolean) from public, anon;
+grant execute on function public.review_punches(uuid[], boolean) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 20 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 21 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -1380,7 +1428,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.30';
+const APP_VERSION = '2.31';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -1865,6 +1913,9 @@ const Q = {
       while (q.length) {
         const row = q[0];
         const { error } = await S.sb.from('punches').insert(row);
+        if (error && row.match_dist !== undefined && (error.code === 'PGRST204' || /match_dist/.test(error.message || ''))) {
+          q = this.get().map(x => { if (x.client_id !== row.client_id) return x; const { match_dist, ...rest } = x; return rest; }); this.set(q); continue;
+        }
         if (error && error.code !== '23505') {
           if (!error.code || isNetErr(error)) break;          // offline: try later
           const f = this.failed(); f.push({ row, error: errMsg(error), at: new Date().toISOString() }); LS.set('fc.failed', f);
@@ -1897,6 +1948,8 @@ function empStatus(empId) {
   return { state: last.kind === 'break_start' ? 'break' : 'working', last, since, site, job, via };
 }
 
+// Which database update has been run (face-match scores are only saved from update 21 on)
+function kioskDbv() { if (S.sb) S.sb.rpc('fc_schema_version').then(r => { if (!r.error) S.dbv = r.data; }, () => { }); }
 async function startKiosk(siteId) {
   stopKiosk();
   S.view = 'kiosk';
@@ -1921,7 +1974,8 @@ async function startKiosk(siteId) {
   renderSync(); renderOnClock();
   K.flushT = setInterval(() => Q.flush(), 15000);
   K.recentT = setInterval(refreshRecent, 60000);
-  K.dataT = setInterval(() => loadData(S.sb).catch(() => { }), 5 * 60000);
+  K.dataT = setInterval(() => { loadData(S.sb).catch(() => { }); kioskDbv(); }, 5 * 60000);
+  kioskDbv();
   K.onOnline = () => { Q.flush(); refreshRecent(); renderSync(); };
   window.addEventListener('online', K.onOnline); window.addEventListener('offline', renderSync);
   K.onVis = () => { if (document.visibilityState === 'visible') requestWake(); };
@@ -2056,6 +2110,7 @@ function handleDetection(det) {
     return;
   }
   const lb = locationBlock(); if (lb) { setMsg(lb); return; }
+  K.lastMatch = { id: m.emp.id, dist: m.dist };
   openActionPanel(m.emp, 'face', snapPhoto(K.video));
 }
 
@@ -2120,6 +2175,7 @@ function recordPunch(emp, kind, method, jobId, photo, cc) {
     job_id: jobId || null, photo: photo || null, lat: K.pos ? K.pos.lat : null, lng: K.pos ? K.pos.lng : null
   };
   if (cc) row.cost_code = cc;
+  if (method === 'face' && S.dbv >= 21 && K.lastMatch && K.lastMatch.id === emp.id) row.match_dist = Math.round(K.lastMatch.dist * 1000) / 1000;
   const q = Q.get(); q.push(row); Q.set(q);
   K.cooldown[emp.id] = Date.now(); LS.set('fc.cooldown', K.cooldown);
   renderOnClock(); renderSync();
@@ -2613,13 +2669,13 @@ async function mobilePunch(emp, kind) {
   try { stream = await startCamera($('#mp-v', el)); } catch (e) { return fail('Camera: ' + errMsg(e)); }
   try { await Face.load(); } catch (e) { return fail('Face check needs internet to start. Try again when you have signal.'); }
   msg('Look at the camera');
-  const v = $('#mp-v', el); const t0 = Date.now(); let hits = 0, photo = null;
+  const v = $('#mp-v', el); const t0 = Date.now(); let hits = 0, photo = null, score = null;
   while (running && Date.now() - t0 < 20000) {
     let d = null; try { d = v.readyState >= 2 ? await Face.detect(v) : null; } catch (e) { }
     if (!running) return;
     if (d) {
       const best = Math.min(...emp.face_descriptors.map(x => dist(d.descriptor, x)));
-      if (best < settings().matchThreshold) { if (++hits >= 2) { photo = snapPhoto(v); break; } msg('Hold still…'); }
+      if (best < settings().matchThreshold) { if (++hits >= 2) { photo = snapPhoto(v); score = best; break; } msg('Hold still…'); }
       else { hits = 0; msg('That doesn\'t look like ' + emp.name.split(' ')[0] + '. Try again in better light.'); }
     } else msg('Look at the camera');
     await new Promise(r => setTimeout(r, 250));
@@ -2629,6 +2685,8 @@ async function mobilePunch(emp, kind) {
   const row = { client_id: uuid(), employee_id: emp.id, site_id: kind === 'in' && jobPlace(empJob(jobId)) ? jobPlace(empJob(jobId)).id : null, kind, ts: new Date().toISOString(), method: 'mobile', job_id: jobId || null,
     photo: settings().savePhotos ? photo : null, lat: pos.lat, lng: pos.lng, note: note || null };
   if (cc) { row.cost_code = cc; LS.set('fc.mobileCC', cc); }
+  if (S.dbv == null) { try { const r = await S.sb.rpc('fc_schema_version'); if (!r.error) S.dbv = r.data; } catch (e) { } }
+  if (S.dbv >= 21 && score != null) row.match_dist = Math.round(score * 1000) / 1000;
   const q = Q.get(); q.push(row); Q.set(q);
   if (jobEl) LS.set('fc.mobileJob', jobId);
   m.close();
@@ -2640,7 +2698,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 20;
+const SCHEMA_VERSION = 21;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -2892,7 +2950,7 @@ async function needsWeekReview(emp) {
 }
 
 /* ===================== admin ===================== */
-const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['perdiem', 'Per diem'], ['jobhrs', 'Job hours'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['access', 'Access'], ['settings', 'Settings']];
+const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['review', 'Review'], ['perdiem', 'Per diem'], ['jobhrs', 'Job hours'], ['attend', 'Attendance'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['access', 'Access'], ['settings', 'Settings']];
 const A = { tab: 'time', idleT: null };
 function db() { return S.admin.db; }
 
@@ -2909,8 +2967,8 @@ function renderAdmin(tab) {
   if (temp) $('#ad-back').onclick = backToClock;
   else { $('#ad-out').onclick = signOutDevice; $('#ad-kiosk').onclick = chooseKioskSite; }
   armIdle();
-  refreshLeaveBadge(); checkSchema(); tryReload();
-  ({ time: tabTime, now: tabNow, perdiem: tabPerDiem, jobhrs: tabJobHours, leave: tabLeave, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
+  refreshLeaveBadge(); reviewBadge(); checkSchema(); tryReload();
+  ({ time: tabTime, now: tabNow, review: tabReview, attend: tabAttendance, perdiem: tabPerDiem, jobhrs: tabJobHours, leave: tabLeave, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
 }
 function armIdle() {
   clearTimeout(A.idleT);
@@ -3100,6 +3158,238 @@ function exportFoundation(ts) {
   const warn = [];
   if (noCode.size) warn.push(`No Employee # for: ${[...noCode].join(', ')}. Add it under Employees → Edit so Foundation can match them.`);
   if (warn.length) toast(warn.join(' '), 'bad', 9000); else toast('Saved the Foundation file', 'ok');
+}
+/* ---------- punch review queue ---------- */
+const REVIEW_KINDS = { pin: 'PIN punch', weak: 'Weak face match', away: 'Phone away from site', nojob: 'No job', office: 'Office entry or change' };
+const REVIEW_DEFAULT = ['pin', 'weak', 'away', 'nojob'];
+function distText(d) { return d >= 1000 ? (d / 1609).toFixed(1) + ' miles' : Math.round(d * 3.28) + ' feet'; }
+function sitePlace(id) { const s = S.data.sites.find(x => x.id === id); return s && s.lat != null && s.lng != null ? s : null; }
+// Why a punch deserves a second look. lastIn = that person's clock-in before this punch.
+function reviewReasons(p, lastIn, st) {
+  const out = [];
+  if (p.method === 'pin') out.push({ k: 'pin', text: 'Clocked with a PIN instead of the face check' });
+  if (p.match_dist != null && p.match_dist >= st.matchThreshold - 0.04) out.push({ k: 'weak', text: 'The face match was close to the limit' });
+  if (p.method === 'mobile' && p.lat != null && p.lng != null) {
+    if (p.kind === 'in') {
+      const site = sitePlace(p.site_id) || jobPlace(S.data.jobs.find(j => j.id === p.job_id));
+      if (site) { const d = meters(p, site); if (d > (site.radius_m || 300)) out.push({ k: 'away', text: `Clocked in ${distText(d)} from ${site.name}` }); }
+    } else if (lastIn) {
+      const site = sitePlace(lastIn.site_id) || jobPlace(S.data.jobs.find(j => j.id === lastIn.job_id));
+      if (site) { const d = meters(p, site); if (d > Math.max(2 * (site.radius_m || 300), 800)) out.push({ k: 'away', text: `${KIND_LABEL[p.kind]} ${distText(d)} from ${site.name}` }); }
+    }
+  }
+  if (p.kind === 'in' && !p.job_id && S.data.jobs.some(j => j.active)) out.push({ k: 'nojob', text: 'Clocked in without a job' });
+  if (p.method === 'admin') out.push({ k: 'office', text: 'Entered by the office' });
+  else if (p.edited_by) out.push({ k: 'office', text: 'Changed by the office' });
+  return out;
+}
+async function reviewItems(fromYmd, toYmd) {
+  const st = settings();
+  const start = addDays(parseYmd(fromYmd), -2), end = addDays(parseYmd(toYmd), 1);
+  const rows = await fetchAll(() => db().from('punches').select('id,employee_id,site_id,kind,ts,method,job_id,lat,lng,note,entered_by,edited_by,edited_at,match_dist,reviewed_by,reviewed_at')
+    .gte('ts', start.toISOString()).lt('ts', end.toISOString()).order('ts').order('id'));
+  const lastIn = {}, items = [], fromMs = parseYmd(fromYmd).getTime();
+  for (const p of rows) {
+    const why = reviewReasons(p, lastIn[p.employee_id], st);
+    if (p.kind === 'in') lastIn[p.employee_id] = p;
+    if (why.length && new Date(p.ts).getTime() >= fromMs) items.push({ p, why });
+  }
+  return items.reverse();   // newest first
+}
+async function reviewBadge(fresh) {
+  const b = $('[data-tab=review]'); if (!b) return;
+  try {
+    if ((await dbVersion()) < 21) return;
+    if (fresh || !A.revBadge || Date.now() - A.revBadge.at > 120000) {
+      const items = await reviewItems(ymd(addDays(new Date(), -6)), ymd(new Date()));
+      A.revBadge = { n: items.filter(x => !x.p.reviewed_at && x.why.some(w => REVIEW_DEFAULT.includes(w.k))).length, at: Date.now() };
+    }
+    const b2 = $('[data-tab=review]'); if (b2) b2.innerHTML = 'Review' + (A.revBadge.n ? ` <span class="pill warn">${A.revBadge.n}</span>` : '');
+  } catch (e) { }
+}
+async function tabReview() {
+  if (!A.rvFrom) { A.rvFrom = ymd(addDays(new Date(), -6)); A.rvTo = ymd(new Date()); A.rvShow = 'default'; A.rvDone = false; }
+  $('#page').innerHTML = `<div class="card"><div class="row">
+      <div><label>From</label><input type="date" id="rv-from" value="${A.rvFrom}"></div>
+      <div><label>To</label><input type="date" id="rv-to" value="${A.rvTo}"></div>
+      <div><label>Show</label><select id="rv-show"><option value="default" ${A.rvShow === 'default' ? 'selected' : ''}>Needs a look</option>${Object.entries(REVIEW_KINDS).map(([k, l]) => `<option value="${k}" ${A.rvShow === k ? 'selected' : ''}>${l}</option>`).join('')}<option value="all" ${A.rvShow === 'all' ? 'selected' : ''}>Everything</option></select></div>
+      <label class="chk" style="align-self:flex-end"><input type="checkbox" id="rv-done" ${A.rvDone ? 'checked' : ''}> Include already reviewed</label>
+      <span class="grow"></span>
+      <div style="align-self:flex-end"><button type="button" class="sec" id="rv-all">Mark all shown as reviewed</button></div>
+    </div><p class="muted small" style="margin:6px 0 0">Punches worth a second look: PIN punches, weak face matches, phone punches away from the job site and clock-ins with no job. Check the photo, then mark it reviewed. Office entries and changes are under Show.</p></div>
+    <div class="card" style="margin-top:14px"><div id="rv-out" class="tablewrap muted">Loading…</div></div>`;
+  const reload = () => { A.rvFrom = $('#rv-from').value; A.rvTo = $('#rv-to').value; A.rvShow = $('#rv-show').value; A.rvDone = $('#rv-done').checked; tabReview(); };
+  ['#rv-from', '#rv-to', '#rv-show', '#rv-done'].forEach(id => $(id).onchange = reload);
+  const out = $('#rv-out');
+  if ((await dbVersion()) < 21) { out.textContent = 'Run the database update first (the yellow bar at the top), then come back here.'; return; }
+  let items;
+  try { items = await reviewItems(A.rvFrom, A.rvTo); } catch (e) { out.textContent = errMsg(e); return; }
+  if (!$('#rv-out')) return;
+  const want = A.rvShow === 'default' ? REVIEW_DEFAULT : A.rvShow === 'all' ? Object.keys(REVIEW_KINDS) : [A.rvShow];
+  const shown = items.filter(x => (A.rvDone || !x.p.reviewed_at) && x.why.some(w => want.includes(w.k)));
+  const open = shown.filter(x => !x.p.reviewed_at);
+  out.classList.remove('muted');
+  const nm = x => esc(String(x || '').split('@')[0]);
+  out.innerHTML = shown.length ? `<p style="margin:0 0 8px"><b>${open.length}</b> to review${shown.length > open.length ? `, ${shown.length - open.length} already reviewed` : ''}</p>
+    <table><tr><th>Photo</th><th>Employee</th><th>Punch</th><th>Site / job</th><th>Why it's here</th><th></th></tr>${shown.map(({ p, why }) => `<tr ${p.reviewed_at ? 'style="opacity:.6"' : ''}>
+      <td data-photo="${p.id}"><span class="muted small">—</span></td>
+      <td><b>${esc((empById(p.employee_id) || {}).name || '?')}</b></td>
+      <td>${KIND_LABEL[p.kind]}<div class="small muted">${fmtDT(p.ts)}</div></td>
+      <td class="small">${p.method === 'mobile' ? 'Phone' : esc(p.site_id ? siteName(p.site_id) : '—')}${p.job_id ? '<br>' + esc(jobLabel(p.job_id)) : ''}${p.method === 'mobile' && p.lat != null ? `<br><a href="https://www.google.com/maps?q=${p.lat},${p.lng}" target="_blank" rel="noopener">map</a>` : ''}</td>
+      <td>${why.map(w => `<span class="pill ${w.k === 'office' ? 'blue' : 'warn'}" style="margin:1px 0;white-space:normal">${esc(w.text)}</span>`).join('<br>')}${p.note ? `<div class="small muted">${esc(p.note)}</div>` : ''}${whoLine(p)}${p.reviewed_at ? `<div class="small muted">Reviewed by ${nm(p.reviewed_by)} ${fmtDT(p.reviewed_at)}</div>` : ''}</td>
+      <td style="white-space:nowrap">${p.reviewed_at ? `<button type="button" class="ghost sm" data-rvundo="${p.id}">Undo</button>` : `<button type="button" class="sm ok" data-rvok="${p.id}">Looks right</button>`}<button type="button" class="ghost sm" data-rvedit="${p.id}">Edit</button></td></tr>`).join('')}</table>`
+    : `<p class="muted">Nothing to review for these dates. 👍</p>`;
+  const byId = new Map(shown.map(x => [x.p.id, x.p]));
+  const mark = async (ids, done) => {
+    for (let i = 0; i < ids.length; i += 200) { const r = await db().rpc('review_punches', { p_ids: ids.slice(i, i + 200), p_done: done }); if (r.error) { toast(errMsg(r.error), 'bad'); return false; } }
+    A.revBadge = null; reviewBadge(true); return true;
+  };
+  $$('[data-rvok]', out).forEach(b => b.onclick = async () => { b.disabled = true; if (await mark([b.dataset.rvok], true)) tabReview(); });
+  $$('[data-rvundo]', out).forEach(b => b.onclick = async () => { b.disabled = true; if (await mark([b.dataset.rvundo], false)) tabReview(); });
+  $$('[data-rvedit]', out).forEach(b => b.onclick = () => { const p = byId.get(b.dataset.rvedit); punchForm(p, empById(p.employee_id) || { id: p.employee_id, name: '?' }, () => { A.revBadge = null; reviewBadge(true); tabReview(); }); });
+  $('#rv-all').onclick = async () => {
+    if (!open.length) return toast('Nothing left to mark', 'bad');
+    if (!await confirmBox('Mark as reviewed', `Mark all ${open.length} punches shown as reviewed? Do this only after you have looked them over.`, 'Mark reviewed')) return;
+    if (await mark(open.map(x => x.p.id), true)) { toast(`${open.length} marked reviewed`, 'ok'); tabReview(); }
+  };
+  // photos, loaded after the list shows
+  const ids = shown.map(x => x.p.id);
+  for (let i = 0; i < ids.length; i += 50) {
+    const r = await db().from('punches').select('id,photo').in('id', ids.slice(i, i + 50)).not('photo', 'is', null);
+    if (r.error || !$('#rv-out')) break;
+    for (const p of r.data) { const td = $(`[data-photo="${p.id}"]`, out); if (td) { td.innerHTML = `<img class="thumb" src="${esc(p.photo)}" style="transform:scaleX(-1);width:72px;height:54px">`; td.firstChild.onclick = () => showPhoto(p.photo); } }
+  }
+}
+/* ---------- attendance report ---------- */
+function attSettings() { const a = settings().att || {}; return { start: a.start || '07:00', end: a.end || '15:30', grace: a.grace == null ? 5 : Number(a.grace), sites: a.sites || {} }; }
+async function tabAttendance() {
+  const st = settings(), att = attSettings();
+  if (!A.atFrom) { A.atTo = ymd(addDays(new Date(), -1)); A.atFrom = ymd(addDays(new Date(), -30)); A.atSite = ''; A.atOnly = true; }
+  $('#page').innerHTML = `<div class="card"><div class="row">
+      <div><label>From</label><input type="date" id="at-from" value="${A.atFrom}"></div>
+      <div><label>To</label><input type="date" id="at-to" value="${A.atTo}" max="${ymd(new Date())}"></div>
+      <div><label>Site</label><select id="at-site"><option value="">All sites</option>${S.data.sites.map(x => `<option value="${x.id}" ${A.atSite === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></div>
+      <label class="chk" style="align-self:flex-end"><input type="checkbox" id="at-only" ${A.atOnly ? 'checked' : ''}> Only people with something to show</label>
+      <span class="grow"></span>
+      <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="at-csv">Export</button><button type="button" id="at-print">Print</button></div>
+    </div>
+    <p class="muted small" style="margin:6px 0 0"><b>Late</b>: first clock-in more than ${att.grace} min after the site's start time. <b>Left early</b>: last clock-out more than ${att.grace} min before the end time. <b>Absent</b>: a weekday when the rest of their site's crew worked, with no clock-in and no approved time off.</p>
+    ${settings().att ? '' : `<p class="pill warn" style="display:block;margin:8px 0 0;white-space:normal">Set each site's start and end time under "Site hours" below first. Until then every site uses 7:00 AM to 3:30 PM, so late and early counts may be off.</p>`}
+    <details style="margin-top:8px" id="at-hours"><summary style="cursor:pointer;font-weight:600">Site hours</summary><div id="at-hrs" class="muted" style="margin-top:8px">Loading…</div></details></div>
+    <div class="card" style="margin-top:14px"><div id="at-out" class="tablewrap muted">Loading…</div></div>`;
+  const reload = () => { A.atFrom = $('#at-from').value; A.atTo = $('#at-to').value; A.atSite = $('#at-site').value; A.atOnly = $('#at-only').checked; tabAttendance(); };
+  ['#at-from', '#at-to', '#at-site', '#at-only'].forEach(id => $(id).onchange = reload);
+  const out = $('#at-out');
+  const from = parseYmd(A.atFrom), to = parseYmd(A.atTo), back = addDays(from, -14);
+  let punches, leave;
+  try {
+    punches = await loadPunches(ymd(back), A.atTo);
+    leave = await db().from('leave_requests').select('employee_id,kind,start_date,end_date').eq('status', 'approved').lte('start_date', A.atTo).gte('end_date', A.atFrom);
+    if (leave.error) throw leave.error;
+  } catch (e) { out.textContent = errMsg(e); return; }
+  if (!$('#at-out')) return;
+  const today = ymd(new Date());
+  const tod = ms => { const d = new Date(ms); return d.getHours() * 60 + d.getMinutes(); };
+  const hm = s => { const [h, m] = String(s).split(':').map(Number); return h * 60 + (m || 0); };
+  const clock = min => { const h = Math.floor(min / 60), m = Math.round(min % 60); return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
+  const median = a => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.floor((s.length - 1) / 2)] : null; };
+  // each person's days
+  const people = computeTimesheet(punches, S.data.employees.filter(e => !e.pending && e.clocks_in !== false), st, back, to).map(t => {
+    const days = {};
+    for (const s of t.shifts) {
+      const k = ymd(s.in); const d = days[k] = days[k] || { dk: k, first: s.in, last: null, site: s.site || null, min: 0, noOut: false };
+      if (s.in < d.first) { d.first = s.in; d.site = s.site || d.site; }
+      if (s.out) { if (ymd(s.out) === k) d.last = Math.max(d.last || 0, s.out); else d.last = -1; } else if (k !== today) d.noOut = true;
+      d.min += s.workMin || 0;
+    }
+    return { emp: t.emp, days };
+  });
+  // who worked where each day, and each site's usual hours
+  const siteDay = {}, firsts = {}, lasts = {};
+  for (const p of people) for (const d of Object.values(p.days)) {
+    if (!d.site) continue;
+    ((siteDay[d.site] = siteDay[d.site] || {})[d.dk] = siteDay[d.site][d.dk] || new Set()).add(p.emp.id);
+    if (d.dk >= A.atFrom) { (firsts[d.site] = firsts[d.site] || []).push(tod(d.first)); if (d.last > 0) (lasts[d.site] = lasts[d.site] || []).push(tod(d.last)); }
+  }
+  const usual = {}; for (const sid in siteDay) usual[sid] = median(Object.values(siteDay[sid]).map(x => x.size)) || 1;
+  const crewWorked = (sid, dk, empId) => { const set = (siteDay[sid] || {})[dk]; const n = set ? [...set].filter(id => id !== empId).length : 0; return n >= Math.max(1, Math.ceil(usual[sid] * 0.5)); };
+  const off = {};
+  for (const x of leave.data) for (let d = parseYmd(x.start_date > A.atFrom ? x.start_date : A.atFrom); ymd(d) <= (x.end_date < A.atTo ? x.end_date : A.atTo); d = addDays(d, 1)) (off[x.employee_id] = off[x.employee_id] || {})[ymd(d)] = x.kind;
+  const sched = sid => { const s = att.sites[sid] || {}; return { start: hm(s.start || att.start), end: hm(s.end || att.end) }; };
+  const rows = [];
+  for (const p of people) {
+    const ev = []; let worked = 0;
+    const dks = Object.keys(p.days).sort();
+    for (const dk of dks) {
+      if (dk < A.atFrom || dk > A.atTo) continue;
+      const d = p.days[dk]; if (A.atSite && d.site !== A.atSite) continue;
+      worked++;
+      const sc = sched(d.site), f = tod(d.first);
+      if (f > sc.start + att.grace) ev.push({ dk, site: d.site, type: 'Late', min: f - sc.start, text: `Clocked in ${clock(f)}, start is ${clock(sc.start)} (${f - sc.start} min late)` });
+      if (d.noOut) ev.push({ dk, site: d.site, type: 'Missing clock-out', min: 0, text: 'No clock-out that day' });
+      else if (d.last > 0 && tod(d.last) < sc.end - att.grace) ev.push({ dk, site: d.site, type: 'Left early', min: sc.end - tod(d.last), text: `Clocked out ${clock(tod(d.last))}, end is ${clock(sc.end)} (${sc.end - tod(d.last)} min early)` });
+    }
+    const hired = p.emp.created_at ? ymd(p.emp.created_at) : '';
+    for (let d = new Date(from); d <= to; d = addDays(d, 1)) {
+      const dk = ymd(d); if (p.days[dk] || dk >= today || dk < hired) continue;
+      const kind = (off[p.emp.id] || {})[dk];
+      if (d.getDay() === 0 || d.getDay() === 6) continue;
+      // their site = where they last worked in the two weeks before
+      const prev = dks.filter(k => k < dk && k >= ymd(addDays(d, -14))).pop(); const home = prev ? p.days[prev].site : null;
+      if (A.atSite && home !== A.atSite) continue;
+      if (kind) { ev.push({ dk, site: home, type: 'Time off', min: 0, text: `Approved ${kind} time off` }); continue; }
+      if (!p.emp.active || !home) continue;
+      if (crewWorked(home, dk, p.emp.id)) ev.push({ dk, site: home, type: 'Absent', min: 0, text: `No clock-in. The crew at ${siteName(home)} worked that day.` });
+    }
+    ev.sort((a, b) => a.dk.localeCompare(b.dk));
+    const n = t => ev.filter(e => e.type === t).length;
+    const r = { emp: p.emp, worked, ev, late: n('Late'), lateMin: ev.filter(e => e.type === 'Late').reduce((a, e) => a + e.min, 0), early: n('Left early'), absent: n('Absent'), off: n('Time off'), noOut: n('Missing clock-out') };
+    r.score = r.absent * 3 + r.late + r.early + r.noOut;
+    if ((worked || ev.length) && (!A.atOnly || r.score > 0)) rows.push(r);
+  }
+  rows.sort((a, b) => b.score - a.score || a.emp.name.localeCompare(b.emp.name));
+  const range = `${fmtDate(from)} – ${fmtDate(to)}`;
+  const cell = (n, cls) => n ? `<span class="pill ${cls}">${n}</span>` : '<span class="muted">0</span>';
+  const table = rows.length ? `<table><tr><th>Employee</th><th class="num">Days worked</th><th class="num">Late</th><th class="num">Left early</th><th class="num">Absent</th><th class="num">Missing clock-out</th><th class="num">Time off</th><th></th></tr>
+    ${rows.map((r, i) => `<tr><td><b>${esc(r.emp.name)}</b>${r.emp.active ? '' : ' <span class="pill">inactive</span>'}</td><td class="num">${r.worked}</td>
+      <td class="num">${cell(r.late, 'warn')}${r.late ? ` <span class="small muted">${r.lateMin} min</span>` : ''}</td><td class="num">${cell(r.early, 'warn')}</td><td class="num">${cell(r.absent, 'bad')}</td><td class="num">${cell(r.noOut, 'warn')}</td><td class="num">${cell(r.off, 'blue')}</td>
+      <td class="noprint">${r.ev.length ? `<button type="button" class="ghost sm" data-atd="${i}">Details</button>` : ''}</td></tr>`).join('')}</table>` : `<p class="muted">Nothing to show for ${range}.</p>`;
+  out.classList.remove('muted'); out.innerHTML = `<p style="margin:0 0 8px"><b>${range}</b>${A.atSite ? ' · ' + esc(siteName(A.atSite)) : ''} · ${rows.length} ${rows.length === 1 ? 'person' : 'people'}</p>${table}`;
+  const detail = r => `<table><tr><th>Date</th><th>Site</th><th>What</th><th>Detail</th></tr>${r.ev.map(e => `<tr><td style="white-space:nowrap">${fmtDate(parseYmd(e.dk))}</td><td>${esc(e.site ? siteName(e.site) : '—')}</td><td>${esc(e.type)}</td><td>${esc(e.text)}</td></tr>`).join('')}</table>`;
+  $$('[data-atd]', out).forEach(b => b.onclick = () => { const r = rows[b.dataset.atd]; openModal(`${modalHead(r.emp.name + ' · ' + range)}<div class="tablewrap">${detail(r)}</div><div class="row" style="margin-top:12px;justify-content:flex-end"><button type="button" class="sec" data-close>Close</button></div>`, { wide: true }); });
+  $('#at-csv').onclick = () => {
+    const x = [['Employee', 'Employee #', 'Date', 'Site', 'What', 'Minutes', 'Detail']];
+    for (const r of rows) for (const e of r.ev) x.push([r.emp.name, r.emp.emp_code || '', e.dk, e.site ? siteName(e.site) : '', e.type, e.min || '', e.text]);
+    if (x.length === 1) return toast('Nothing to export for these dates', 'bad');
+    download(`attendance-${A.atFrom}-to-${A.atTo}.csv`, csv(x));
+  };
+  $('#at-print').onclick = () => {
+    if (!rows.length) return toast('Nothing to print for these dates', 'bad');
+    const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000);
+    w.document.write(`<!DOCTYPE html><html><head><title>Attendance report</title><style>body{font-family:Arial,sans-serif;margin:24px;font-size:13px}h1{font-size:20px;margin:0}h3{font-size:15px;margin:18px 0 4px;page-break-after:avoid}
+      table{border-collapse:collapse;width:100%}th,td{border:1px solid #999;padding:4px 6px;text-align:left}th{background:#eee}.num{text-align:right}.noprint,button{display:none}.muted{color:#666}.small{font-size:11px}</style></head><body>
+      <h1>${esc(st.company || 'Waters Mechanical')} · Attendance report</h1><p>${range}${A.atSite ? ' · ' + esc(siteName(A.atSite)) : ''} · Printed ${fmtDate(new Date())}</p>${table}
+      ${rows.filter(r => r.ev.length).map(r => `<h3>${esc(r.emp.name)}</h3>${detail(r)}`).join('')}<script>setTimeout(()=>print(),300)<\/script></body></html>`);
+    w.document.close();
+  };
+  // site hours editor, with what each crew usually does as a hint
+  const sites = S.data.sites.filter(x => x.active);
+  const hint = sid => firsts[sid] && firsts[sid].length >= 3 ? `Crew usually ${clock(median(firsts[sid]))}${lasts[sid] && lasts[sid].length ? ' to ' + clock(median(lasts[sid])) : ''}` : '';
+  const hb = $('#at-hrs'); hb.classList.remove('muted');
+  hb.innerHTML = `<table style="max-width:640px"><tr><th>Site</th><th>Start</th><th>End</th><th></th></tr>
+    <tr><td><b>Every other site</b></td><td><input type="time" id="ah-s" value="${att.start}"></td><td><input type="time" id="ah-e" value="${att.end}"></td><td></td></tr>
+    ${sites.map(x => `<tr><td>${esc(x.name)}</td><td><input type="time" data-ahs="${x.id}" value="${(att.sites[x.id] || {}).start || ''}"></td><td><input type="time" data-ahe="${x.id}" value="${(att.sites[x.id] || {}).end || ''}"></td><td class="small muted">${hint(x.id)}</td></tr>`).join('')}</table>
+    <div class="row" style="margin-top:8px;align-items:flex-end"><div><label>Minutes allowed before it counts</label><input type="number" id="ah-g" min="0" max="60" value="${att.grace}" style="width:90px"></div><button type="button" id="ah-save">Save site hours</button><span class="err" id="ah-err"></span></div>
+    <p class="small muted">Leave a site's times empty to use the "Every other site" times.</p>`;
+  if (!settings().att) $('#at-hours').open = true;
+  $('#ah-save').onclick = async () => {
+    const a = { start: $('#ah-s').value || '07:00', end: $('#ah-e').value || '15:30', grace: Math.max(0, Math.min(60, Number($('#ah-g').value) || 0)), sites: {} };
+    for (const x of sites) { const s = $(`[data-ahs="${x.id}"]`).value, e = $(`[data-ahe="${x.id}"]`).value; if (s || e) a.sites[x.id] = { start: s || a.start, end: e || a.end }; }
+    if (hm(a.end) <= hm(a.start) || Object.values(a.sites).some(v => hm(v.end) <= hm(v.start))) return $('#ah-err').textContent = 'End time has to be after start time.';
+    const { error } = await db().from('settings').update({ data: { ...(S.data.settings || {}), att: a } }).eq('id', 1);
+    if (error) return $('#ah-err').textContent = errMsg(error);
+    await refreshData(); toast('Site hours saved', 'ok'); tabAttendance();
+  };
 }
 /* ---------- hours by job report ---------- */
 async function tabJobHours() {
@@ -4034,6 +4324,7 @@ function tabSettings() {
     const n = (id, min) => { const v = Number($(id).value); return isFinite(v) && v >= min ? v : null; };
     const data = { company: $('#s-company').value.trim(), otWeekly: n('#s-ot', 0), weekStart: Number($('#s-ws').value), matchThreshold: Number($('#s-thr').value), cooldownSec: n('#s-cd', 0), missedOutHours: n('#s-mo', 4), blinkCheck: $('#s-blink').checked, consentText: $('#s-consent').value.trim(), requireLocation: $('#s-reqloc').checked, requireFace: $('#s-reqface').checked, newHireCode: $('#s-nhc').value.trim(), autoLunch: $('#s-lunch').checked, autoLunchMinutes: n('#s-lunchm', 0), autoLunchAfterHours: n('#s-lunchh', 0), savePhotos: $('#s-photo').checked, photoDays: n('#s-pd', 1), gps: $('#s-gps').checked, otWarn: n('#s-otw', 0), fdnReg: $('#s-fr').value.trim() || 'REG', fdnOt: $('#s-fo').value.trim() || 'OT', fdnCC: $('#s-fcc').value.trim() };
     if (Object.values(data).some(v => v === null)) return $('#s-err').textContent = 'Check the numbers: one of them is not valid.';
+    if (S.data.settings && S.data.settings.att) data.att = S.data.settings.att;   // site hours are set on the Attendance tab
     const { error } = await db().from('settings').update({ data }).eq('id', 1);
     if (error) return $('#s-err').textContent = errMsg(error);
     await refreshData(); A.from = null; toast('Settings saved', 'ok'); renderAdmin('settings');
