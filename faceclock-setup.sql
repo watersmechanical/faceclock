@@ -2189,8 +2189,177 @@ grant execute on function public.web_ticket_open(text, text) to anon, authentica
 grant execute on function public.web_add_ticket(text, text, uuid, text, text, boolean, jsonb) to anon, authenticated;
 grant execute on function public.web_ticket_status(text, text, uuid) to anon, authenticated;
 
+-- ===== Version 2.38: Verizon Connect truck check =====
+-- Reads truck start and stop times from Verizon Connect (Reveal) so they can be compared with punches.
+-- The Client ID and secret are kept in the Vault. Web requests use the http extension.
+do $$ begin
+  create extension if not exists http with schema extensions;
+exception when others then raise notice 'The http extension could not be turned on here (%). Turn it on under Database > Extensions.', sqlerrm;
+end $$;
+
+alter table public.employees add column if not exists vz_vehicle text;   -- the truck's Vehicle Number in Verizon Connect
+
+create table if not exists public.vz_vehicles (
+  number      text primary key,
+  name        text,
+  reg         text,
+  updated_at  timestamptz not null default now()
+);
+create table if not exists public.vz_days (
+  vehicle     text not null,
+  day         date not null,
+  data        jsonb,
+  fetched_at  timestamptz not null default now(),
+  primary key (vehicle, day)
+);
+create table if not exists public.vz_token (
+  id          int primary key default 1 check (id = 1),
+  token       text,
+  expires_at  timestamptz
+);
+alter table public.vz_vehicles enable row level security;
+alter table public.vz_days enable row level security;
+alter table public.vz_token enable row level security;
+revoke all on public.vz_vehicles from anon, authenticated;
+revoke all on public.vz_days from anon, authenticated;
+revoke all on public.vz_token from anon, authenticated;   -- no policies: only the functions below use it
+grant select on public.vz_vehicles to authenticated;
+drop policy if exists fc_admin_read on public.vz_vehicles;
+create policy fc_admin_read on public.vz_vehicles for select to authenticated using (public.fc_is_admin());
+
+create or replace function public.vz_status() returns jsonb
+language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  return jsonb_build_object(
+    'has_keys', (select count(*) from vault.decrypted_secrets where name in ('vz_client_id', 'vz_client_secret') and length(decrypted_secret) > 5) = 2,
+    'http', exists (select 1 from pg_extension where extname = 'http'),
+    'vehicles', (select count(*) from public.vz_vehicles),
+    'synced', (select max(updated_at) from public.vz_vehicles));
+end $$;
+
+create or replace function public.vz_set_keys(p_id text, p_secret text) returns void
+language plpgsql security definer set search_path = public, extensions as $$
+declare v record;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  delete from public.vz_token;
+  if coalesce(trim(p_id), '') = '' and coalesce(trim(p_secret), '') = '' then
+    delete from vault.secrets where name in ('vz_client_id', 'vz_client_secret');
+    return;
+  end if;
+  if length(coalesce(trim(p_id), '')) < 8 or length(coalesce(trim(p_secret), '')) < 8 or trim(p_id) ~ '\s' or trim(p_secret) ~ '\s' then
+    raise exception 'Paste both the Client ID and the Client secret from Verizon Connect.';
+  end if;
+  for v in select * from (values ('vz_client_id', trim(p_id)), ('vz_client_secret', trim(p_secret))) as t(n, s) loop
+    if exists (select 1 from vault.secrets where name = v.n) then
+      perform vault.update_secret((select id from vault.secrets where name = v.n), v.s);
+    else
+      perform vault.create_secret(v.s, v.n, 'Verizon Connect truck check');
+    end if;
+  end loop;
+end $$;
+
+-- Gets a sign-in token from Verizon (good for about 20 minutes) and keeps it until it is about to run out.
+create or replace function public.vz_token_get(p_fresh boolean default false) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare v_tok text; v_id text; v_secret text; v_status int; v_content text; j jsonb;
+begin
+  if not p_fresh then
+    select token into v_tok from public.vz_token where id = 1 and expires_at > now() + interval '1 minute';
+    if v_tok is not null then return v_tok; end if;
+  end if;
+  if not exists (select 1 from pg_extension where extname = 'http') then raise exception 'The http extension is turned off in Supabase. Turn it on under Database > Extensions, then try again.'; end if;
+  select decrypted_secret into v_id from vault.decrypted_secrets where name = 'vz_client_id';
+  select decrypted_secret into v_secret from vault.decrypted_secrets where name = 'vz_client_secret';
+  if v_id is null or v_secret is null then raise exception 'Verizon Connect is not set up yet. Add the Client ID and secret in Settings.'; end if;
+  perform extensions.http_set_curlopt('CURLOPT_TIMEOUT_MS', '6000');
+  select status, content into v_status, v_content from extensions.http_post('https://login.us.vzconnect.com/oauth/token',
+    'grant_type=client_credentials&client_id=' || extensions.urlencode(v_id) || '&client_secret=' || extensions.urlencode(v_secret)
+      || '&audience=' || extensions.urlencode('https://api.us.vzconnect.com/integration'),
+    'application/x-www-form-urlencoded');
+  begin j := v_content::jsonb; exception when others then j := null; end;
+  if v_status is distinct from 200 or j ->> 'access_token' is null then
+    raise exception 'Verizon did not accept the Client ID and secret (%). Check them in Settings.', coalesce(j ->> 'error_description', j ->> 'error', 'status ' || coalesce(v_status::text, 'none'));
+  end if;
+  v_tok := j ->> 'access_token';
+  insert into public.vz_token (id, token, expires_at) values (1, v_tok, now() + make_interval(secs => greatest(coalesce((j ->> 'expires_in')::int, 600), 120)))
+    on conflict (id) do update set token = excluded.token, expires_at = excluded.expires_at;
+  return v_tok;
+end $$;
+revoke all on function public.vz_token_get(boolean) from public, anon, authenticated;
+
+-- One read-only request to the Verizon API. Tries once more with a new token if the old one was refused.
+create or replace function public.vz_get(p_path text, out status int, out content text)
+language plpgsql security definer set search_path = public, extensions as $$
+declare v_tok text; i int;
+begin
+  for i in 1 .. 2 loop
+    v_tok := public.vz_token_get(i = 2);
+    perform extensions.http_set_curlopt('CURLOPT_TIMEOUT_MS', '6500');
+    select h.status, h.content into status, content from extensions.http(('GET', 'https://api.us.vzconnect.com' || p_path,
+      array[extensions.http_header('Authorization', 'Bearer ' || v_tok), extensions.http_header('Accept', 'application/json')], null, null)::extensions.http_request) h;
+    exit when status is distinct from 401;
+  end loop;
+end $$;
+revoke all on function public.vz_get(text) from public, anon, authenticated;
+
+-- Loads the list of trucks from Verizon so each employee can be matched to one.
+create or replace function public.vz_sync_vehicles() returns int
+language plpgsql security definer set search_path = public, extensions as $$
+declare r record; j jsonb; n int;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  select * into r from public.vz_get('/cmd/v1/vehicles');
+  begin j := r.content::jsonb; exception when others then j := null; end;
+  if r.status is distinct from 200 or jsonb_typeof(j) is distinct from 'array' then
+    raise exception 'Verizon would not give the truck list (%).', case when r.status = 403 then 'this integration is not allowed to read vehicles' else 'status ' || coalesce(r.status::text, 'none') || ' ' || left(coalesce(r.content, ''), 160) end;
+  end if;
+  insert into public.vz_vehicles (number, name, reg, updated_at)
+    select x ->> 'VehicleNumber', nullif(x ->> 'Name', ''), nullif(x ->> 'RegistrationNumber', ''), now() from jsonb_array_elements(j) x where coalesce(x ->> 'VehicleNumber', '') <> ''
+    on conflict (number) do update set name = excluded.name, reg = excluded.reg, updated_at = excluded.updated_at;
+  delete from public.vz_vehicles where updated_at < now() - interval '1 minute';
+  select count(*) into n from public.vz_vehicles;
+  return n;
+end $$;
+
+-- One truck's trips for one day. p_start is local midnight of that day. Past days are kept; today is read again after 10 minutes.
+create or replace function public.vz_day(p_vehicle text, p_day date, p_start timestamptz, p_force boolean default false) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare c public.vz_days; r record; j jsonb;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if not exists (select 1 from public.vz_vehicles where number = p_vehicle) then raise exception 'That truck is not on the Verizon list. Load the trucks again in Settings.'; end if;
+  if p_day is null or p_start is null or p_day > current_date + 1 or p_day < current_date - 365 then raise exception 'Pick a day in the last year.'; end if;
+  select * into c from public.vz_days where vehicle = p_vehicle and day = p_day;
+  if c.vehicle is not null and not coalesce(p_force, false) and (c.fetched_at > p_start + interval '30 hours' or c.fetched_at > now() - interval '10 minutes') then
+    return jsonb_build_object('data', c.data, 'fetched_at', c.fetched_at);
+  end if;
+  select * into r from public.vz_get('/rad/v1/vehicles/' || extensions.urlencode(p_vehicle) || '/segments?startdateutc=' || to_char(p_start at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'));
+  if r.status in (204, 404) or coalesce(trim(r.content), '') = '' then j := '[]'::jsonb;
+  else
+    begin j := r.content::jsonb; exception when others then j := null; end;
+    if r.status is distinct from 200 or j is null then
+      raise exception 'Verizon would not give that truck''s trips (%).', case when r.status = 403 then 'this integration is not allowed to read trips' when r.status = 429 then 'too many requests, wait a minute' else 'status ' || coalesce(r.status::text, 'none') || ' ' || left(coalesce(r.content, ''), 160) end;
+    end if;
+  end if;
+  insert into public.vz_days (vehicle, day, data, fetched_at) values (p_vehicle, p_day, j, now())
+    on conflict (vehicle, day) do update set data = excluded.data, fetched_at = excluded.fetched_at;
+  delete from public.vz_days where day < current_date - 400;
+  return jsonb_build_object('data', j, 'fetched_at', now());
+end $$;
+
+revoke all on function public.vz_status() from public, anon;
+revoke all on function public.vz_set_keys(text, text) from public, anon;
+revoke all on function public.vz_sync_vehicles() from public, anon;
+revoke all on function public.vz_day(text, date, timestamptz, boolean) from public, anon;
+grant execute on function public.vz_status() to authenticated;
+grant execute on function public.vz_set_keys(text, text) to authenticated;
+grant execute on function public.vz_sync_vehicles() to authenticated;
+grant execute on function public.vz_day(text, date, timestamptz, boolean) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 25 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 26 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

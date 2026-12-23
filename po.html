@@ -11,7 +11,7 @@
   * { box-sizing: border-box; }
   body { margin:0; font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--soft); }
   header { background:#0f172a; color:#fff; padding:12px 20px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
-  #nav a { color:#e2e8f0; text-decoration:none; border:1px solid #475569; border-radius:8px; padding:4px 10px; font-size:13px; font-weight:600; margin-left:6px; } #nav a:hover { background:#1e293b; }
+  #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; margin-left:8px; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; }
   header b { font-size:18px; } header .grow { flex:1; }
   header button { background:#334155; }
   main { max-width:1200px; margin:18px auto; padding:0 14px 60px; }
@@ -51,7 +51,7 @@
 </style>
 </head>
 <body>
-<header><b>Waters Mechanical</b><span class="muted">Purchase orders and change orders</span><span class="grow"></span><span id="nav" hidden><a href="./">Time clock</a><a href="forms-admin.html">Employee forms</a></span><span class="small muted" id="who"></span><button id="out" class="sm" hidden>Sign out</button></header>
+<header><b>Waters Mechanical</b><span class="muted">Purchase orders and change orders</span><span class="grow"></span><span id="nav" hidden><a class="clock" href="./">Time clock</a><a class="forms" href="forms-admin.html">Employee forms</a></span><span class="small muted" id="who"></span><button id="out" class="sm" hidden>Sign out</button></header>
 <main>
   <div class="card narrow" id="signin">
     <h1>Office sign-in</h1><p class="muted small">Use your time clock admin email and password.</p>

@@ -42,7 +42,7 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:13px}
 .narrow{width:100%;max-width:520px}
 h1{font-size:24px;margin:0 0 6px}h2{font-size:20px;margin:0 0 12px}h3{font-size:16px;margin:16px 0 8px}
 .pill{display:inline-block;padding:3px 9px;border-radius:99px;font-size:12px;font-weight:600;background:#e2e8f0;color:#334155}
-.toplink{color:#e2e8f0;text-decoration:none;border:1px solid #475569;border-radius:8px;padding:5px 10px;font-size:13px;font-weight:600;white-space:nowrap}.toplink:hover{background:#1e293b}
+.toplink{color:#fff;text-decoration:none;border-radius:8px;padding:7px 14px;font-size:14px;font-weight:700;white-space:nowrap;box-shadow:0 1px 0 rgba(255,255,255,.25) inset}.toplink:hover{filter:brightness(1.12)}.toplink.po{background:#16a34a}.toplink.forms{background:#d97706}.toplink.clock{background:#2563eb}
 .pill.ok{background:#dcfce7;color:#166534}.pill.warn{background:#fef3c7;color:#92400e}.pill.bad{background:#fee2e2;color:#991b1b}.pill.blue{background:#dbeafe;color:#1e40af}
 .steps{padding-left:20px;line-height:1.5}.steps li{margin-bottom:8px}
 .err{color:var(--bad);font-size:14px;margin-top:8px;white-space:pre-wrap}
@@ -68,7 +68,7 @@ h1{font-size:24px;margin:0 0 6px}h2{font-size:20px;margin:0 0 12px}h3{font-size:
 .page{padding:18px;max-width:1200px;margin:0 auto}
 .tablewrap{overflow-x:auto}
 .thumb{width:44px;height:33px;object-fit:cover;border-radius:6px;background:#e2e8f0;cursor:zoom-in}
-.flag{color:var(--warn);font-weight:600}
+.flag{color:var(--warn);font-weight:600}.vzflag td{background:#fffbeb}
 /* kiosk */
 .kiosk{height:100vh;height:100dvh;display:flex;flex-direction:column;background:var(--bg);color:#fff;overflow:hidden}
 .k-head{display:flex;align-items:center;gap:12px;padding:12px 18px}
@@ -2297,8 +2297,177 @@ grant execute on function public.web_ticket_open(text, text) to anon, authentica
 grant execute on function public.web_add_ticket(text, text, uuid, text, text, boolean, jsonb) to anon, authenticated;
 grant execute on function public.web_ticket_status(text, text, uuid) to anon, authenticated;
 
+-- ===== Version 2.38: Verizon Connect truck check =====
+-- Reads truck start and stop times from Verizon Connect (Reveal) so they can be compared with punches.
+-- The Client ID and secret are kept in the Vault. Web requests use the http extension.
+do $$ begin
+  create extension if not exists http with schema extensions;
+exception when others then raise notice 'The http extension could not be turned on here (%). Turn it on under Database > Extensions.', sqlerrm;
+end $$;
+
+alter table public.employees add column if not exists vz_vehicle text;   -- the truck's Vehicle Number in Verizon Connect
+
+create table if not exists public.vz_vehicles (
+  number      text primary key,
+  name        text,
+  reg         text,
+  updated_at  timestamptz not null default now()
+);
+create table if not exists public.vz_days (
+  vehicle     text not null,
+  day         date not null,
+  data        jsonb,
+  fetched_at  timestamptz not null default now(),
+  primary key (vehicle, day)
+);
+create table if not exists public.vz_token (
+  id          int primary key default 1 check (id = 1),
+  token       text,
+  expires_at  timestamptz
+);
+alter table public.vz_vehicles enable row level security;
+alter table public.vz_days enable row level security;
+alter table public.vz_token enable row level security;
+revoke all on public.vz_vehicles from anon, authenticated;
+revoke all on public.vz_days from anon, authenticated;
+revoke all on public.vz_token from anon, authenticated;   -- no policies: only the functions below use it
+grant select on public.vz_vehicles to authenticated;
+drop policy if exists fc_admin_read on public.vz_vehicles;
+create policy fc_admin_read on public.vz_vehicles for select to authenticated using (public.fc_is_admin());
+
+create or replace function public.vz_status() returns jsonb
+language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  return jsonb_build_object(
+    'has_keys', (select count(*) from vault.decrypted_secrets where name in ('vz_client_id', 'vz_client_secret') and length(decrypted_secret) > 5) = 2,
+    'http', exists (select 1 from pg_extension where extname = 'http'),
+    'vehicles', (select count(*) from public.vz_vehicles),
+    'synced', (select max(updated_at) from public.vz_vehicles));
+end $$;
+
+create or replace function public.vz_set_keys(p_id text, p_secret text) returns void
+language plpgsql security definer set search_path = public, extensions as $$
+declare v record;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  delete from public.vz_token;
+  if coalesce(trim(p_id), '') = '' and coalesce(trim(p_secret), '') = '' then
+    delete from vault.secrets where name in ('vz_client_id', 'vz_client_secret');
+    return;
+  end if;
+  if length(coalesce(trim(p_id), '')) < 8 or length(coalesce(trim(p_secret), '')) < 8 or trim(p_id) ~ '\s' or trim(p_secret) ~ '\s' then
+    raise exception 'Paste both the Client ID and the Client secret from Verizon Connect.';
+  end if;
+  for v in select * from (values ('vz_client_id', trim(p_id)), ('vz_client_secret', trim(p_secret))) as t(n, s) loop
+    if exists (select 1 from vault.secrets where name = v.n) then
+      perform vault.update_secret((select id from vault.secrets where name = v.n), v.s);
+    else
+      perform vault.create_secret(v.s, v.n, 'Verizon Connect truck check');
+    end if;
+  end loop;
+end $$;
+
+-- Gets a sign-in token from Verizon (good for about 20 minutes) and keeps it until it is about to run out.
+create or replace function public.vz_token_get(p_fresh boolean default false) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare v_tok text; v_id text; v_secret text; v_status int; v_content text; j jsonb;
+begin
+  if not p_fresh then
+    select token into v_tok from public.vz_token where id = 1 and expires_at > now() + interval '1 minute';
+    if v_tok is not null then return v_tok; end if;
+  end if;
+  if not exists (select 1 from pg_extension where extname = 'http') then raise exception 'The http extension is turned off in Supabase. Turn it on under Database > Extensions, then try again.'; end if;
+  select decrypted_secret into v_id from vault.decrypted_secrets where name = 'vz_client_id';
+  select decrypted_secret into v_secret from vault.decrypted_secrets where name = 'vz_client_secret';
+  if v_id is null or v_secret is null then raise exception 'Verizon Connect is not set up yet. Add the Client ID and secret in Settings.'; end if;
+  perform extensions.http_set_curlopt('CURLOPT_TIMEOUT_MS', '6000');
+  select status, content into v_status, v_content from extensions.http_post('https://login.us.vzconnect.com/oauth/token',
+    'grant_type=client_credentials&client_id=' || extensions.urlencode(v_id) || '&client_secret=' || extensions.urlencode(v_secret)
+      || '&audience=' || extensions.urlencode('https://api.us.vzconnect.com/integration'),
+    'application/x-www-form-urlencoded');
+  begin j := v_content::jsonb; exception when others then j := null; end;
+  if v_status is distinct from 200 or j ->> 'access_token' is null then
+    raise exception 'Verizon did not accept the Client ID and secret (%). Check them in Settings.', coalesce(j ->> 'error_description', j ->> 'error', 'status ' || coalesce(v_status::text, 'none'));
+  end if;
+  v_tok := j ->> 'access_token';
+  insert into public.vz_token (id, token, expires_at) values (1, v_tok, now() + make_interval(secs => greatest(coalesce((j ->> 'expires_in')::int, 600), 120)))
+    on conflict (id) do update set token = excluded.token, expires_at = excluded.expires_at;
+  return v_tok;
+end $$;
+revoke all on function public.vz_token_get(boolean) from public, anon, authenticated;
+
+-- One read-only request to the Verizon API. Tries once more with a new token if the old one was refused.
+create or replace function public.vz_get(p_path text, out status int, out content text)
+language plpgsql security definer set search_path = public, extensions as $$
+declare v_tok text; i int;
+begin
+  for i in 1 .. 2 loop
+    v_tok := public.vz_token_get(i = 2);
+    perform extensions.http_set_curlopt('CURLOPT_TIMEOUT_MS', '6500');
+    select h.status, h.content into status, content from extensions.http(('GET', 'https://api.us.vzconnect.com' || p_path,
+      array[extensions.http_header('Authorization', 'Bearer ' || v_tok), extensions.http_header('Accept', 'application/json')], null, null)::extensions.http_request) h;
+    exit when status is distinct from 401;
+  end loop;
+end $$;
+revoke all on function public.vz_get(text) from public, anon, authenticated;
+
+-- Loads the list of trucks from Verizon so each employee can be matched to one.
+create or replace function public.vz_sync_vehicles() returns int
+language plpgsql security definer set search_path = public, extensions as $$
+declare r record; j jsonb; n int;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  select * into r from public.vz_get('/cmd/v1/vehicles');
+  begin j := r.content::jsonb; exception when others then j := null; end;
+  if r.status is distinct from 200 or jsonb_typeof(j) is distinct from 'array' then
+    raise exception 'Verizon would not give the truck list (%).', case when r.status = 403 then 'this integration is not allowed to read vehicles' else 'status ' || coalesce(r.status::text, 'none') || ' ' || left(coalesce(r.content, ''), 160) end;
+  end if;
+  insert into public.vz_vehicles (number, name, reg, updated_at)
+    select x ->> 'VehicleNumber', nullif(x ->> 'Name', ''), nullif(x ->> 'RegistrationNumber', ''), now() from jsonb_array_elements(j) x where coalesce(x ->> 'VehicleNumber', '') <> ''
+    on conflict (number) do update set name = excluded.name, reg = excluded.reg, updated_at = excluded.updated_at;
+  delete from public.vz_vehicles where updated_at < now() - interval '1 minute';
+  select count(*) into n from public.vz_vehicles;
+  return n;
+end $$;
+
+-- One truck's trips for one day. p_start is local midnight of that day. Past days are kept; today is read again after 10 minutes.
+create or replace function public.vz_day(p_vehicle text, p_day date, p_start timestamptz, p_force boolean default false) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare c public.vz_days; r record; j jsonb;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if not exists (select 1 from public.vz_vehicles where number = p_vehicle) then raise exception 'That truck is not on the Verizon list. Load the trucks again in Settings.'; end if;
+  if p_day is null or p_start is null or p_day > current_date + 1 or p_day < current_date - 365 then raise exception 'Pick a day in the last year.'; end if;
+  select * into c from public.vz_days where vehicle = p_vehicle and day = p_day;
+  if c.vehicle is not null and not coalesce(p_force, false) and (c.fetched_at > p_start + interval '30 hours' or c.fetched_at > now() - interval '10 minutes') then
+    return jsonb_build_object('data', c.data, 'fetched_at', c.fetched_at);
+  end if;
+  select * into r from public.vz_get('/rad/v1/vehicles/' || extensions.urlencode(p_vehicle) || '/segments?startdateutc=' || to_char(p_start at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'));
+  if r.status in (204, 404) or coalesce(trim(r.content), '') = '' then j := '[]'::jsonb;
+  else
+    begin j := r.content::jsonb; exception when others then j := null; end;
+    if r.status is distinct from 200 or j is null then
+      raise exception 'Verizon would not give that truck''s trips (%).', case when r.status = 403 then 'this integration is not allowed to read trips' when r.status = 429 then 'too many requests, wait a minute' else 'status ' || coalesce(r.status::text, 'none') || ' ' || left(coalesce(r.content, ''), 160) end;
+    end if;
+  end if;
+  insert into public.vz_days (vehicle, day, data, fetched_at) values (p_vehicle, p_day, j, now())
+    on conflict (vehicle, day) do update set data = excluded.data, fetched_at = excluded.fetched_at;
+  delete from public.vz_days where day < current_date - 400;
+  return jsonb_build_object('data', j, 'fetched_at', now());
+end $$;
+
+revoke all on function public.vz_status() from public, anon;
+revoke all on function public.vz_set_keys(text, text) from public, anon;
+revoke all on function public.vz_sync_vehicles() from public, anon;
+revoke all on function public.vz_day(text, date, timestamptz, boolean) from public, anon;
+grant execute on function public.vz_status() to authenticated;
+grant execute on function public.vz_set_keys(text, text) to authenticated;
+grant execute on function public.vz_sync_vehicles() to authenticated;
+grant execute on function public.vz_day(text, date, timestamptz, boolean) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 25 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 26 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -2307,7 +2476,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.37';
+const APP_VERSION = '2.38';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -3192,6 +3361,129 @@ function managerLogin() {
   };
 }
 
+/* ===================== Verizon Connect truck check ===================== */
+// Compares when a truck got to the job site and left it with the driver's clock-in and clock-out.
+const VZ = { vehicles: null };
+async function vzVehicles(fresh) {
+  if (S.dbv < 26) return [];
+  if (!VZ.vehicles || fresh) { const r = await db().from('vz_vehicles').select('number,name,reg').order('name'); VZ.vehicles = r.error ? [] : r.data; }
+  return VZ.vehicles;
+}
+const vzName = n => { const v = (VZ.vehicles || []).find(x => x.number === n); return v ? (v.name || v.number) : n; };
+function vzPick(o, re, test) { if (!o || typeof o !== 'object') return null; for (const k of Object.keys(o)) if (re.test(k) && (!test || test(o[k]))) return o[k]; return null; }
+function vzLoc(o) {
+  if (!o || typeof o !== 'object') return null;
+  const lat = Number(vzPick(o, /^lat/i)), lng = Number(vzPick(o, /^(lon|lng)/i)), str = v => typeof v === 'string' && v.trim();
+  const addr = [vzPick(o, /^(address(line)?1?|street)$/i, str), vzPick(o, /^(locality|city)$/i, str)].filter(Boolean).join(', ');
+  return { lat: isFinite(lat) && lat ? lat : null, lng: isFinite(lng) && lng ? lng : null, addr };
+}
+// Verizon's field names are read loosely (anything like StartDateUtc / EndDateUtc / StartLocation / EndLocation) so a small naming change does not break the check.
+function vzSegments(data) {
+  const out = [], isDate = v => typeof v === 'string' && !isNaN(Date.parse(v)), isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+  const when = v => new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(v) ? v : v + 'Z');
+  for (const g of Array.isArray(data) ? data : data ? [data] : []) {
+    const segs = vzPick(g, /^segments$/i, Array.isArray); if (!segs) continue;
+    const d = vzPick(g, /^driver$/i, isObj), driver = d ? [vzPick(d, /^first/i), vzPick(d, /^last/i)].filter(Boolean).join(' ') || vzPick(d, /name/i) || '' : '';
+    for (const s of segs) {
+      const st = vzPick(s, /^start.*(utc|date|time)/i, isDate), en = vzPick(s, /^end.*(utc|date|time)/i, isDate); if (!st) continue;
+      out.push({ start: when(st), end: en ? when(en) : null, from: vzLoc(vzPick(s, /^start.*loc/i, isObj)), to: vzLoc(vzPick(s, /^end.*loc/i, isObj)), driver });
+    }
+  }
+  return out.sort((a, b) => a.start - b.start);
+}
+// One employee, one day: punches against the truck's trips. Returns the times and anything worth a look.
+function vzCompare(punches, segs, site, limitMin) {
+  const ins = punches.filter(p => p.kind === 'in'), outs = punches.filter(p => p.kind === 'out');
+  const inTs = ins.length ? new Date(ins[0].ts) : null, outTs = outs.length ? new Date(outs[outs.length - 1].ts) : null;
+  const r = { inTs, outTs, first: segs.length ? segs[0].start : null, last: segs.length ? segs[segs.length - 1].end : null, arrive: null, leave: null, flags: [], notes: [] };
+  const near = l => site && l && l.lat != null && l.lng != null && meters(site, l) <= Math.max(site.radius_m || 300, 250) + 150;
+  const located = segs.some(s => (s.to && s.to.lat != null) || (s.from && s.from.lat != null));
+  if (site && located) {
+    const a = segs.find(s => s.end && near(s.to)), l = [...segs].reverse().find(s => near(s.from));
+    r.arrive = a ? a.end : (segs.length && near(segs[0].from) ? segs[0].start : null); r.leave = l ? l.start : null;
+    if (r.arrive && l && l.start < r.arrive) r.leave = null;
+  }
+  const mins = (a, b) => Math.round((a - b) / 60000);
+  if (!segs.length) { if (inTs) r.notes.push('The truck did not move this day.'); return r; }
+  if (!inTs) { r.flags.push('The truck was driven, but there are no punches this day.'); return r; }
+  if (!site) r.notes.push('This site has no location set, so only the truck\'s first start and last stop are shown.');
+  else if (!located) r.notes.push('Verizon did not give locations for these trips, so only start and stop times are shown.');
+  else if (!r.arrive) r.notes.push('The truck was not at this site. They may have ridden with someone else.');
+  if (r.arrive && mins(r.arrive, inTs) > limitMin) r.flags.push(`Clocked in ${mins(r.arrive, inTs)} min before the truck got to the site.`);
+  if (r.leave && outTs && mins(outTs, r.leave) > limitMin && !(r.arrive && r.arrive > r.leave)) r.flags.push(`Clocked out ${mins(outTs, r.leave)} min after the truck left the site.`);
+  if (!r.arrive && r.first && (!site || !located) && mins(r.first, inTs) > limitMin + 30) r.flags.push(`Clocked in ${mins(r.first, inTs)} min before the truck first started.`);
+  return r;
+}
+async function tabTrucks() {
+  if (!A.tkDay) A.tkDay = ymd(new Date());
+  const limit = Math.max(1, Number(LS.get('fc.vzLimit', 10)) || 10);
+  $('#page').innerHTML = `<div class="card"><div class="row" style="align-items:flex-end">
+      <div><label>Day</label><input type="date" id="tk-day" value="${A.tkDay}" max="${ymd(new Date())}"></div>
+      <div><label>Flag differences over (minutes)</label><input id="tk-lim" inputmode="numeric" style="width:90px" value="${limit}"></div>
+      <button type="button" id="tk-go">Check trucks</button><button type="button" class="sec" id="tk-again">Read from Verizon again</button><span class="grow"></span></div>
+    <p class="muted small">For each employee with a truck: when they clocked in and out, next to when the truck reached the job site and left it, from Verizon Connect. Set each person's truck under Employees.</p>
+    <div id="tk-out" class="muted"></div></div>`;
+  const out = $('#tk-out');
+  const run = async force => {
+    A.tkDay = $('#tk-day').value || A.tkDay; const lim = Math.max(1, Math.round(Number($('#tk-lim').value)) || 10); LS.set('fc.vzLimit', lim);
+    if (S.dbv < 26) { out.innerHTML = 'Run the database update first (yellow bar at the top).'; return; }
+    const st = await db().rpc('vz_status'); if (st.error) { out.innerHTML = `<span class="err">${esc(errMsg(st.error))}</span>`; return; }
+    if (!st.data.has_keys) { out.innerHTML = 'Verizon Connect is not set up yet. Add the Client ID and secret under Settings.'; return; }
+    await vzVehicles();
+    const emps = S.data.employees.filter(e => e.active && e.vz_vehicle);
+    if (!emps.length) { out.innerHTML = 'No employee has a truck set yet. Open Employees, edit the person, and choose their truck.'; return; }
+    $('#tk-go').disabled = $('#tk-again').disabled = true;
+    try {
+      out.innerHTML = 'Loading punches…';
+      const day = parseYmd(A.tkDay), next = addDays(day, 1), all = await loadPunches(A.tkDay, A.tkDay), rows = [];
+      for (let i = 0; i < emps.length; i++) {
+        const e = emps[i]; out.innerHTML = `Reading truck ${i + 1} of ${emps.length} from Verizon…`;
+        const ps = all.filter(p => p.employee_id === e.id && new Date(p.ts) >= day && new Date(p.ts) < next).sort((a, b) => new Date(a.ts) - new Date(b.ts));
+        const firstIn = ps.find(p => p.kind === 'in'), site = firstIn ? sitePlace(firstIn.site_id) : null;
+        const r = await db().rpc('vz_day', { p_vehicle: e.vz_vehicle, p_day: A.tkDay, p_start: day.toISOString(), p_force: !!force });
+        if (r.error) { rows.push({ e, err: errMsg(r.error) }); if (/not accept|not set up|http extension/i.test(errMsg(r.error))) break; continue; }
+        const segs = vzSegments(r.data.data).filter(s => s.start < next && (s.end || s.start) >= day);
+        rows.push({ e, ps, segs, site, siteName: firstIn && firstIn.site_id ? siteName(firstIn.site_id) : '', c: vzCompare(ps, segs, site, lim), raw: r.data.data });
+      }
+      const t = d => d ? fmtTime(d) : '<span class="muted">—</span>', flagged = rows.filter(x => x.err || (x.c && x.c.flags.length)).length;
+      out.className = ''; out.innerHTML = `<p><b>${flagged ? flagged + ' to look at' : 'Nothing flagged'}</b> <span class="muted">out of ${rows.length} with a truck, ${esc(day.toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' }))}</span></p>
+        <div class="tablewrap"><table><tr><th>Employee</th><th>Truck</th><th>Clocked in</th><th>Truck at site</th><th>Clocked out</th><th>Truck left site</th><th>Truck first start, last stop</th><th>Notes</th></tr>
+        ${rows.map((x, i) => x.err ? `<tr><td><b>${esc(x.e.name)}</b></td><td>${esc(vzName(x.e.vz_vehicle))}</td><td colspan="6" class="err">${esc(x.err)}</td></tr>` : `<tr class="${x.c.flags.length ? 'vzflag' : ''}">
+          <td><b>${esc(x.e.name)}</b>${x.siteName ? `<div class="muted small">${esc(x.siteName)}</div>` : ''}</td><td>${esc(vzName(x.e.vz_vehicle))}</td>
+          <td>${t(x.c.inTs)}</td><td>${t(x.c.arrive)}</td><td>${t(x.c.outTs)}</td><td>${t(x.c.leave)}</td><td class="small">${x.segs.length ? `${t(x.c.first)} to ${t(x.c.last)}<br><a href="#" data-trips="${i}">${x.segs.length} trip${x.segs.length === 1 ? '' : 's'}</a>` : '<span class="muted">No trips</span>'}</td>
+          <td class="small">${x.c.flags.map(f => `<div><span class="pill warn">Check</span> ${esc(f)}</div>`).join('')}${x.c.notes.map(n => `<div class="muted">${esc(n)}</div>`).join('')}</td></tr>`).join('')}</table></div>`;
+      $$('[data-trips]', out).forEach(a => a.onclick = ev => { ev.preventDefault(); const x = rows[Number(a.dataset.trips)];
+        openModal(`${modalHead(x.e.name + ' · ' + vzName(x.e.vz_vehicle))}<p class="muted small">Trips on ${esc(day.toLocaleDateString())}. Start is ignition on, stop is ignition off.</p>
+          <table><tr><th>Start</th><th>From</th><th>Stop</th><th>To</th></tr>${x.segs.map(s => `<tr><td>${fmtTime(s.start)}</td><td class="small">${esc((s.from && s.from.addr) || '')}</td><td>${s.end ? fmtTime(s.end) : 'still moving'}</td><td class="small">${esc((s.to && s.to.addr) || '')}${x.site && s.to && s.to.lat != null ? ` <span class="muted">(${distText(meters(x.site, s.to))} from site)</span>` : ''}</td></tr>`).join('')}</table>
+          <details style="margin-top:10px"><summary class="small muted">What Verizon sent (for troubleshooting)</summary><pre class="small" style="white-space:pre-wrap;max-height:240px;overflow:auto">${esc(JSON.stringify(x.raw, null, 1).slice(0, 6000))}</pre></details>`); });
+    } catch (e) { out.innerHTML = `<span class="err">${esc(errMsg(e))}</span>`; }
+    $('#tk-go').disabled = $('#tk-again').disabled = false;
+  };
+  $('#tk-go').onclick = () => run(false); $('#tk-again').onclick = () => run(true);
+  run(false);
+}
+async function vzCard() {
+  const box = $('#vz-box'); if (!box) return;
+  if (S.dbv < 26) { box.innerHTML = 'Run the database update first (yellow bar at the top).'; return; }
+  const r = await db().rpc('vz_status'); if (!$('#vz-box')) return;
+  if (r.error) { box.innerHTML = `<span class="err">${esc(errMsg(r.error))}</span>`; return; }
+  const s = r.data; box.className = '';
+  box.innerHTML = `${s.http ? '' : '<p class="err">The http extension is turned off in Supabase, so the time clock cannot reach Verizon. In Supabase open Database → Extensions, turn on <b>http</b>, then run the database script again.</p>'}
+    <p>${s.has_keys ? `<span class="pill ok">Keys saved</span> ${s.vehicles} truck${s.vehicles === 1 ? '' : 's'} loaded${s.synced ? ', last on ' + new Date(s.synced).toLocaleDateString() : ''}.` : '<span class="pill warn">Not set up</span>'}</p>
+    <div class="row"><div class="grow"><label>Client ID</label><input id="vz-id" type="password" autocomplete="off" spellcheck="false" placeholder="${s.has_keys ? 'Saved. Paste again only to replace it.' : 'From Verizon Connect → Marketplace → API integrations'}"></div>
+      <div class="grow"><label>Client secret</label><input id="vz-sec" type="password" autocomplete="off" spellcheck="false" placeholder="${s.has_keys ? 'Saved. Paste again only to replace it.' : 'Shown once when the integration is made'}"></div></div>
+    <div class="muted small">Both are kept locked in the database and are never shown again.</div>
+    <div class="err" id="vz-err"></div>
+    <div class="row" style="margin-top:10px"><button type="button" id="vz-save">Save and load trucks</button>${s.has_keys ? '<button type="button" class="sec" id="vz-load">Load trucks again</button><button type="button" class="ghost" id="vz-rm">Remove the keys</button>' : ''}</div>`;
+  const err = t => { $('#vz-err').textContent = t || ''; };
+  const load = async btn => { btn.disabled = true; err(); const q = await db().rpc('vz_sync_vehicles'); btn.disabled = false; if (q.error) return err(errMsg(q.error)); await vzVehicles(true); toast(`${q.data} truck${q.data === 1 ? '' : 's'} loaded from Verizon`, 'ok', 4000); vzCard(); };
+  $('#vz-save').onclick = async () => { err(); const id = $('#vz-id').value.trim(), sec = $('#vz-sec').value.trim(); if (!id || !sec) return err('Paste both the Client ID and the Client secret.');
+    $('#vz-save').disabled = true; const q = await db().rpc('vz_set_keys', { p_id: id, p_secret: sec }); if (q.error) { $('#vz-save').disabled = false; return err(errMsg(q.error)); } await load($('#vz-save')); };
+  if ($('#vz-load')) $('#vz-load').onclick = () => load($('#vz-load'));
+  if ($('#vz-rm')) $('#vz-rm').onclick = async () => { if (!(await confirmBox('Remove Verizon keys', 'Remove the Client ID and secret? The truck check stops working until they are added again.', 'Remove', true))) return;
+    const q = await db().rpc('vz_set_keys', { p_id: '', p_secret: '' }); if (q.error) return err(errMsg(q.error)); toast('Keys removed', 'ok'); vzCard(); };
+}
+
 /* ===================== employee import (CSV / Excel) ===================== */
 const XLSX_URL = 'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js';
 function parseCSV(text) {
@@ -3650,7 +3942,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 25;
+const SCHEMA_VERSION = 26;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -3902,7 +4194,7 @@ async function needsWeekReview(emp) {
 }
 
 /* ===================== admin ===================== */
-const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['review', 'Review'], ['issues', 'Problems'], ['perdiem', 'Per diem'], ['jobhrs', 'Job hours'], ['attend', 'Attendance'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['access', 'Access'], ['settings', 'Settings']];
+const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['review', 'Review'], ['trucks', 'Trucks'], ['issues', 'Problems'], ['perdiem', 'Per diem'], ['jobhrs', 'Job hours'], ['attend', 'Attendance'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['access', 'Access'], ['settings', 'Settings']];
 const A = { tab: 'time', idleT: null };
 function db() { return S.admin.db; }
 
@@ -3911,7 +4203,7 @@ function renderAdmin(tab) {
   const st = settings(); const temp = S.admin.temp;
   $('#app').innerHTML = `<div class="topbar"><span class="brand">FaceClock</span><span style="color:#94a3b8">${esc(st.company || '')}</span><span class="grow"></span>
     <span class="small hide-sm" style="color:#94a3b8">${esc(S.admin.email || '')}</span>
-    ${temp ? `<button type="button" class="sm" id="ad-back">Back to clock</button>` : `<a class="toplink" href="po.html">Purchase orders</a><a class="toplink" href="forms-admin.html">Employee forms</a><button type="button" class="sec sm" id="ad-kiosk">Use as time clock</button><button type="button" class="sec sm" id="ad-out">Sign out</button>`}
+    ${temp ? `<button type="button" class="sm" id="ad-back">Back to clock</button>` : `<a class="toplink po" href="po.html">Purchase orders</a><a class="toplink forms" href="forms-admin.html">Employee forms</a><button type="button" class="sec sm" id="ad-kiosk">Use as time clock</button><button type="button" class="sec sm" id="ad-out">Sign out</button>`}
   </div>
   <div class="tabs">${TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${k === A.tab ? 'on' : ''}">${l}</button>`).join('')}</div>
   <div class="page" id="page"></div>`;
@@ -3920,7 +4212,7 @@ function renderAdmin(tab) {
   else { $('#ad-out').onclick = signOutDevice; $('#ad-kiosk').onclick = chooseKioskSite; }
   armIdle();
   refreshLeaveBadge(); reviewBadge(); issueBadge(); checkSchema(); tryReload();
-  ({ time: tabTime, now: tabNow, review: tabReview, issues: tabIssues, attend: tabAttendance, perdiem: tabPerDiem, jobhrs: tabJobHours, leave: tabLeave, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
+  ({ time: tabTime, now: tabNow, review: tabReview, trucks: tabTrucks, issues: tabIssues, attend: tabAttendance, perdiem: tabPerDiem, jobhrs: tabJobHours, leave: tabLeave, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
 }
 function armIdle() {
   clearTimeout(A.idleT);
@@ -4922,6 +5214,7 @@ function punchForm(p, emp, done) {
 
 /* ---------- employees ---------- */
 function tabEmployees() {
+  if (S.dbv >= 26 && !VZ.vehicles) vzVehicles().then(() => { if (S.view === 'admin' && A.tab === 'emp' && $('#page') && !$('.modal-bg')) tabEmployees(); });
   const list = S.data.employees;
   if (!A.empShow) A.empShow = 'active';   // Active is the default every time the admin screen opens
   const nAct = list.filter(e => e.active).length, nIn = list.length - nAct;
@@ -4938,7 +5231,7 @@ function tabEmployees() {
       <option value="all" ${A.empShow === 'all' ? 'selected' : ''}>Everyone (${list.length})</option></select></div></div>
     <div class="tablewrap"><table style="margin-top:10px"><tr><th>Name</th><th class="hide-sm">Employee #</th><th>Face</th><th>PIN</th><th>Status</th><th></th></tr>
     ${shown.length ? '' : `<tr><td colspan="6" class="muted">${A.empShow === 'inactive' ? 'No inactive employees.' : 'No employees to show.'}</td></tr>`}
-    ${shown.map(e => `<tr><td><b>${esc(e.name)}</b>${e.trade ? `<div class="muted small">${esc(e.trade)}</div>` : ''}${e.any_location ? ' <span class="pill warn">Clocks in anywhere</span>' : ''}${e.foreman ? ' <span class="pill blue">Foreman</span>' : ''}</td><td class="hide-sm">${esc(e.emp_code || '')}</td>
+    ${shown.map(e => `<tr><td><b>${esc(e.name)}</b>${e.trade ? `<div class="muted small">${esc(e.trade)}</div>` : ''}${e.any_location ? ' <span class="pill warn">Clocks in anywhere</span>' : ''}${e.foreman ? ' <span class="pill blue">Foreman</span>' : ''}${e.vz_vehicle ? ` <span class="pill">Truck ${esc(vzName(e.vz_vehicle))}</span>` : ''}</td><td class="hide-sm">${esc(e.emp_code || '')}</td>
       <td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Enrolled</span>' : '<span class="pill">Not enrolled</span>'}${e.face_consent_at ? ` <button type="button" class="ghost sm" data-consent="${e.id}">Consent</button>` : ''}</td>
       <td>${e.has_pin ? '<span class="pill blue">Set</span>' : '<span class="muted small">none</span>'}${e.face_exempt ? ' <span class="pill warn" title="May clock in with PIN instead of face">PIN OK</span>' : ''}${e.has_ssn4 ? '' : ' <span class="muted small" title="No SSN digits, so they can\'t use the time-off website">· no SSN</span>'}</td>
       <td>${e.pending ? '<span class="pill warn">New sign-up</span>' : e.active ? (e.clocks_in === false ? '<span class="pill">Doesn\'t clock in</span>' : 'Active') : '<span class="muted">Inactive</span>'}</td>
@@ -5061,6 +5354,7 @@ function empForm(e) {
     <label class="chk"><input type="checkbox" id="ef-ci" ${!e || e.clocks_in !== false ? 'checked' : ''}> Uses the time clock</label>
     <label class="chk"><input type="checkbox" id="ef-any" ${e && e.any_location ? 'checked' : ''}> May clock in by phone from anywhere (not just at the job site)</label>
     <label class="chk"><input type="checkbox" id="ef-fm" ${e && e.foreman ? 'checked' : ''}> Foreman (may send delivery tickets from the field)</label>
+    ${S.dbv >= 26 && (VZ.vehicles || []).length ? `<label>Truck (from Verizon Connect, for the Trucks check)</label><select id="ef-vz"><option value="">— No truck —</option>${VZ.vehicles.concat(e && e.vz_vehicle && !VZ.vehicles.some(v => v.number === e.vz_vehicle) ? [{ number: e.vz_vehicle, name: e.vz_vehicle + ' (no longer in Verizon)' }] : []).map(v => `<option value="${esc(v.number)}" ${e && e.vz_vehicle === v.number ? 'selected' : ''}>${esc(v.name || v.number)}${v.reg ? ' · ' + esc(v.reg) : ''}</option>`).join('')}</select>` : ''}
     <div class="muted small">Untick for owners or salaried staff. They won't show on timesheets unless they have time off, and they can still request time off.</div>
     <div class="err" id="ef-err"></div>
     <div class="row" style="margin-top:14px">${e ? `<button type="button" class="ghost" style="color:var(--bad)" id="ef-del">Delete…</button>${e.face_descriptors && e.face_descriptors.length ? '<button type="button" class="ghost" id="ef-face">Erase face data</button>' : ''}` : ''}<span class="grow"></span><button type="button" class="sec" data-close>Cancel</button><button type="button" id="ef-go">Save</button></div>`);
@@ -5082,6 +5376,7 @@ function empForm(e) {
     row.face_exempt = $('#ef-fx', m.el).checked;
     if ($('#ef-any', m.el).checked || (e && 'any_location' in e)) row.any_location = $('#ef-any', m.el).checked;
     if ($('#ef-fm', m.el).checked || (e && 'foreman' in e)) row.foreman = $('#ef-fm', m.el).checked;
+    if ($('#ef-vz', m.el)) row.vz_vehicle = $('#ef-vz', m.el).value || null;
     const erasing = e && e.active && !row.active && e.face_descriptors && e.face_descriptors.length;
     if (erasing) { row.face_descriptors = []; row.face_consent_at = null; }
     const r = isNew ? await db().from('employees').insert(row).select('id').single() : await db().from('employees').update(row).eq('id', e.id).select('id').single();
@@ -5366,11 +5661,15 @@ function tabSettings() {
     <p class="muted small">Every morning at 6:30 (7:30 in summer): who is still clocked in from before today, and who is close to overtime this week. During the day: an overtime alert as it happens. Every Monday morning: a backup of last week's punches and the employee list as spreadsheet files. Emails are sent through Resend (free).</p>
     <div id="al-box" class="muted">Loading…</div></div>
 
+    <div class="card" style="margin-top:14px"><h2>Verizon Connect trucks</h2>
+    <p class="muted small">Lets the <b>Trucks</b> tab compare clock-in and clock-out times with when each truck got to the job site and left it. The time clock only reads from Verizon. It changes nothing there.</p>
+    <div id="vz-box" class="muted">Loading…</div></div>
+
     <div class="card" style="margin-top:14px"><h2>Data</h2>
     <div class="row"><button type="button" class="sec" id="s-backup">Download full backup (JSON)</button><button type="button" class="sec" id="s-purge">Delete old photos now</button><button type="button" class="sec" id="s-sql">Copy database setup script</button></div>
     <p class="muted small">All data lives in your Supabase database. Supabase also keeps daily backups on paid plans. FaceClock ${APP_VERSION}.</p></div>`;
   $('#s-copy').onclick = () => copyText(setupLink());
-  alertsCard();
+  alertsCard(); vzCard();
   $('#s-consent-std').onclick = () => { $('#s-consent').value = DEFAULT_CONSENT; };
   $('#s-sql').onclick = () => copyText($('#setup-sql').textContent.trim());
   $('#s-purge').onclick = async () => { const r = await db().rpc('purge_old_photos', { p_days: settings().photoDays }); if (r.error) return toast(errMsg(r.error), 'bad'); toast(`Removed ${r.data} old photo(s)`, 'ok'); };
