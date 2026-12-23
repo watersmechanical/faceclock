@@ -1992,6 +1992,7 @@ create table if not exists public.po_reads (
   created_by  text
 );
 alter table public.po_reads enable row level security;
+revoke all on public.po_reads from anon, authenticated;   -- no policies: only the functions below use it
 
 create or replace function public.po_ai_status() returns jsonb
 language plpgsql stable security definer set search_path = public, extensions as $$
@@ -2088,6 +2089,212 @@ grant execute on function public.po_ai_status() to authenticated;
 grant execute on function public.po_ai_set_key(text) to authenticated;
 grant execute on function public.po_read_start(text, text, text, text, text) to authenticated;
 grant execute on function public.po_read_result(uuid) to authenticated;
+
+-- ----- Delivery tickets sent in by foremen from the field (ticket.html) -----
+alter table public.employees add column if not exists foreman boolean not null default false;
+
+create table if not exists public.po_tickets (
+  id            uuid primary key default gen_random_uuid(),
+  created_at    timestamptz not null default now(),
+  employee_id   uuid references public.employees(id) on delete set null,
+  employee_name text,
+  job_id        uuid references public.jobs(id) on delete set null,
+  po_hint       text,                      -- PO number the foreman typed, if any
+  note          text,
+  problem       boolean not null default false,
+  request_id    bigint,                    -- the reader's request, if one was sent
+  read          jsonb,                     -- what the reader found on the ticket
+  read_at       timestamptz,
+  po_id         uuid references public.pos(id) on delete set null,
+  matched_by    text check (matched_by in ('reader', 'foreman', 'office')),
+  filed_at      timestamptz                -- when the photos were moved into the PO's documents
+);
+create index if not exists po_tickets_po on public.po_tickets (po_id);
+create table if not exists public.po_ticket_pages (
+  id         uuid primary key default gen_random_uuid(),
+  ticket_id  uuid not null references public.po_tickets(id) on delete cascade,
+  page_no    int not null,
+  mime       text not null,
+  data       text,                         -- base64 photo, cleared once it is filed with the PO's documents
+  file_id    uuid references public.po_files(id) on delete set null
+);
+create index if not exists po_ticket_pages_ticket on public.po_ticket_pages (ticket_id);
+alter table public.po_tickets enable row level security;
+alter table public.po_ticket_pages enable row level security;
+revoke all on public.po_tickets from anon, authenticated;
+revoke all on public.po_ticket_pages from anon, authenticated;
+grant select, insert, update, delete on public.po_tickets to authenticated;
+grant select, insert, update, delete on public.po_ticket_pages to authenticated;
+drop policy if exists fc_admin_all on public.po_tickets;
+create policy fc_admin_all on public.po_tickets for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin());
+drop policy if exists fc_admin_all on public.po_ticket_pages;
+create policy fc_admin_all on public.po_ticket_pages for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin());
+
+-- Finds the one PO that the numbers point to. Tries each number as written, without the printed prefix (WM), and digits only.
+create or replace function public.po_ticket_find(p_cands text[]) returns uuid
+language plpgsql stable security definer set search_path = public as $$
+declare v_pfx text; v_ids uuid[];
+begin
+  select upper(regexp_replace(coalesce(data ->> 'printPrefix', 'WM'), '[^A-Za-z0-9]', '', 'g')) into v_pfx from public.po_settings where id = 1;
+  v_pfx := coalesce(v_pfx, 'WM');
+  with c as (select distinct upper(regexp_replace(x, '[^A-Za-z0-9]', '', 'g')) as v from unnest(coalesce(p_cands, '{}')) x),
+       c2 as (select v from c where v <> ''
+              union select substr(v, length(v_pfx) + 1) from c where v_pfx <> '' and v like v_pfx || '%' and length(v) > length(v_pfx)
+              union select regexp_replace(v, '[^0-9]', '', 'g') from c where length(regexp_replace(v, '[^0-9]', '', 'g')) >= 3)
+  select array_agg(distinct p.id) into v_ids from public.pos p join c2 on upper(regexp_replace(p.po_no, '[^A-Za-z0-9]', '', 'g')) = c2.v where p.status <> 'void';
+  if coalesce(array_length(v_ids, 1), 0) = 1 then return v_ids[1]; end if;
+  return null;
+end $$;
+revoke all on function public.po_ticket_find(text[]) from public, anon, authenticated;
+
+-- Picks up the reader's answer for one ticket, if it has arrived, and matches the ticket to its PO.
+create or replace function public.po_ticket_process(p_id uuid) returns void
+language plpgsql security definer set search_path = public, extensions as $$
+declare t public.po_tickets; v_found boolean; v_status int; v_content text; v_timed boolean; j jsonb; v_text text; q jsonb; v_po uuid;
+begin
+  select * into t from public.po_tickets where id = p_id for update;
+  if t.id is null or t.request_id is null or t.read_at is not null then return; end if;
+  select true, status_code, content, timed_out into v_found, v_status, v_content, v_timed from net._http_response where id = t.request_id;
+  if not coalesce(v_found, false) then
+    if t.created_at < now() - interval '5 minutes' then update public.po_tickets set read_at = now(), read = jsonb_build_object('error', 'The reader did not answer.') where id = p_id; end if;
+    return;
+  end if;
+  begin j := v_content::jsonb; exception when others then j := null; end;
+  if coalesce(v_timed, false) or v_status is distinct from 200 or j is null then
+    update public.po_tickets set read_at = now(), read = jsonb_build_object('error', coalesce(j -> 'error' ->> 'message', 'The reader could not be reached.')) where id = p_id;
+    return;
+  end if;
+  select string_agg(b ->> 'text', '') into v_text from jsonb_array_elements(coalesce(j -> 'content', '[]'::jsonb)) b where b ->> 'type' = 'text';
+  begin q := substring(v_text from '\{.*\}')::jsonb; exception when others then q := null; end;
+  if q is null or jsonb_typeof(q) <> 'object' then
+    update public.po_tickets set read_at = now(), read = jsonb_build_object('error', 'The reader gave an answer that could not be used.') where id = p_id;
+    return;
+  end if;
+  if t.po_id is null and jsonb_typeof(q -> 'po_numbers') = 'array' then
+    v_po := public.po_ticket_find(array(select jsonb_array_elements_text(q -> 'po_numbers')));
+  end if;
+  update public.po_tickets set read_at = now(), read = q, po_id = coalesce(t.po_id, v_po),
+         matched_by = case when t.po_id is null and v_po is not null then 'reader' else t.matched_by end where id = p_id;
+end $$;
+revoke all on function public.po_ticket_process(uuid) from public, anon, authenticated;
+
+-- The office page calls this when it opens, to pick up any answers that have come in.
+create or replace function public.po_tickets_sync() returns int
+language plpgsql security definer set search_path = public as $$
+declare r record; n int := 0;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  for r in select id from public.po_tickets where request_id is not null and read_at is null loop
+    perform public.po_ticket_process(r.id); n := n + 1;
+  end loop;
+  return n;
+end $$;
+revoke all on function public.po_tickets_sync() from public, anon;
+grant execute on function public.po_tickets_sync() to authenticated;
+
+-- Field page sign-in: last 4 of SSN + PIN, foremen only. Returns the job list to pick from.
+create or replace function public.web_ticket_open(p_emp_code text, p_pin text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare c record; e public.employees;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  select * into e from public.employees where id = c.emp;
+  if not coalesce(e.foreman, false) then return jsonb_build_object('error', 'Delivery tickets are sent in by foremen. Call the office if you need to send one.'); end if;
+  return jsonb_build_object('name', e.name, 'jobs', coalesce((select jsonb_agg(jsonb_build_object('id', j.id, 'code', j.code, 'name', j.name) order by j.code) from public.jobs j where j.active), '[]'::jsonb));
+end $$;
+
+-- A foreman sends a delivery ticket: one to four photos, the job, and whether everything arrived.
+create or replace function public.web_add_ticket(p_emp_code text, p_pin text, p_job uuid, p_po text, p_note text, p_problem boolean, p_pages jsonb) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare c record; e public.employees; v_id uuid; v_po uuid; v_key text; v_model text; v_req bigint; v_content jsonb := '[]'::jsonb; v_n int; i int; v_page text;
+        v_pfx constant text := 'data:image/jpeg;base64,'; v_out jsonb;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  select * into e from public.employees where id = c.emp;
+  if not coalesce(e.foreman, false) then return jsonb_build_object('error', 'Delivery tickets are sent in by foremen. Call the office if you need to send one.'); end if;
+  if p_job is null or not exists (select 1 from public.jobs where id = p_job and active) then return jsonb_build_object('error', 'Choose the job.'); end if;
+  if jsonb_typeof(p_pages) is distinct from 'array' then return jsonb_build_object('error', 'Take a photo of the ticket.'); end if;
+  v_n := jsonb_array_length(p_pages);
+  if v_n < 1 then return jsonb_build_object('error', 'Take a photo of the ticket.'); end if;
+  if v_n > 4 then return jsonb_build_object('error', 'Send up to 4 photos at a time.'); end if;
+  if coalesce(p_problem, false) and coalesce(trim(p_note), '') = '' then return jsonb_build_object('error', 'Say what is missing or damaged.'); end if;
+  if (select count(*) from public.po_tickets where employee_id = e.id and created_at > now() - interval '1 day') >= 40 then
+    return jsonb_build_object('error', 'That is a lot of tickets for one day. Call the office.');
+  end if;
+  for i in 0 .. v_n - 1 loop
+    v_page := p_pages ->> i;
+    if v_page is null or left(v_page, length(v_pfx)) <> v_pfx or length(v_page) < 500 then return jsonb_build_object('error', 'One of the photos did not come through. Take it again.'); end if;
+    if length(v_page) > 2000000 then return jsonb_build_object('error', 'One of the photos is too big. Take it again.'); end if;
+  end loop;
+  if coalesce(trim(p_po), '') <> '' then v_po := public.po_ticket_find(array[trim(p_po)]); end if;
+  insert into public.po_tickets (employee_id, employee_name, job_id, po_hint, note, problem, po_id, matched_by)
+    values (e.id, e.name, p_job, nullif(left(trim(coalesce(p_po, '')), 40), ''), nullif(left(trim(coalesce(p_note, '')), 500), ''), coalesce(p_problem, false), v_po, case when v_po is not null then 'foreman' end)
+    returning id into v_id;
+  for i in 0 .. v_n - 1 loop
+    v_page := substr(p_pages ->> i, length(v_pfx) + 1);
+    insert into public.po_ticket_pages (ticket_id, page_no, mime, data) values (v_id, i + 1, 'image/jpeg', v_page);
+    v_content := v_content || jsonb_build_object('type', 'image', 'source', jsonb_build_object('type', 'base64', 'media_type', 'image/jpeg', 'data', v_page));
+  end loop;
+  -- If the foreman's PO number did not settle it, ask the reader to find the PO number on the ticket
+  if v_po is null then
+    select decrypted_secret into v_key from vault.decrypted_secrets where name = 'anthropic_api_key';
+    if v_key like 'sk-ant-%' and exists (select 1 from pg_extension where extname = 'pg_net')
+       and (select count(*) from public.po_reads where created_at > now() - interval '1 hour') < 60 then
+      select coalesce(nullif(data ->> 'aiModel', ''), 'claude-sonnet-5-6') into v_model from public.po_settings where id = 1;
+      if v_model is null or v_model !~ '^claude-[a-z0-9.-]{3,60}$' then v_model := 'claude-sonnet-5-6'; end if;
+      v_content := v_content || jsonb_build_object('type', 'text', 'text', $p$These are photos of one delivery ticket, packing slip or bill of lading for material delivered to Waters Mechanical, Inc. (the customer).
+
+Reply with ONE JSON object and nothing else (no code fences), in exactly this shape:
+{"readable":true,"po_numbers":[],"vendor":null,"ticket_no":null,"date":null,"items":[{"description":"","qty":null}],"notes":null}
+
+Rules:
+- po_numbers: every value printed or handwritten as the CUSTOMER'S purchase order number (labels such as PO, P.O. No, Cust PO, Customer PO, Purchase Order, Your Order). Waters Mechanical PO numbers usually start with WM. Copy each one exactly as written. Do not include the vendor's own order, invoice, ticket, tracking or job numbers. Use an empty list if there is none or you are not sure.
+- vendor: the company that sold or shipped the material. ticket_no: the vendor's ticket or packing slip number. date: YYYY-MM-DD.
+- items: up to 30 lines of what was delivered, with the quantity as printed.
+- notes: anything written about shortages, backorders or damage, otherwise null.
+- If something is not on the ticket use null. Never guess. If you cannot read the photos, set readable to false.$p$);
+      select net.http_post(
+        url := 'https://api.anthropic.com/v1/messages',
+        headers := jsonb_build_object('x-api-key', v_key, 'anthropic-version', '2023-06-01', 'content-type', 'application/json'),
+        body := jsonb_build_object('model', v_model, 'max_tokens', 3000, 'messages', jsonb_build_array(jsonb_build_object('role', 'user', 'content', v_content))),
+        timeout_milliseconds := 120000) into v_req;
+      update public.po_tickets set request_id = v_req where id = v_id;
+      insert into public.po_reads (request_id, file_name, model, created_by) values (v_req, 'Delivery ticket', v_model, e.name);
+    end if;
+  end if;
+  v_out := jsonb_build_object('ok', true, 'id', v_id, 'reading', v_req is not null);
+  if v_po is not null then
+    v_out := v_out || (select jsonb_build_object('po', coalesce((select data ->> 'printPrefix' from public.po_settings where id = 1), 'WM') || p.po_no, 'vendor', v.name)
+                       from public.pos p left join public.po_vendors v on v.id = p.vendor_id where p.id = v_po);
+  end if;
+  return v_out;
+end $$;
+
+-- The field page asks whether the ticket found its PO yet.
+create or replace function public.web_ticket_status(p_emp_code text, p_pin text, p_id uuid) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare c record; t public.po_tickets; v_out jsonb;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  if not exists (select 1 from public.po_tickets where id = p_id and employee_id = c.emp) then return jsonb_build_object('error', 'Ticket not found.'); end if;
+  perform public.po_ticket_process(p_id);
+  select * into t from public.po_tickets where id = p_id;
+  v_out := jsonb_build_object('done', t.request_id is null or t.read_at is not null or t.po_id is not null);
+  if t.po_id is not null then
+    v_out := v_out || (select jsonb_build_object('po', coalesce((select data ->> 'printPrefix' from public.po_settings where id = 1), 'WM') || p.po_no, 'vendor', v.name)
+                       from public.pos p left join public.po_vendors v on v.id = p.vendor_id where p.id = t.po_id);
+  end if;
+  return v_out;
+end $$;
+revoke all on function public.web_ticket_open(text, text) from public;
+revoke all on function public.web_add_ticket(text, text, uuid, text, text, boolean, jsonb) from public;
+revoke all on function public.web_ticket_status(text, text, uuid) from public;
+grant execute on function public.web_ticket_open(text, text) to anon, authenticated;
+grant execute on function public.web_add_ticket(text, text, uuid, text, text, boolean, jsonb) to anon, authenticated;
+grant execute on function public.web_ticket_status(text, text, uuid) to anon, authenticated;
 
 -- Lets the app check this script has been run (bump when the script changes)
 create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 25 $$;
@@ -4730,7 +4937,7 @@ function tabEmployees() {
       <option value="all" ${A.empShow === 'all' ? 'selected' : ''}>Everyone (${list.length})</option></select></div></div>
     <div class="tablewrap"><table style="margin-top:10px"><tr><th>Name</th><th class="hide-sm">Employee #</th><th>Face</th><th>PIN</th><th>Status</th><th></th></tr>
     ${shown.length ? '' : `<tr><td colspan="6" class="muted">${A.empShow === 'inactive' ? 'No inactive employees.' : 'No employees to show.'}</td></tr>`}
-    ${shown.map(e => `<tr><td><b>${esc(e.name)}</b>${e.trade ? `<div class="muted small">${esc(e.trade)}</div>` : ''}${e.any_location ? ' <span class="pill warn">Clocks in anywhere</span>' : ''}</td><td class="hide-sm">${esc(e.emp_code || '')}</td>
+    ${shown.map(e => `<tr><td><b>${esc(e.name)}</b>${e.trade ? `<div class="muted small">${esc(e.trade)}</div>` : ''}${e.any_location ? ' <span class="pill warn">Clocks in anywhere</span>' : ''}${e.foreman ? ' <span class="pill blue">Foreman</span>' : ''}</td><td class="hide-sm">${esc(e.emp_code || '')}</td>
       <td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Enrolled</span>' : '<span class="pill">Not enrolled</span>'}${e.face_consent_at ? ` <button type="button" class="ghost sm" data-consent="${e.id}">Consent</button>` : ''}</td>
       <td>${e.has_pin ? '<span class="pill blue">Set</span>' : '<span class="muted small">none</span>'}${e.face_exempt ? ' <span class="pill warn" title="May clock in with PIN instead of face">PIN OK</span>' : ''}${e.has_ssn4 ? '' : ' <span class="muted small" title="No SSN digits, so they can\'t use the time-off website">· no SSN</span>'}</td>
       <td>${e.pending ? '<span class="pill warn">New sign-up</span>' : e.active ? (e.clocks_in === false ? '<span class="pill">Doesn\'t clock in</span>' : 'Active') : '<span class="muted">Inactive</span>'}</td>
@@ -4852,6 +5059,7 @@ function empForm(e) {
     <label class="chk"><input type="checkbox" id="ef-fx" ${e && e.face_exempt ? 'checked' : ''}> May clock in with PIN instead of face (exception, e.g. a medical or religious accommodation)</label>
     <label class="chk"><input type="checkbox" id="ef-ci" ${!e || e.clocks_in !== false ? 'checked' : ''}> Uses the time clock</label>
     <label class="chk"><input type="checkbox" id="ef-any" ${e && e.any_location ? 'checked' : ''}> May clock in by phone from anywhere (not just at the job site)</label>
+    <label class="chk"><input type="checkbox" id="ef-fm" ${e && e.foreman ? 'checked' : ''}> Foreman (may send delivery tickets from the field)</label>
     <div class="muted small">Untick for owners or salaried staff. They won't show on timesheets unless they have time off, and they can still request time off.</div>
     <div class="err" id="ef-err"></div>
     <div class="row" style="margin-top:14px">${e ? `<button type="button" class="ghost" style="color:var(--bad)" id="ef-del">Delete…</button>${e.face_descriptors && e.face_descriptors.length ? '<button type="button" class="ghost" id="ef-face">Erase face data</button>' : ''}` : ''}<span class="grow"></span><button type="button" class="sec" data-close>Cancel</button><button type="button" id="ef-go">Save</button></div>`);
@@ -4872,6 +5080,7 @@ function empForm(e) {
     row.clocks_in = $('#ef-ci', m.el).checked;
     row.face_exempt = $('#ef-fx', m.el).checked;
     if ($('#ef-any', m.el).checked || (e && 'any_location' in e)) row.any_location = $('#ef-any', m.el).checked;
+    if ($('#ef-fm', m.el).checked || (e && 'foreman' in e)) row.foreman = $('#ef-fm', m.el).checked;
     const erasing = e && e.active && !row.active && e.face_descriptors && e.face_descriptors.length;
     if (erasing) { row.face_descriptors = []; row.face_consent_at = null; }
     const r = isNew ? await db().from('employees').insert(row).select('id').single() : await db().from('employees').update(row).eq('id', e.id).select('id').single();

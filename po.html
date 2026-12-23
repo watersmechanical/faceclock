@@ -99,7 +99,7 @@ function download(name, text, type) { const a = document.createElement('a'); a.h
 function must(r) { if (r.error) throw r.error; return r.data; }
 
 /* ---------- data ---------- */
-const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001 };
+const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {} };
 const A = { tab: 'pos', f: { q: '', status: '', job: '' } };
 const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 9, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
   costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
@@ -112,6 +112,11 @@ async function loadAll() {
   D.files = must(fl); D.vendors = must(v); D.jobs = must(j); D.pos = must(p); D.changes = must(c); D.lines = must(l);
   const st = must(s) || {}; D.set = st.data || {}; D.nextNo = st.next_no || 1001;
   const ai = await sb.rpc('po_ai_status'); D.ai = (!ai.error && ai.data) || {};
+  await sb.rpc('po_tickets_sync');   // picks up answers from the reader for tickets sent since last time
+  const [tk, tp] = await Promise.all([sb.from('po_tickets').select('*').order('created_at'), sb.from('po_ticket_pages').select('id,ticket_id,page_no,mime,file_id').order('page_no')]);
+  D.tickets = tk.error ? [] : tk.data; D.tpages = tp.error ? [] : tp.data;
+  // Tickets that found their PO get filed with that PO's documents
+  if (!loadAll.filing && D.tickets.some(t => t.po_id && !t.filed_at)) { loadAll.filing = true; try { if (await autoFile()) await loadAll(); } finally { loadAll.filing = false; } }
 }
 const vendor = id => D.vendors.find(x => x.id === id) || {};
 const job = id => D.jobs.find(x => x.id === id) || {};
@@ -129,13 +134,13 @@ const STATUS = { draft: ['Draft', ''], issued: ['Issued', 'ok'], closed: ['Close
 const pill = po => `<span class="pill ${STATUS[po.status][1]}">${STATUS[po.status][0]}</span>${po.exported_at ? ' <span class="pill blue" title="Sent to Foundation">In Foundation</span>' : ''}`;
 
 /* ---------- tabs ---------- */
-const TABS = [['pos', 'Purchase orders'], ['vendors', 'Vendors'], ['reports', 'Committed cost'], ['export', 'Send to Foundation'], ['settings', 'Settings']];
+const TABS = [['pos', 'Purchase orders'], ['tickets', 'Delivery tickets'], ['vendors', 'Vendors'], ['reports', 'Committed cost'], ['export', 'Send to Foundation'], ['settings', 'Settings']];
 function render() {
   const ready = exportReady();
-  $('#tabs').innerHTML = TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${A.tab === k ? 'on' : ''}">${l}${k === 'export' && (ready.pos.length + ready.cos.length) ? ` <span class="pill warn">${ready.pos.length + ready.cos.length}</span>` : ''}</button>`).join('');
+  $('#tabs').innerHTML = TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${A.tab === k ? 'on' : ''}">${l}${k === 'export' && (ready.pos.length + ready.cos.length) ? ` <span class="pill warn">${ready.pos.length + ready.cos.length}</span>` : ''}${k === 'tickets' && needPo().length ? ` <span class="pill warn">${needPo().length}</span>` : ''}</button>`).join('');
   $$('[data-tab]').forEach(b => b.onclick = () => { A.tab = b.dataset.tab; A.edit = null; render(); });
   if (A.edit) return viewEdit();
-  ({ pos: viewList, vendors: viewVendors, reports: viewReports, export: viewExport, settings: viewSettings })[A.tab]();
+  ({ pos: viewList, tickets: viewTickets, vendors: viewVendors, reports: viewReports, export: viewExport, settings: viewSettings })[A.tab]();
 }
 async function refresh() { await loadAll(); render(); }
 
@@ -155,7 +160,7 @@ function viewList() {
     let tot = 0;
     $('#list').innerHTML = rows.length ? `<table><tr><th>PO no</th><th>Date</th><th>Vendor</th><th>Job</th><th>Description</th><th class="num">Original</th><th class="num">Changes</th><th class="num">Revised</th><th>Status</th></tr>
       ${rows.map(p => { const t = totals(p); if (p.status !== 'void') tot += t.revised; return `<tr class="click" data-po="${p.id}"><td><b>${esc(p.po_no)}</b>${p.kind === 'sub' ? ' <span class="pill">Sub</span>' : ''}</td><td style="white-space:nowrap">${mdy(p.po_date)}</td><td>${esc(vendor(p.vendor_id).name || '')}</td><td>${esc(jobLabel(p.job_id))}</td><td>${esc(p.description || '')}${D.files.some(f => f.po_id === p.id) ? ` <span class="small muted" title="Documents attached">📎${D.files.filter(f => f.po_id === p.id).length}</span>` : ''}</td>
-        <td class="num">${money(t.orig)}</td><td class="num">${t.appr ? money(t.appr) : ''}${t.pend ? `<div class="small muted">${money(t.pend)} pending</div>` : ''}</td><td class="num"><b>${money(t.revised)}</b></td><td>${pill(p)}</td></tr>`; }).join('')}
+        <td class="num">${money(t.orig)}</td><td class="num">${t.appr ? money(t.appr) : ''}${t.pend ? `<div class="small muted">${money(t.pend)} pending</div>` : ''}</td><td class="num"><b>${money(t.revised)}</b></td><td>${pill(p)}${deliveryPill(p)}</td></tr>`; }).join('')}
       <tr><td colspan="7"><b>${rows.length} shown</b> <span class="muted small">(total leaves out void)</span></td><td class="num"><b>${money(tot)}</b></td><td></td></tr></table>`
       : `<p class="muted">No purchase orders yet. Click <b>+ New PO</b> to start.${D.vendors.length ? '' : ' Add your vendors first under the Vendors tab.'}</p>`;
     $$('[data-po]').forEach(tr => tr.onclick = () => openPo(tr.dataset.po));
@@ -399,12 +404,14 @@ function docsCard(po, coNo) {
   return `<div class="card" id="docs"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Documents</h2><input type="file" id="doc-file" multiple hidden><button type="button" id="doc-add">+ Attach files</button></div>
     <p class="small muted" style="margin:4px 0 8px">Quotes, drawings, signed copies, emails. Up to 25 MB each. Only office logins can open them.</p>
     ${files.length ? `<table>${files.map(f => `<tr><td><a href="#" data-open="${f.id}"><b>${esc(f.name)}</b></a></td><td class="small muted">${fileSize(f.size)}</td><td class="small muted">${esc(String(f.uploaded_by || '').split('@')[0])} ${mdy(f.uploaded_at)}</td><td class="num"><button type="button" class="ghost sm" data-rm="${f.id}">Remove</button></td></tr>`).join('')}</table>` : '<p class="muted" style="margin:0">Nothing attached yet.</p>'}
+    ${coNo === 0 && ticketsOf(po.id).length ? `<h3>Delivery tickets</h3>${ticketsOf(po.id).map(t => `<div class="small" style="margin:4px 0">${esc(stamp(t.created_at))} · ${esc(t.employee_name || '')} · ${t.problem ? '<span class="pill warn">Missing or damaged</span>' : 'Everything arrived'}${t.note ? ' · ' + esc(t.note) : ''} · <a href="#" data-tkv="${t.id}">View</a></div>`).join('')}` : ''}
     <div class="err" id="doc-err"></div></div>`;
 }
 function wireDocs(po, coNo) {
   if (!$('#docs')) return;
   const err = t => { $('#doc-err').textContent = t || ''; };
   $('#doc-add').onclick = () => $('#doc-file').click();
+  $$('[data-tkv]').forEach(a => a.onclick = ev => { ev.preventDefault(); viewTicket(D.tickets.find(t => t.id === a.dataset.tkv)); });
   $('#doc-file').onchange = async e => {
     const files = [...e.target.files]; if (!files.length) return; err();
     const big = files.find(f => f.size > MAX_FILE); if (big) return err(`"${big.name}" is over 25 MB.`);
@@ -551,8 +558,9 @@ async function uploadDoc(poId, coNo, f) {
   const path = `${poId}/${coNo}/${(crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random().toString(36).slice(2))}-${safe}`;
   const up = await sb.storage.from(BUCKET).upload(path, f, { contentType: f.type || 'application/octet-stream', upsert: false });
   if (up.error) throw up.error;
-  const ins = await sb.from('po_files').insert({ po_id: poId, co_no: coNo, name: f.name.slice(0, 200), path, size: f.size, mime: f.type || null });
+  const ins = await sb.from('po_files').insert({ po_id: poId, co_no: coNo, name: f.name.slice(0, 200), path, size: f.size, mime: f.type || null }).select('id').single();
   if (ins.error) { await sb.storage.from(BUCKET).remove([path]); throw ins.error; }
+  return ins.data.id;
 }
 
 /* ---------- print ---------- */
@@ -742,6 +750,10 @@ function viewSettings() {
         <label style="font-weight:normal;margin:6px 0 0"><input type="checkbox" id="s-gl" ${s.glExport ? 'checked' : ''}> Add the G/L account as a last column in both files</label></div></div>
     <p class="small muted">Leave the heading row off unless Foundation's import is set to skip the first line. Leave the G/L column off unless you add a G/L account column to the end of both import layouts; without it Foundation uses its own default account. The two Type values are what Foundation expects in its "Type - P/O or Sub" column.</p>
     <div class="err" id="s-err"></div><button type="button" id="s-save">Save settings</button></div>
+    <div class="card"><h2>Delivery tickets from the field</h2>
+      <p class="small">Foremen take a photo of the delivery ticket on their phone and send it in. Give them this link: <b id="tk-link">${esc(location.origin + location.pathname.replace(/[^/]*$/, ''))}ticket.html</b> <button type="button" class="sec sm" id="tk-copy">Copy link</button></p>
+      <ol class="small"><li>In the time clock admin, open <b>Employees</b>, edit the foreman, and tick <b>Foreman</b>. Only foremen can send tickets.</li><li>They sign in with the last 4 of their SSN and their time clock PIN, the same as for time off.</li>
+        <li>If the quote reader below is set up, it finds the PO number on the ticket and puts the photo on that PO. Tickets it can't match wait on the <b>Delivery tickets</b> tab.</li></ol></div>
     <div class="card"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Quote reader</h2>${D.ai.has_key ? '<span class="pill ok">Ready</span>' : '<span class="pill warn">Not set up</span>'}</div>
       <p class="small">Lets <b>Fill in from a quote</b> on a PO read a vendor's quote (PDF, scan or phone photo) and fill in the vendor, items and prices for you to check. It uses Claude through a Claude API account, which is billed apart from the Claude app.${D.ai.has_key ? ` <b>${Number(D.ai.month || 0)}</b> read so far this month.` : ''}</p>
       ${D.ai.net === false ? '<p class="err">The pg_net extension is turned off in Supabase, so the reader cannot run. Turn it on under Database → Extensions.</p>' : ''}
@@ -753,6 +765,7 @@ function viewSettings() {
     <div class="card"><h2>Foundation import layout</h2><p class="small">Set this up once in Foundation under <b>Genies → Import → P/S ImportGenie → PO/Sub With Item Detail</b>. Choose file type <b>Double Quotes - Comma Delimited</b> and add the columns in exactly this order.</p>
       <div class="grid"><div><b>Header Information</b><ol class="small"><li>PO/Sub No</li><li>CO No</li><li>Transaction Date</li><li>Vendor</li><li>Type - P/O or Sub</li><li>Job</li><li>Description</li><li>Amount</li><li>Delivery Date</li><li>Retainage Percent</li>${s.glExport ? '<li>G/L account</li>' : ''}</ol></div>
       <div><b>Item Detail Information</b><ol class="small"><li>P/O Sub No</li><li>CO No</li><li>Item No</li><li>Description</li><li>Quantity</li><li>UM</li><li>Unit Cost</li><li>Extended Cost</li><li>Job No</li><li>Phase No</li><li>Cost Code No</li><li>Cost Class No</li>${s.glExport ? '<li>G/L account</li>' : ''}</ol></div></div></div>`;
+  $('#tk-copy').onclick = async () => { try { await navigator.clipboard.writeText($('#tk-link').textContent); toast('Link copied', 'ok'); } catch (e) { toast('Select the link and copy it', 'bad'); } };
   const aiErr = t => { $('#ai-err').textContent = t || ''; };
   $('#ai-save').onclick = async () => {
     aiErr(); const key = $('#ai-key').value.trim(), model = $('#ai-model').value.trim() || DEF.aiModel;
@@ -770,6 +783,98 @@ function viewSettings() {
     const r = await sb.from('po_settings').update({ data, next_no: next }).eq('id', 1); if (r.error) return $('#s-err').textContent = errMsg(r.error);
     await refresh(); toast('Settings saved', 'ok');
   };
+}
+
+/* ---------- delivery tickets sent in by foremen (ticket.html) ---------- */
+const ticketsOf = poId => D.tickets.filter(t => t.po_id === poId).sort((a, b) => a.created_at < b.created_at ? -1 : 1);
+const pagesOf = id => D.tpages.filter(p => p.ticket_id === id).sort((a, b) => a.page_no - b.page_no);
+const stamp = iso => new Date(iso).toLocaleString('en-US', { month: 'numeric', day: 'numeric', year: '2-digit', hour: 'numeric', minute: '2-digit' });
+const needPo = () => D.tickets.filter(t => !t.po_id);
+function deliveryPill(po) {
+  const ts = ticketsOf(po.id); if (!ts.length) return '';
+  return ts.some(t => t.problem) ? ' <span class="pill warn" title="A delivery ticket says something was missing or damaged">Delivery problem</span>' : ` <span class="pill blue" title="Delivery tickets sent in from the field">${ts.length} delivery ticket${ts.length === 1 ? '' : 's'}</span>`;
+}
+function b64Blob(b64, mime) { const bin = atob(b64), a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i); return new Blob([a], { type: mime }); }
+// Moves a matched ticket's photos out of the inbox and into the PO's documents.
+async function fileTicket(t) {
+  if (!t.po_id || !D.pos.some(p => p.id === t.po_id)) return false;
+  const pgs = pagesOf(t.id), d0 = new Date(t.created_at), day = `${d0.getFullYear()}-${String(d0.getMonth() + 1).padStart(2, '0')}-${String(d0.getDate()).padStart(2, '0')}`;
+  for (const pg of pgs) {
+    if (pg.file_id) continue;
+    const d = must(await sb.from('po_ticket_pages').select('data').eq('id', pg.id).single());
+    if (!d || !d.data) continue;
+    const name = `Delivery ticket ${day} ${t.employee_name || ''}${pgs.length > 1 ? ' page ' + pg.page_no : ''}`.replace(/\s+/g, ' ').trim() + '.jpg';
+    const fid = await uploadDoc(t.po_id, 0, new File([b64Blob(d.data, pg.mime || 'image/jpeg')], name, { type: pg.mime || 'image/jpeg' }));
+    must(await sb.from('po_ticket_pages').update({ file_id: fid, data: null }).eq('id', pg.id));
+  }
+  must(await sb.from('po_tickets').update({ filed_at: new Date().toISOString() }).eq('id', t.id));
+  return true;
+}
+async function autoFile() { let n = 0; for (const t of D.tickets.filter(t => t.po_id && !t.filed_at)) { try { if (await fileTicket(t)) n++; } catch (e) { break; } } return n; }
+async function matchTicket(t, poId, by) {
+  for (const pg of pagesOf(t.id)) {
+    const f = pg.file_id && D.files.find(x => x.id === pg.file_id); if (!f || f.po_id === poId) continue;
+    const np = `${poId}/0/${f.path.split('/').slice(2).join('/')}`, mv = await sb.storage.from(BUCKET).move(f.path, np); if (mv.error) throw mv.error;
+    must(await sb.from('po_files').update({ po_id: poId, co_no: 0, path: np }).eq('id', f.id));
+  }
+  must(await sb.from('po_tickets').update({ po_id: poId, matched_by: by || 'office', filed_at: null }).eq('id', t.id));
+  await loadAll();
+}
+async function deleteTicket(t) {
+  const fs = pagesOf(t.id).map(pg => pg.file_id && D.files.find(x => x.id === pg.file_id)).filter(Boolean);
+  if (fs.length) { const r = await sb.storage.from(BUCKET).remove(fs.map(f => f.path)); if (r.error) throw r.error; for (const f of fs) must(await sb.from('po_files').delete().eq('id', f.id)); }
+  must(await sb.from('po_tickets').delete().eq('id', t.id));
+}
+async function viewTicket(t) {
+  const m = modal(`<h2>Delivery ticket</h2><p class="small muted">${esc(stamp(t.created_at))} · ${esc(t.employee_name || '')} · Job ${esc(jobLabel(t.job_id) || '?')}</p><div id="tk-img"><p class="muted">Loading…</p></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Close</button></div>`);
+  try {
+    const out = [];
+    for (const pg of pagesOf(t.id)) {
+      const f = pg.file_id && D.files.find(x => x.id === pg.file_id);
+      if (f) { const r = await sb.storage.from(BUCKET).createSignedUrl(f.path, 300); if (r.error) throw r.error; out.push(r.data.signedUrl); }
+      else { const d = must(await sb.from('po_ticket_pages').select('data').eq('id', pg.id).single()); if (d && d.data) out.push(`data:${pg.mime || 'image/jpeg'};base64,${d.data}`); }
+    }
+    $('#tk-img', m.el).innerHTML = out.length ? out.map((u, i) => `<a href="${esc(u)}" target="_blank" rel="noopener"><img src="${esc(u)}" alt="Page ${i + 1}" style="max-width:100%;border:1px solid var(--line);border-radius:6px;margin-bottom:8px"></a>`).join('') : '<p class="muted">The photo is no longer stored.</p>';
+  } catch (e) { $('#tk-img', m.el).innerHTML = `<p class="err">${esc(errMsg(e))}</p>`; }
+}
+function ticketRead(t) {
+  const r = t.read || {}, bits = [];
+  if (t.request_id && !t.read_at) return '<span class="muted">Reading…</span>';
+  if (r.vendor) bits.push(esc(r.vendor)); if (r.ticket_no) bits.push('Ticket ' + esc(r.ticket_no));
+  const nums = [].concat(Array.isArray(r.po_numbers) ? r.po_numbers : [], t.po_hint ? [t.po_hint + ' (typed by foreman)'] : []);
+  if (nums.length) bits.push('PO on ticket: ' + esc(nums.join(', ')));
+  if (r.notes) bits.push(esc(r.notes));
+  if (r.error || r.readable === false) bits.push('<span class="muted">Could not be read</span>');
+  return bits.join('<br>') || '<span class="muted">Not read</span>';
+}
+function viewTickets() {
+  const need = needPo().length; if (!A.tk) A.tk = need ? 'need' : 'all';
+  const rows = D.tickets.filter(t => A.tk === 'all' || (A.tk === 'need' ? !t.po_id : t.problem)).sort((a, b) => a.created_at < b.created_at ? 1 : -1);
+  const poOpts = t => { const ok = D.pos.filter(p => p.status !== 'void'), o = p => `<option value="${p.id}">${esc(p.po_no)} · ${esc(vendor(p.vendor_id).name || '')}${p.description ? ' · ' + esc(p.description) : ''}</option>`;
+    const same = ok.filter(p => p.job_id === t.job_id), rest = ok.filter(p => p.job_id !== t.job_id);
+    return `<option value="">Choose the PO</option>${same.length ? `<optgroup label="Job ${esc(jobLabel(t.job_id))}">${same.map(o).join('')}</optgroup>` : ''}${rest.length ? `<optgroup label="Other jobs">${rest.map(o).join('')}</optgroup>` : ''}`; };
+  $('#view').innerHTML = `<div class="card"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Delivery tickets</h2>
+      <select id="tk-f" style="width:auto"><option value="need" ${A.tk === 'need' ? 'selected' : ''}>Need a PO (${need})</option><option value="prob" ${A.tk === 'prob' ? 'selected' : ''}>Missing or damaged (${D.tickets.filter(t => t.problem).length})</option><option value="all" ${A.tk === 'all' ? 'selected' : ''}>All (${D.tickets.length})</option></select>
+      <button type="button" class="sec sm" id="tk-re">Refresh</button></div>
+    <p class="small muted" style="margin:6px 0 10px">Foremen send these from <b>${esc(location.origin + location.pathname.replace(/[^/]*$/, ''))}ticket.html</b>. A ticket with a PO number that can be read is put on that PO's documents by itself. The rest wait here.</p>
+    ${rows.length ? `<div class="tablewrap"><table><tr><th>Sent</th><th>Job</th><th>On the ticket</th><th>From the foreman</th><th>PO</th><th></th></tr>${rows.map(t => { const po = D.pos.find(p => p.id === t.po_id); return `<tr data-tk="${t.id}">
+      <td><b>${esc(stamp(t.created_at))}</b><div class="small muted">${esc(t.employee_name || '')}</div></td><td>${esc(jobLabel(t.job_id))}</td><td class="small">${ticketRead(t)}</td>
+      <td class="small">${t.problem ? '<span class="pill warn">Missing or damaged</span><br>' : 'Everything arrived'}${t.note ? `${t.problem ? '' : '<br>'}${esc(t.note)}` : ''}</td>
+      <td>${po ? `<b>${esc(po.po_no)}</b> <span class="small muted">${esc(vendor(po.vendor_id).name || '')}</span><div class="small muted">Matched by ${t.matched_by === 'reader' ? 'the reader' : t.matched_by === 'foreman' ? "the foreman's number" : 'the office'}</div><a href="#" class="small" data-chg>Change PO</a>` : ''}
+        <div data-pick ${po ? 'hidden' : ''}><select data-po>${poOpts(t)}</select><button type="button" class="sm" data-att style="margin-top:4px">Put on this PO</button></div></td>
+      <td class="num"><button type="button" class="sec sm" data-view>View</button>${t.problem ? ' <button type="button" class="ghost sm" data-res title="Clears the Missing or damaged flag once it is sorted out">Resolved</button>' : ''} <button type="button" class="ghost sm" data-del>Delete</button></td></tr>`; }).join('')}</table></div>`
+      : `<p class="muted">${A.tk === 'need' ? 'No tickets are waiting for a PO.' : A.tk === 'prob' ? 'No tickets report a problem.' : 'No delivery tickets yet.'}</p>`}<div class="err" id="tk-err"></div></div>`;
+  const err = x => { $('#tk-err').textContent = x ? errMsg(x) : ''; };
+  $('#tk-f').onchange = () => { A.tk = $('#tk-f').value; render(); };
+  $('#tk-re').onclick = async () => { $('#tk-re').disabled = true; try { await refresh(); } catch (e) { err(e); } };
+  $$('[data-tk]').forEach(tr => { const t = D.tickets.find(x => x.id === tr.dataset.tk);
+    $('[data-view]', tr).onclick = () => viewTicket(t);
+    if ($('[data-chg]', tr)) $('[data-chg]', tr).onclick = ev => { ev.preventDefault(); $('[data-pick]', tr).hidden = false; };
+    $('[data-att]', tr).onclick = async () => { const id = $('[data-po]', tr).value; if (!id) return err('Choose the PO first.'); err(); $('[data-att]', tr).disabled = true;
+      try { await matchTicket(t, id, 'office'); render(); toast('Put on PO ' + (D.pos.find(p => p.id === id) || {}).po_no, 'ok'); } catch (e) { err(e); $('[data-att]', tr).disabled = false; } };
+    if ($('[data-res]', tr)) $('[data-res]', tr).onclick = async () => { try { must(await sb.from('po_tickets').update({ problem: false, note: ((t.note || '') + ' (resolved ' + mdy(today()) + ')').trim() }).eq('id', t.id)); await refresh(); } catch (e) { err(e); } };
+    $('[data-del]', tr).onclick = async () => { if (!await confirmBox('Delete ticket', 'Delete this delivery ticket and its photos for good?', 'Delete', true)) return; try { await deleteTicket(t); await refresh(); toast('Ticket deleted', 'ok'); } catch (e) { err(e); } };
+  });
 }
 
 /* ---------- sign-in ---------- */
