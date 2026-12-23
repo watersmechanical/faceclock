@@ -42,7 +42,7 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:13px}
 .narrow{width:100%;max-width:520px}
 h1{font-size:24px;margin:0 0 6px}h2{font-size:20px;margin:0 0 12px}h3{font-size:16px;margin:16px 0 8px}
 .pill{display:inline-block;padding:3px 9px;border-radius:99px;font-size:12px;font-weight:600;background:#e2e8f0;color:#334155}
-.toplink{color:#fff;text-decoration:none;border-radius:8px;padding:7px 14px;font-size:14px;font-weight:700;white-space:nowrap;box-shadow:0 1px 0 rgba(255,255,255,.25) inset}.toplink:hover{filter:brightness(1.12)}.toplink.po{background:#16a34a}.toplink.forms{background:#d97706}.toplink.clock{background:#2563eb}
+.toplink{color:#fff;text-decoration:none;border-radius:8px;padding:7px 14px;font-size:14px;font-weight:700;white-space:nowrap;box-shadow:0 1px 0 rgba(255,255,255,.25) inset}.toplink:hover{filter:brightness(1.12)}.toplink.po{background:#16a34a}.toplink.forms{background:#d97706}.toplink.clock{background:#2563eb}.toplink.co{background:#7c3aed}
 .pill.ok{background:#dcfce7;color:#166534}.pill.warn{background:#fef3c7;color:#92400e}.pill.bad{background:#fee2e2;color:#991b1b}.pill.blue{background:#dbeafe;color:#1e40af}
 .steps{padding-left:20px;line-height:1.5}.steps li{margin-bottom:8px}
 .err{color:var(--bad);font-size:14px;margin-top:8px;white-space:pre-wrap}
@@ -2351,7 +2351,7 @@ language plpgsql security definer set search_path = public, extensions as $$
 declare v record;
 begin
   if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
-  delete from public.vz_token;
+  delete from public.vz_token where id = 1;   -- the database refuses a delete with no filter
   if coalesce(trim(p_id), '') = '' and coalesce(trim(p_secret), '') = '' then
     delete from vault.secrets where name in ('vz_client_id', 'vz_client_secret');
     return;
@@ -2588,7 +2588,7 @@ grant execute on function public.gc_new(uuid, text) to authenticated;
 grant execute on function public.gc_save_lines(uuid, jsonb) to authenticated;
 
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 27 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 28 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -2597,7 +2597,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.39';
+const APP_VERSION = '2.40';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -3535,16 +3535,87 @@ function vzCompare(punches, segs, site, limitMin) {
   if (!r.arrive && r.first && (!site || !located) && mins(r.first, inTs) > limitMin + 30) r.flags.push(`Clocked in ${mins(r.first, inTs)} min before the truck first started.`);
   return r;
 }
+// Hours a truck spent parked at a job site on one day. A stop counts from when the truck arrived to when it left.
+// If the truck was already there at the start of the day, or never left, the driver's clock-in and clock-out close the gap.
+function vzSiteStops(segs, sites, day, next, punches, carry) {
+  const at = l => l && l.lat != null && l.lng != null ? sites.find(s => meters(s, l) <= Math.max(s.radius_m || 300, 250) + 150) || null : null;
+  const ins = punches.filter(p => p.kind === 'in'), outs = punches.filter(p => p.kind === 'out');
+  const inTs = ins.length ? new Date(ins[0].ts) : null, outTs = outs.length ? new Date(outs[outs.length - 1].ts) : null, now = new Date(), stops = [];
+  const add = (site, a, b, note) => { if (!site || !a || !b) return; const s = new Date(Math.max(a, day)), e = new Date(Math.min(b, next, now)); if (e > s) stops.push({ site, start: s, end: e, hours: (e - s) / 3600000, note }); };
+  if (!segs.length) { if (carry && inTs && outTs) add(at(carry), inTs, outTs, 'parked at the site all day'); return { stops, last: carry || null }; }
+  const first = segs[0]; if (inTs && inTs < first.start) add(at(first.from) || (carry && at(carry)), inTs, first.start, 'already at the site');
+  for (let i = 0; i < segs.length; i++) { const s = segs[i], nx = segs[i + 1]; if (!s.end) continue;
+    if (nx) add(at(s.to), s.end, nx.start); else add(at(s.to), s.end, outTs && outTs > s.end ? outTs : null, 'did not leave before clock-out'); }
+  const lastSeg = segs[segs.length - 1];
+  return { stops, last: (lastSeg.end && lastSeg.to) || lastSeg.from || carry || null };
+}
+async function trucksWeek(out, force) {
+  const st = settings(), need = Math.max(1, Number($('#tw-need').value) || 40); LS.set('fc.vzNeed', need);
+  A.twDay = $('#tw-day').value || A.twDay; const ws = weekStartOf(parseYmd(A.twDay), st.weekStart), we = addDays(ws, 7), done = we <= new Date();
+  if (S.dbv < 26) { out.innerHTML = 'Run the database update first (yellow bar at the top).'; return; }
+  const s0 = await db().rpc('vz_status'); if (s0.error) { out.innerHTML = `<span class="err">${esc(errMsg(s0.error))}</span>`; return; }
+  if (!s0.data.has_keys) { out.innerHTML = 'Verizon Connect is not set up yet. Add the Client ID and secret under Settings.'; return; }
+  await vzVehicles();
+  const emps = S.data.employees.filter(e => e.active && e.foreman && e.vz_vehicle);
+  if (!emps.length) { out.innerHTML = 'No foreman has a truck set yet. Open Employees, edit the foreman, tick Foreman and choose their truck.'; return; }
+  const sites = S.data.sites.filter(s => s.active && s.lat != null && s.lng != null);
+  if (!sites.length) { out.innerHTML = 'No site has a location pin yet. Set the location on each site under Sites so the truck can be matched to the job.'; return; }
+  $('#tw-go').disabled = $('#tw-again').disabled = true;
+  try {
+    out.innerHTML = 'Loading punches…'; const all = await loadPunches(ymd(ws), ymd(addDays(ws, 6))), rows = [];
+    for (let i = 0; i < emps.length; i++) {
+      const e = emps[i], days = []; let carry = null, bad = '';
+      for (let d = 0; d < 7 && !bad; d++) {
+        const day = addDays(ws, d), next = addDays(day, 1); if (day > new Date()) { days.push(null); continue; }
+        out.innerHTML = `Reading ${esc(e.name)}'s truck, ${day.toLocaleDateString([], { weekday: 'long' })} (${i + 1} of ${emps.length})…`;
+        const r = await db().rpc('vz_day', { p_vehicle: e.vz_vehicle, p_day: ymd(day), p_start: day.toISOString(), p_force: !!force });
+        if (r.error) { bad = errMsg(r.error); break; }
+        const segs = vzSegments(r.data.data).filter(s => s.start < next && (s.end || s.start) >= day);
+        const ps = all.filter(p => p.employee_id === e.id && new Date(p.ts) >= day && new Date(p.ts) < next).sort((a, b) => new Date(a.ts) - new Date(b.ts));
+        const x = vzSiteStops(segs, sites, day, next, ps, carry); carry = x.last;
+        days.push({ day, stops: x.stops, hours: x.stops.reduce((a, s) => a + s.hours, 0), trips: segs.length, punched: ps.length > 0 });
+      }
+      rows.push({ e, days, bad, total: days.reduce((a, d) => a + (d ? d.hours : 0), 0) });
+      if (bad && /not accept|not set up|http extension/i.test(bad)) break;
+    }
+    const h = n => (Math.round(n * 10) / 10).toFixed(1), under = rows.filter(r => !r.bad && r.total < need);
+    out.className = ''; out.innerHTML = `<p>${!done ? `<b>Week in progress.</b> <span class="muted">Hours so far. The alert shows once the week is over.</span>` : under.length ? `<span class="pill bad">Alert</span> <b>${under.length} foreman${under.length === 1 ? '' : 'en'} under ${need} hours at the job:</b> ${under.map(r => esc(r.e.name) + ' (' + h(r.total) + ')').join(', ')}` : `<b>Every foreman's truck was at the job ${need} hours or more.</b>`}
+        <span class="muted"> Week of ${esc(ws.toLocaleDateString([], { month: 'short', day: 'numeric' }))} to ${esc(addDays(ws, 6).toLocaleDateString([], { month: 'short', day: 'numeric' }))}</span></p>
+      <div class="tablewrap"><table><tr><th>Foreman</th><th>Truck</th>${[0, 1, 2, 3, 4, 5, 6].map(d => `<th class="num">${addDays(ws, d).toLocaleDateString([], { weekday: 'short' })}<div class="muted small" style="font-weight:400">${addDays(ws, d).getMonth() + 1}/${addDays(ws, d).getDate()}</div></th>`).join('')}<th class="num">Week at the job</th><th></th></tr>
+      ${rows.map((r, i) => r.bad ? `<tr><td><b>${esc(r.e.name)}</b></td><td>${esc(vzName(r.e.vz_vehicle))}</td><td colspan="9" class="err">${esc(r.bad)}</td></tr>` : `<tr class="${done && r.total < need ? 'vzflag' : ''}"><td><b>${esc(r.e.name)}</b></td><td>${esc(vzName(r.e.vz_vehicle))}</td>
+        ${r.days.map((d, k) => `<td class="num">${!d ? '' : d.hours ? `<a href="#" data-wk="${i}|${k}">${h(d.hours)}</a>` : `<span class="muted" title="${d.trips ? 'The truck moved but was not at a job site' : 'No trips this day'}">${d.trips ? '0' : '—'}</span>`}</td>`).join('')}
+        <td class="num"><b>${h(r.total)}</b></td><td>${done && r.total < need ? `<span class="pill bad">Under ${need}</span> <span class="small">${h(need - r.total)} short</span>` : ''}</td></tr>`).join('')}</table></div>
+      <p class="muted small">Time at the job is from when the truck parked inside a site's area until it drove off. If it was already there in the morning, or stayed past the end of the day, the foreman's clock-in and clock-out are used. Click a day's hours to see the stops.</p>`;
+    $$('[data-wk]', out).forEach(a => a.onclick = ev => { ev.preventDefault(); const [i, k] = a.dataset.wk.split('|').map(Number), r = rows[i], d = r.days[k];
+      openModal(`${modalHead(r.e.name + ' · ' + d.day.toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' }))}<table><tr><th>Site</th><th>Arrived</th><th>Left</th><th class="num">Hours</th><th></th></tr>
+        ${d.stops.map(s => `<tr><td>${esc(s.site.name)}</td><td>${fmtTime(s.start)}</td><td>${fmtTime(s.end)}</td><td class="num">${h(s.hours)}</td><td class="muted small">${esc(s.note || '')}</td></tr>`).join('')}</table>`); });
+  } catch (x) { out.innerHTML = `<span class="err">${esc(errMsg(x))}</span>`; }
+  $('#tw-go').disabled = $('#tw-again').disabled = false;
+}
 async function tabTrucks() {
   if (!A.tkDay) A.tkDay = ymd(new Date());
+  if (!A.tkMode) A.tkMode = 'day';
+  const modeBar = `<div class="row" style="margin-bottom:12px"><button type="button" class="${A.tkMode === 'day' ? '' : 'sec'}" id="tk-m1">Day check: punches against the truck</button><button type="button" class="${A.tkMode === 'week' ? '' : 'sec'}" id="tk-m2">Foremen: hours at the job this week</button></div>`;
+  const wire = () => { $('#tk-m1').onclick = () => { A.tkMode = 'day'; tabTrucks(); }; $('#tk-m2').onclick = () => { A.tkMode = 'week'; tabTrucks(); }; };
+  if (A.tkMode === 'week') {
+    if (!A.twDay) A.twDay = ymd(addDays(new Date(), -7));
+    $('#page').innerHTML = `<div class="card">${modeBar}<div class="row" style="align-items:flex-end">
+        <div><label>Any day in the week</label><input type="date" id="tw-day" value="${A.twDay}" max="${ymd(new Date())}"></div>
+        <div><label>Alert when under (hours)</label><input id="tw-need" inputmode="decimal" style="width:90px" value="${Math.max(1, Number(LS.get('fc.vzNeed', 40)) || 40)}"></div>
+        <button type="button" id="tw-go">Check the week</button><button type="button" class="sec" id="tw-again">Read from Verizon again</button><span class="grow"></span></div>
+      <p class="muted small">For each foreman with a truck: how many hours the truck was parked at a job site each day, from Verizon Connect, and an alert when the week comes to less than the hours you set.</p>
+      <div id="tw-out" class="muted"></div></div>`;
+    wire(); $('#tw-go').onclick = () => trucksWeek($('#tw-out'), false); $('#tw-again').onclick = () => trucksWeek($('#tw-out'), true); $('#tw-day').onchange = () => trucksWeek($('#tw-out'), false);
+    return trucksWeek($('#tw-out'), false);
+  }
   const limit = Math.max(1, Number(LS.get('fc.vzLimit', 10)) || 10);
-  $('#page').innerHTML = `<div class="card"><div class="row" style="align-items:flex-end">
+  $('#page').innerHTML = `<div class="card">${modeBar}<div class="row" style="align-items:flex-end">
       <div><label>Day</label><input type="date" id="tk-day" value="${A.tkDay}" max="${ymd(new Date())}"></div>
       <div><label>Flag differences over (minutes)</label><input id="tk-lim" inputmode="numeric" style="width:90px" value="${limit}"></div>
       <button type="button" id="tk-go">Check trucks</button><button type="button" class="sec" id="tk-again">Read from Verizon again</button><span class="grow"></span></div>
     <p class="muted small">For each employee with a truck: when they clocked in and out, next to when the truck reached the job site and left it, from Verizon Connect. Set each person's truck under Employees.</p>
     <div id="tk-out" class="muted"></div></div>`;
-  const out = $('#tk-out');
+  const out = $('#tk-out'); wire();
   const run = async force => {
     A.tkDay = $('#tk-day').value || A.tkDay; const lim = Math.max(1, Math.round(Number($('#tk-lim').value)) || 10); LS.set('fc.vzLimit', lim);
     if (S.dbv < 26) { out.innerHTML = 'Run the database update first (yellow bar at the top).'; return; }
@@ -4063,7 +4134,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 27;
+const SCHEMA_VERSION = 28;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -4324,7 +4395,7 @@ function renderAdmin(tab) {
   const st = settings(); const temp = S.admin.temp;
   $('#app').innerHTML = `<div class="topbar"><span class="brand">FaceClock</span><span style="color:#94a3b8">${esc(st.company || '')}</span><span class="grow"></span>
     <span class="small hide-sm" style="color:#94a3b8">${esc(S.admin.email || '')}</span>
-    ${temp ? `<button type="button" class="sm" id="ad-back">Back to clock</button>` : `<a class="toplink po" href="po.html">Purchase orders</a><a class="toplink forms" href="forms-admin.html">Employee forms</a><button type="button" class="sec sm" id="ad-kiosk">Use as time clock</button><button type="button" class="sec sm" id="ad-out">Sign out</button>`}
+    ${temp ? `<button type="button" class="sm" id="ad-back">Back to clock</button>` : `<a class="toplink po" href="po.html">Purchase orders</a><a class="toplink co" href="po.html#gc">Change orders</a><a class="toplink forms" href="forms-admin.html">Employee forms</a><button type="button" class="sec sm" id="ad-kiosk">Use as time clock</button><button type="button" class="sec sm" id="ad-out">Sign out</button>`}
   </div>
   <div class="tabs">${TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${k === A.tab ? 'on' : ''}">${l}</button>`).join('')}</div>
   <div class="page" id="page"></div>`;

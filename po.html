@@ -12,7 +12,7 @@
   body { margin:0; font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--soft); }
   header { background:#0f172a; color:#fff; padding:12px 20px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
   a.btnlink { display:inline-block; background:#0d9488; color:#fff; text-decoration:none; font-weight:700; font-size:13px; border-radius:8px; padding:6px 12px; white-space:nowrap; } a.btnlink:hover { filter:brightness(1.1); }
-  #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; margin-left:8px; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; }
+  #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; margin-left:8px; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; } #nav a.co { background:#7c3aed; }
   header b { font-size:18px; } header .grow { flex:1; }
   header button { background:#334155; }
   main { max-width:1200px; margin:18px auto; padding:0 14px 60px; }
@@ -52,7 +52,7 @@
 </style>
 </head>
 <body>
-<header><b>Waters Mechanical</b><span class="muted">Purchase orders, delivery tickets and change orders</span><span class="grow"></span><span id="nav" hidden><a class="clock" href="./">Time clock</a><a class="forms" href="forms-admin.html">Employee forms</a></span><span class="small muted" id="who"></span><button id="out" class="sm" hidden>Sign out</button></header>
+<header><b>Waters Mechanical</b><span class="muted" id="sub">Purchase orders</span><span class="grow"></span><span id="nav" hidden><a class="clock" href="./">Time clock</a><a class="po" href="#pos" id="nav-po">Purchase orders</a><a class="co" href="#gc" id="nav-co">Change orders</a><a class="forms" href="forms-admin.html">Employee forms</a></span><span class="small muted" id="who"></span><button id="out" class="sm" hidden>Sign out</button></header>
 <main>
   <div class="card narrow" id="signin">
     <h1>Office sign-in</h1><p class="muted small">Use your time clock admin email and password.</p>
@@ -172,13 +172,18 @@ const STATUS = { draft: ['Draft', ''], issued: ['Issued', 'ok'], closed: ['Close
 const pill = po => `<span class="pill ${STATUS[po.status][1]}">${STATUS[po.status][0]}</span>${po.exported_at ? ' <span class="pill blue" title="Sent to Foundation">In Foundation</span>' : ''}`;
 
 /* ---------- tabs ---------- */
-const TABS = [['pos', 'Purchase orders'], ['tickets', 'Delivery tickets'], ['gc', 'Change orders to GC'], ['vendors', 'Vendors'], ['reports', 'Committed cost'], ['export', 'Send to Foundation'], ['settings', 'Settings']];
+const TABS = [['pos', 'Purchase orders'], ['tickets', 'Delivery tickets'], ['vendors', 'Vendors'], ['reports', 'Committed cost'], ['export', 'Send to Foundation'], ['settings', 'Settings']];
 function render() {
+  // Change orders to the GC are their own program: same page and sign-in, but their own button and no PO tabs.
+  const gc = A.tab === 'gc';
+  $('#sub').textContent = gc ? 'Change orders to the GC' : 'Purchase orders'; document.title = (gc ? 'Change orders' : 'Purchase orders') + ' · Waters Mechanical';
+  $('#nav-po').hidden = !gc; $('#nav-co').hidden = gc; $('#tabs').hidden = gc;
+  if (gc) return viewGc();
   const ready = exportReady();
   $('#tabs').innerHTML = TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${A.tab === k ? 'on' : ''}">${l}${k === 'export' && (ready.pos.length + ready.cos.length) ? ` <span class="pill warn">${ready.pos.length + ready.cos.length}</span>` : ''}${k === 'tickets' && needPo().length ? ` <span class="pill warn">${needPo().length}</span>` : ''}</button>`).join('');
-  $$('[data-tab]').forEach(b => b.onclick = () => { A.tab = b.dataset.tab; A.edit = null; A.gc = null; render(); });
-  if (A.edit && A.tab !== 'gc') return viewEdit();
-  ({ pos: viewList, tickets: viewTickets, gc: viewGc, vendors: viewVendors, reports: viewReports, export: viewExport, settings: viewSettings })[A.tab]();
+  $$('[data-tab]').forEach(b => b.onclick = () => { A.tab = b.dataset.tab; A.edit = null; A.gc = null; try { history.replaceState(null, '', '#' + A.tab); } catch (e) { } render(); });
+  if (A.edit) return viewEdit();
+  ({ pos: viewList, tickets: viewTickets, vendors: viewVendors, reports: viewReports, export: viewExport, settings: viewSettings })[A.tab]();
 }
 async function refresh() { await loadAll(); render(); }
 
@@ -1173,7 +1178,7 @@ async function start() {
     D.dbv = v.data;
     await loadAll();
   } catch (e) { $('#out').hidden = false; return err(errMsg(e)); }
-  if (/^#(tickets|gc|vendors|export|settings)$/.test(location.hash) && !start.linked) { A.tab = location.hash.slice(1); start.linked = true; }
+  if (/^#(pos|tickets|gc|vendors|export|settings)$/.test(location.hash) && !start.linked) { A.tab = location.hash.slice(1); start.linked = true; }
   $('#signin').hidden = true; $('#app').hidden = false; $('#out').hidden = false; $('#nav').hidden = false; $('#who').textContent = session.user.email; render();
 }
 $('#si').onsubmit = async e => {
@@ -1188,6 +1193,8 @@ $('#si').onsubmit = async e => {
 };
 // Signing out here signs the time clock and the forms page out on this computer too (and only on this computer)
 $('#out').onclick = async () => { await sb.auth.signOut({ scope: 'local' }); A.edit = null; start(); };
+// The Purchase orders and Change orders buttons switch programs without leaving the page
+window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (!/^(pos|gc|tickets|vendors|export|settings)$/.test(h) || $('#app').hidden || h === A.tab) return; A.tab = h; A.edit = null; A.gc = null; render(); });
 sb.auth.onAuthStateChange(ev => { if (ev === 'SIGNED_OUT' && !$('#app').hidden) setTimeout(() => { A.edit = null; start(); }, 0); });
 start();
 </script>

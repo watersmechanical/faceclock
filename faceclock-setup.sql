@@ -2243,7 +2243,7 @@ language plpgsql security definer set search_path = public, extensions as $$
 declare v record;
 begin
   if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
-  delete from public.vz_token;
+  delete from public.vz_token where id = 1;   -- the database refuses a delete with no filter
   if coalesce(trim(p_id), '') = '' and coalesce(trim(p_secret), '') = '' then
     delete from vault.secrets where name in ('vz_client_id', 'vz_client_secret');
     return;
@@ -2480,7 +2480,7 @@ grant execute on function public.gc_new(uuid, text) to authenticated;
 grant execute on function public.gc_save_lines(uuid, jsonb) to authenticated;
 
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 27 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 28 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

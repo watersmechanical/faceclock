@@ -14,7 +14,7 @@
   header { background:#0f172a; color:#fff; padding:14px 20px; display:flex; gap:12px; align-items:center; }
   header b { font-size:18px; } header button { margin:0 0 0 auto; width:auto; padding:6px 14px; background:#334155; }
   #nav { margin-left:auto; } #nav:not([hidden]) + button { margin-left:6px; }
-  #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; margin-left:8px; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; }
+  #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; margin-left:8px; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; } #nav a.co { background:#7c3aed; }
   main { max-width:900px; margin:24px auto; padding:0 16px 40px; }
   .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:16px; }
   .narrow { max-width:440px; margin-left:auto; margin-right:auto; }
@@ -38,7 +38,7 @@
 </style>
 </head>
 <body>
-<header><b>Waters Mechanical</b><span class="muted">Employee forms (office)</span><span id="nav" hidden><a class="clock" href="./">Time clock</a><a class="po" href="po.html">Purchase orders</a></span><button id="out" hidden>Sign out</button></header>
+<header><b>Waters Mechanical</b><span class="muted">Employee forms (office)</span><span id="nav" hidden><a class="clock" href="./">Time clock</a><a class="po" href="po.html">Purchase orders</a><a class="co" href="po.html#gc">Change orders</a></span><button id="out" hidden>Sign out</button></header>
 <main>
   <div class="card narrow" id="login">
     <h1>Office sign-in</h1>
