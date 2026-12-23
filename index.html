@@ -1419,8 +1419,243 @@ end $$;
 revoke all on function public.review_punches(uuid[], boolean) from public, anon;
 grant execute on function public.review_punches(uuid[], boolean) to authenticated;
 
+-- ===== Version 2.33: overtime alert emails =====
+-- Hours each person has worked since p_start, counted the same way as Timesheets
+-- (breaks and the automatic lunch taken out; time still on the clock counted up to now).
+create or replace function public.fc_week_hours(p_start timestamptz, p_now timestamptz default now())
+returns table (employee_id uuid, hours numeric)
+language sql stable security definer set search_path = public as $$
+  with st as (
+    select coalesce((s.data ->> 'autoLunch')::boolean, true) as auto,
+           coalesce((s.data ->> 'autoLunchAfterHours')::numeric, 6) * 60 as after_min,
+           coalesce((s.data ->> 'autoLunchMinutes')::numeric, 30) as lunch_min,
+           coalesce((s.data ->> 'missedOutHours')::numeric, 16) as missed_h
+    from (select 1) x left join public.settings s on s.id = 1),
+  p as (
+    select pu.employee_id, pu.kind, pu.ts,
+           sum(case when pu.kind = 'in' then 1 else 0 end) over w as shift_no,
+           lead(pu.kind) over w as nk, lead(pu.ts) over w as nts
+    from public.punches pu
+    where pu.ts >= p_start and pu.ts <= p_now
+    window w as (partition by pu.employee_id order by pu.ts, pu.id)),
+  sh as (
+    select p.employee_id, p.shift_no,
+           min(p.ts) filter (where p.kind = 'in')  as t_in,
+           min(p.ts) filter (where p.kind = 'out') as t_out
+    from p where p.shift_no > 0 group by p.employee_id, p.shift_no),
+  bk as (
+    select p.employee_id, p.shift_no,
+           sum(extract(epoch from (case when p.nk in ('break_end', 'out') then p.nts when p.nk is null then p_now else p.ts end) - p.ts)) / 60 as brk_min
+    from p join sh on sh.employee_id = p.employee_id and sh.shift_no = p.shift_no
+    where p.kind = 'break_start' and (sh.t_out is null or p.ts < sh.t_out)
+    group by p.employee_id, p.shift_no),
+  wk as (
+    select sh.employee_id, sh.t_in, coalesce(bk.brk_min, 0) as brk_min,
+           greatest(0, case
+             when sh.t_out is not null then extract(epoch from sh.t_out - sh.t_in) / 60 - coalesce(bk.brk_min, 0)
+             when sh.shift_no = max(sh.shift_no) over (partition by sh.employee_id)
+                  and extract(epoch from p_now - sh.t_in) / 3600 < (select missed_h from st)
+               then extract(epoch from p_now - sh.t_in) / 60 - coalesce(bk.brk_min, 0)
+             else 0 end) as work_min
+    from sh left join bk on bk.employee_id = sh.employee_id and bk.shift_no = sh.shift_no),
+  dy as (
+    select wk.employee_id, (wk.t_in at time zone 'America/New_York')::date as d, sum(wk.work_min) as worked, sum(wk.brk_min) as brk
+    from wk group by wk.employee_id, (wk.t_in at time zone 'America/New_York')::date)
+  select dy.employee_id,
+         round((sum(dy.worked - case when st.auto and dy.worked > st.after_min then least(dy.worked, greatest(0, st.lunch_min - dy.brk)) else 0 end) / 60)::numeric, 2)
+  from dy cross join st group by dy.employee_id
+$$;
+revoke all on function public.fc_week_hours(timestamptz, timestamptz) from public, anon, authenticated;
+
+alter table public.fc_alerts add column if not exists overtime boolean not null default true;
+alter table public.fc_alerts add column if not exists ot_near  numeric not null default 38;
+alter table public.fc_alerts add column if not exists ot_over  numeric not null default 1;
+
+-- One overtime email per person, per week, per level
+create table if not exists public.fc_ot_sent (
+  employee_id uuid not null references public.employees(id) on delete cascade,
+  week_start  date not null,
+  level       text not null check (level in ('near', 'over')),
+  hours       numeric,
+  sent_at     timestamptz not null default now(),
+  primary key (employee_id, week_start, level)
+);
+alter table public.fc_ot_sent enable row level security;
+revoke all on public.fc_ot_sent from anon, authenticated;
+
+create or replace function public.get_alerts() returns jsonb
+language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  return (select jsonb_build_object(
+      'email', a.email, 'morning', a.morning, 'backup', a.backup, 'from_addr', a.from_addr,
+      'overtime', a.overtime, 'ot_near', a.ot_near, 'ot_over', a.ot_over,
+      'has_key', exists (select 1 from vault.decrypted_secrets where name = 'resend_api_key' and decrypted_secret not like 'PASTE_%'),
+      'cron', exists (select 1 from pg_extension where extname = 'pg_cron'))
+    from public.fc_alerts a where a.id = 1);
+end $$;
+
+drop function if exists public.set_alerts(text, boolean, boolean, text);
+create or replace function public.set_alerts(p_email text, p_morning boolean, p_backup boolean, p_from text,
+                                             p_overtime boolean, p_ot_near numeric, p_ot_over numeric) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if coalesce(trim(p_email), '') <> '' and trim(p_email) !~ '^[^@\s,]+@[^@\s,]+\.[^@\s,]+(\s*,\s*[^@\s,]+@[^@\s,]+\.[^@\s,]+)*$' then
+    raise exception 'Check the email address. Separate more than one with commas.';
+  end if;
+  if coalesce(p_ot_near, 38) <= 0 or coalesce(p_ot_near, 38) > 100 or coalesce(p_ot_over, 1) < 0 or coalesce(p_ot_over, 1) > 60 then
+    raise exception 'Check the overtime hours.';
+  end if;
+  update public.fc_alerts set email = nullif(trim(p_email), ''), morning = coalesce(p_morning, true),
+         backup = coalesce(p_backup, true), from_addr = nullif(trim(p_from), ''),
+         overtime = coalesce(p_overtime, true), ot_near = coalesce(p_ot_near, 38), ot_over = coalesce(p_ot_over, 1)
+   where id = 1;
+end $$;
+revoke all on function public.set_alerts(text, boolean, boolean, text, boolean, numeric, numeric) from public, anon;
+grant execute on function public.set_alerts(text, boolean, boolean, text, boolean, numeric, numeric) to authenticated;
+
+-- Overtime email: sent as soon as someone gets close to overtime, and again when they are over by more than the allowed amount.
+create or replace function public.fc_overtime_alert(p_force boolean default false) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  tz constant text := 'America/New_York';
+  v_on boolean; v_near numeric; v_over numeric; st jsonb; v_today date; v_ws int; v_week date; v_start timestamptz; v_ot numeric;
+  t_near text := ''; t_over text := ''; n_near int := 0; n_over int := 0; ids_near uuid[] := '{}'; ids_over uuid[] := '{}'; r record;
+begin
+  select overtime, ot_near, ot_over into v_on, v_near, v_over from public.fc_alerts where id = 1;
+  if not coalesce(v_on, false) and not p_force then return 'off'; end if;
+  select data into st from public.settings where id = 1;
+  v_today := (now() at time zone tz)::date;
+  v_ws := coalesce((st ->> 'weekStart')::int, 1);
+  v_week := v_today - ((extract(dow from v_today)::int - v_ws + 7) % 7);
+  v_start := v_week::timestamp at time zone tz;
+  v_ot := coalesce((st ->> 'otWeekly')::numeric, 40);
+
+  for r in
+    select e.id, e.name, h.hours,
+           coalesce((select p.kind <> 'out' from public.punches p where p.employee_id = e.id and p.ts > now() - interval '16 hours' order by p.ts desc limit 1), false) as on_clock,
+           exists (select 1 from public.fc_ot_sent s where s.employee_id = e.id and s.week_start = v_week and s.level = 'near') as sent_near,
+           exists (select 1 from public.fc_ot_sent s where s.employee_id = e.id and s.week_start = v_week and s.level = 'over') as sent_over
+    from public.fc_week_hours(v_start) h join public.employees e on e.id = h.employee_id
+    where e.active and h.hours >= least(v_near, v_ot + v_over)
+    order by h.hours desc
+  loop
+    if r.hours > v_ot + v_over then
+      if p_force or not r.sent_over then
+        n_over := n_over + 1; ids_over := ids_over || r.id;
+        t_over := t_over || '<li><b>' || fc_html(r.name) || '</b>: ' || round(r.hours, 1) || ' hours, <b style="color:#b91c1c">' || round(r.hours - v_ot, 1) || ' overtime</b>' ||
+                  case when r.on_clock then ' (on the clock now)' else '' end || '</li>';
+      end if;
+    elsif r.hours >= v_near then
+      if p_force or not (r.sent_near or r.sent_over) then
+        n_near := n_near + 1; ids_near := ids_near || r.id;
+        t_near := t_near || '<li><b>' || fc_html(r.name) || '</b>: ' || round(r.hours, 1) || ' hours' ||
+                  case when r.hours > v_ot then ', ' || round(r.hours - v_ot, 1) || ' overtime' else ', ' || round(v_ot - r.hours, 1) || ' to go before overtime' end ||
+                  case when r.on_clock then ' (on the clock now)' else '' end || '</li>';
+      end if;
+    end if;
+  end loop;
+
+  if n_near = 0 and n_over = 0 and not p_force then return 'nothing new'; end if;
+  if not public.fc_send(
+      'Time clock overtime: ' ||
+        case when n_over > 0 then n_over || ' over by more than ' || v_over || ' hr' else '' end ||
+        case when n_over > 0 and n_near > 0 then ', ' else '' end ||
+        case when n_near > 0 then n_near || ' about to hit overtime' else '' end ||
+        case when n_over = 0 and n_near = 0 then 'nobody close right now' else '' end,
+      '<div style="font-family:Arial,sans-serif;font-size:14px">' ||
+      '<h3 style="margin:0 0 6px">More than ' || v_over || ' hour' || case when v_over = 1 then '' else 's' end || ' of overtime this week</h3>' ||
+      case when n_over > 0 then '<ul>' || t_over || '</ul>' else '<p>Nobody.</p>' end ||
+      '<h3 style="margin:16px 0 6px">About to hit overtime (' || v_near || '+ hours, overtime starts at ' || v_ot || ')</h3>' ||
+      case when n_near > 0 then '<ul>' || t_near || '</ul>' else '<p>Nobody.</p>' end ||
+      '<p style="color:#64748b;font-size:12px">Hours count time still on the clock, with breaks and the automatic lunch taken out. You get one email per person for each level each week.</p>' ||
+      '<p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then
+    return 'email not set up';
+  end if;
+  if not p_force then
+    insert into public.fc_ot_sent (employee_id, week_start, level, hours)
+      select x, v_week, 'near', null from unnest(ids_near || ids_over) x on conflict do nothing;
+    insert into public.fc_ot_sent (employee_id, week_start, level, hours)
+      select x, v_week, 'over', null from unnest(ids_over) x on conflict do nothing;
+  end if;
+  return 'sent';
+end $$;
+revoke all on function public.fc_overtime_alert(boolean) from public, anon, authenticated;
+
+-- The morning email now uses the same hours as Timesheets
+create or replace function public.fc_morning_alert(p_force boolean default false) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  tz constant text := 'America/New_York';
+  v_on boolean; st jsonb; v_today date; v_ws int; v_week date; v_start timestamptz; v_warn numeric; v_ot numeric;
+  v_missed text := ''; v_close text := ''; n_missed int := 0; n_close int := 0; r record;
+begin
+  select morning into v_on from public.fc_alerts where id = 1;
+  if not coalesce(v_on, false) and not p_force then return 'off'; end if;
+  select data into st from public.settings where id = 1;
+  v_today := (now() at time zone tz)::date;
+  v_ws := coalesce((st ->> 'weekStart')::int, 1);
+  v_week := v_today - ((extract(dow from v_today)::int - v_ws + 7) % 7);
+  v_start := v_week::timestamp at time zone tz;
+  v_ot := coalesce((st ->> 'otWeekly')::numeric, 40);
+  v_warn := coalesce((st ->> 'otWarn')::numeric, v_ot - 8);
+
+  for r in
+    select e.name, l.kind, l.ts from (
+      select distinct on (employee_id) employee_id, kind, ts from public.punches
+      where ts > now() - interval '4 days' order by employee_id, ts desc) l
+    join public.employees e on e.id = l.employee_id
+    where e.active and l.kind <> 'out' and l.ts < (v_today::timestamp at time zone tz)
+    order by e.name
+  loop
+    n_missed := n_missed + 1;
+    v_missed := v_missed || '<li><b>' || fc_html(r.name) || '</b>: last punch ' ||
+      case r.kind when 'in' then 'clock in' when 'break_start' then 'start break' else 'end break' end || ' ' ||
+      to_char(r.ts at time zone tz, 'Dy Mon DD "at" HH12:MI AM') || '</li>';
+  end loop;
+
+  for r in
+    select e.name, round(h.hours, 1) as h from public.fc_week_hours(v_start) h join public.employees e on e.id = h.employee_id
+    where e.active and h.hours >= v_warn order by h.hours desc
+  loop
+    n_close := n_close + 1;
+    v_close := v_close || '<li><b>' || fc_html(r.name) || '</b>: ' || r.h || ' hours' ||
+      case when r.h >= v_ot then ' <b style="color:#b91c1c">(over ' || v_ot || ')</b>' else '' end || '</li>';
+  end loop;
+
+  if n_missed = 0 and n_close = 0 and not p_force then return 'nothing to report'; end if;
+  if not public.fc_send(
+      'Time clock: ' || case when n_missed > 0 then n_missed || ' missed clock-out' || case when n_missed > 1 then 's' else '' end else 'morning check' end ||
+        case when n_close > 0 then ', ' || n_close || ' near overtime' else '' end,
+      '<div style="font-family:Arial,sans-serif;font-size:14px">' ||
+      '<h3 style="margin:0 0 6px">Still clocked in from before today</h3>' ||
+      case when n_missed > 0 then '<ul>' || v_missed || '</ul><p>Fix these in Timesheets (click the person) or in Clock in/out → Edit times.</p>' else '<p>None. Everyone clocked out.</p>' end ||
+      '<h3 style="margin:16px 0 6px">Close to overtime this week (' || v_warn || '+ hours)</h3>' ||
+      case when n_close > 0 then '<ul>' || v_close || '</ul>' else '<p>Nobody yet.</p>' end ||
+      '<p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then
+    return 'email not set up';
+  end if;
+  return 'sent';
+end $$;
+
+create or replace function public.send_test_email(p_which text) returns text
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_which = 'backup' then return public.fc_weekly_backup(true); end if;
+  if p_which = 'overtime' then return public.fc_overtime_alert(true); end if;
+  return public.fc_morning_alert(true);
+end $$;
+
+-- Checks for overtime every 30 minutes
+do $$ begin
+  perform cron.schedule('fc-overtime-alert', '*/30 * * * *', 'select public.fc_overtime_alert(false)');
+exception when others then raise notice 'Could not schedule the overtime email: %', sqlerrm;
+end $$;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 21 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 22 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -1429,7 +1664,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.32';
+const APP_VERSION = '2.33';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -2751,7 +2986,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 21;
+const SCHEMA_VERSION = 22;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -4300,24 +4535,31 @@ async function alertsCard() {
   const r = await db().rpc('get_alerts');
   if (r.error || !r.data) { box.innerHTML = `<p class="muted">${(await dbVersion()) < 20 ? 'Run the database update first (the yellow bar at the top), then come back here.' : esc(errMsg(r.error))}</p>`; return; }
   const a = r.data; box.classList.remove('muted');
+  const v22 = a.overtime !== undefined;   // overtime emails need database update 22
   box.innerHTML = `<label>Send to (separate more than one with commas)</label><input id="al-e" type="email" multiple value="${esc(a.email || '')}" placeholder="you@watersmechanical.net">
     <label class="chk"><input type="checkbox" id="al-m" ${a.morning ? 'checked' : ''}> Morning alert: missed clock-outs and close to overtime</label>
     <label class="chk"><input type="checkbox" id="al-b" ${a.backup ? 'checked' : ''}> Weekly backup email on Mondays</label>
+    ${v22 ? `<label class="chk"><input type="checkbox" id="al-o" ${a.overtime ? 'checked' : ''}> Overtime alert: email as soon as someone is about to hit overtime, and again when they are over</label>
+    <div class="row" style="margin:2px 0 6px 28px;align-items:center;gap:8px;flex-wrap:wrap"><span>About to hit overtime at</span><input id="al-on" type="number" min="1" max="100" step="0.5" value="${a.ot_near}" style="width:84px"><span>hours. Over when more than</span><input id="al-oo" type="number" min="0" max="60" step="0.25" value="${a.ot_over}" style="width:84px"><span>hours past ${settings().otWeekly}.</span></div>
+    <p class="small muted" style="margin:0 0 6px 28px">Checked every 30 minutes, counting people still on the clock. One email per person for each level each week.</p>`
+      : `<p class="small muted">Overtime alert emails: run the database update first (the yellow bar at the top).</p>`}
     <label>From address (optional)</label><input id="al-f" value="${esc(a.from_addr || '')}" placeholder="Waters Mechanical Time Clock <onboarding@resend.dev>">
     <p class="small muted" style="margin-top:4px">Leave this empty until you verify watersmechanical.net in Resend. Until then Resend only delivers to the email you signed up to Resend with.</p>
     <div class="row" style="margin-top:8px"><button type="button" id="al-save">Save email settings</button></div>
     <h3>Resend key</h3>
     <p class="small muted">${a.has_key ? '<span class="pill ok">Key saved</span> It is stored encrypted in your database. Paste a new one only to replace it.' : 'Make a free account at <b>resend.com</b>, go to <b>API Keys → Create API Key</b>, and paste it here. It is stored encrypted and never shown again.'}</p>
     <div class="row"><input id="al-k" type="password" autocomplete="off" placeholder="re_..." class="grow"><button type="button" class="sec" id="al-ksave">Save key</button></div>
-    <div class="row" style="margin-top:12px"><button type="button" class="sec" id="al-t1">Send a test morning alert</button><button type="button" class="sec" id="al-t2">Send a test backup</button></div>
+    <div class="row" style="margin-top:12px"><button type="button" class="sec" id="al-t1">Send a test morning alert</button><button type="button" class="sec" id="al-t2">Send a test backup</button>${v22 ? '<button type="button" class="sec" id="al-t3">Send a test overtime alert</button>' : ''}</div>
     ${a.cron ? '' : '<p class="pill warn" style="display:block;margin-top:10px">Automatic sending is off because the pg_cron extension isn\'t on. In Supabase go to Database → Extensions, turn on pg_cron, then run the database script again.</p>'}
     <div class="err" id="al-err"></div>`;
   const err = t => $('#al-err').textContent = t || '';
-  $('#al-save').onclick = async () => { err(); const x = await db().rpc('set_alerts', { p_email: $('#al-e').value, p_morning: $('#al-m').checked, p_backup: $('#al-b').checked, p_from: $('#al-f').value }); if (x.error) return err(errMsg(x.error)); toast('Email settings saved', 'ok'); };
+  $('#al-save').onclick = async () => { err(); const args = { p_email: $('#al-e').value, p_morning: $('#al-m').checked, p_backup: $('#al-b').checked, p_from: $('#al-f').value };
+    if (v22) { const near = Number($('#al-on').value), over = Number($('#al-oo').value); if (!(near > 0) || !(over >= 0)) return err('Check the overtime hours.'); Object.assign(args, { p_overtime: $('#al-o').checked, p_ot_near: near, p_ot_over: over }); }
+    const x = await db().rpc('set_alerts', args); if (x.error) return err(errMsg(x.error)); toast('Email settings saved', 'ok'); };
   $('#al-ksave').onclick = async () => { err(); const k = $('#al-k').value.trim(); if (!k) return err('Paste the key first.'); const x = await db().rpc('set_resend_key', { p_key: k }); $('#al-k').value = ''; if (x.error) return err(errMsg(x.error)); toast('Key saved', 'ok'); alertsCard(); };
   const test = async which => { err(); const x = await db().rpc('send_test_email', { p_which: which }); if (x.error) return err(errMsg(x.error));
     if (x.data === 'sent') toast('Sent. Check your inbox (and spam) in a minute.', 'ok', 6000); else err(x.data === 'email not set up' ? 'Save the email address and the Resend key first.' : String(x.data)); };
-  $('#al-t1').onclick = () => test('morning'); $('#al-t2').onclick = () => test('backup');
+  $('#al-t1').onclick = () => test('morning'); $('#al-t2').onclick = () => test('backup'); if ($('#al-t3')) $('#al-t3').onclick = () => test('overtime');
 }
 function tabSettings() {
   const st = settings();
@@ -4355,7 +4597,7 @@ function tabSettings() {
     <div class="row"><input readonly value="${esc(setupLink())}" id="s-link" class="mono grow"><button type="button" class="sec" id="s-copy">Copy setup link</button></div></div>
 
     <div class="card" style="margin-top:14px"><h2>Email alerts and weekly backup</h2>
-    <p class="muted small">Every morning at 6:30 (7:30 in summer): who is still clocked in from before today, and who is close to overtime this week. Every Monday morning: a backup of last week's punches and the employee list as spreadsheet files. Emails are sent through Resend (free).</p>
+    <p class="muted small">Every morning at 6:30 (7:30 in summer): who is still clocked in from before today, and who is close to overtime this week. During the day: an overtime alert as it happens. Every Monday morning: a backup of last week's punches and the employee list as spreadsheet files. Emails are sent through Resend (free).</p>
     <div id="al-box" class="muted">Loading…</div></div>
 
     <div class="card" style="margin-top:14px"><h2>Data</h2>
