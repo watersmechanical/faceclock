@@ -100,8 +100,8 @@ function must(r) { if (r.error) throw r.error; return r.data; }
 /* ---------- data ---------- */
 const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001 };
 const A = { tab: 'pos', f: { q: '', status: '', job: '' } };
-const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 0, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
-  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glExport: false, notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
+const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 9, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
+  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glExport: false, printPrefix: 'WM', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
 const S = () => ({ ...DEF, ...(D.set || {}) });
 async function loadAll() {
   const [v, j, p, c, l, s, fl] = await Promise.all([
@@ -416,14 +416,14 @@ function printDoc(poId, coNo) {
   const nl = x => esc(x || '').replace(/\n/g, '<br>');
   const title = co ? `CHANGE ORDER ${coNo}` : po.kind === 'sub' ? 'SUBCONTRACT' : 'PURCHASE ORDER';
   const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000);
-  w.document.write(`<!DOCTYPE html><html><head><title>${esc(title)} ${esc(po.po_no)}</title><style>
+  w.document.write(`<!DOCTYPE html><html><head><title>${esc(title)} ${esc(S().printPrefix + po.po_no)}</title><style>
     body{font-family:Arial,Helvetica,sans-serif;font-size:12.5px;color:#000;margin:28px}h1{font-size:22px;margin:0;color:#1A4780}table{border-collapse:collapse;width:100%}
     .top td{vertical-align:top;border:0;padding:0}.box{border:1px solid #999;padding:8px 10px;min-height:86px}.lbl{font-size:10px;text-transform:uppercase;color:#555;letter-spacing:.04em;margin-bottom:3px}
     .items th{background:#1A4780;color:#fff;text-align:left;padding:5px 6px;font-size:11px}.items td{border-bottom:1px solid #ccc;padding:5px 6px;vertical-align:top}.r{text-align:right}
     .tot td{padding:3px 6px;border:0}.sig{margin-top:44px}.void{color:#b91c1c;font-size:28px;font-weight:bold;border:3px solid #b91c1c;display:inline-block;padding:2px 14px;transform:rotate(-6deg)}
     @media print{body{margin:10mm}}</style></head><body>
     <table class="top"><tr><td style="width:55%"><div style="font-size:18px;font-weight:bold;color:#1A4780">${nl(s.company.split('\n')[0])}</div><div>${nl(s.company.split('\n').slice(1).join('\n'))}</div></td>
-      <td class="r"><h1>${esc(title)}</h1><div style="font-size:16px;margin-top:4px"><b>${co ? 'To ' + (po.kind === 'sub' ? 'subcontract' : 'PO') + ' no. ' : 'No. '}${esc(po.po_no)}</b></div><div>Date: ${mdy(co ? co.co_date : po.po_date)}</div>${!co && po.delivery_date ? `<div>Needed by: ${mdy(po.delivery_date)}</div>` : ''}
+      <td class="r"><h1>${esc(title)}</h1><div style="font-size:16px;margin-top:4px"><b>${co ? 'To ' + (po.kind === 'sub' ? 'subcontract' : 'PO') + ' no. ' : 'No. '}${esc(S().printPrefix + po.po_no)}</b></div><div>Date: ${mdy(co ? co.co_date : po.po_date)}</div>${!co && po.delivery_date ? `<div>Needed by: ${mdy(po.delivery_date)}</div>` : ''}
         ${(co ? co.status : po.status) === 'void' ? '<div class="void">VOID</div>' : (co ? co.status === 'pending' : po.status === 'draft') ? '<div style="color:#b45309;font-weight:bold">DRAFT, NOT ISSUED</div>' : ''}</td></tr></table>
     <table class="top" style="margin-top:14px"><tr><td style="width:49%"><div class="box"><div class="lbl">Vendor</div><b>${esc(v.name || '')}</b><br>${nl([v.address1, v.address2, [v.city, v.state].filter(Boolean).join(', ') + (v.zip ? ' ' + v.zip : '')].filter(x => x && x.trim()).join('\n'))}${v.contact ? '<br>Attn: ' + esc(v.contact) : ''}${v.phone ? '<br>' + esc(v.phone) : ''}</div></td>
       <td style="width:2%"></td><td style="width:49%"><div class="box"><div class="lbl">${co ? 'Job' : 'Ship to'}</div>${co ? '' : nl(po.ship_to || '') + '<br>'}${po.job_id ? `<b>Job ${esc(jobLabel(po.job_id))}</b>` : ''}${!co && po.terms ? '<br>Terms: ' + esc(po.terms) : ''}</div></td></tr></table>
@@ -573,6 +573,7 @@ function viewSettings() {
   const s = S();
   $('#view').innerHTML = `<div class="card"><h2>Settings</h2>
     <div class="grid"><div><label>Next PO number</label><input id="s-next" class="num" inputmode="numeric" value="${esc(D.nextNo)}"><div class="small muted">Set this to one more than your last Foundation PO number.</div></div>
+      <div><label>Letters in front of the PO number on the printed copy</label><input id="s-pre" maxlength="8" value="${esc(s.printPrefix)}"><div class="small muted">Printed copy only. Foundation gets the plain number.</div></div>
       <div><label>Usual terms</label><input id="s-terms" value="${esc(s.terms)}"></div><div><label>Usual sales tax %</label><input id="s-tax" class="num" inputmode="decimal" value="${esc(s.taxPct)}"></div></div>
     <div class="grid"><div><label>Company name and address (top of the printed PO)</label><textarea id="s-co" rows="5">${esc(s.company)}</textarea></div>
       <div><label>Usual ship-to address</label><textarea id="s-ship" rows="5">${esc(s.shipTo)}</textarea></div>
@@ -590,7 +591,7 @@ function viewSettings() {
       <div><b>Item Detail Information</b><ol class="small"><li>P/O Sub No</li><li>CO No</li><li>Item No</li><li>Description</li><li>Quantity</li><li>UM</li><li>Unit Cost</li><li>Extended Cost</li><li>Job No</li><li>Phase No</li><li>Cost Code No</li><li>Cost Class No</li>${s.glExport ? '<li>G/L account</li>' : ''}</ol></div></div></div>`;
   $('#s-save').onclick = async () => {
     const next = Math.floor(num($('#s-next').value)); if (!(next > 0)) return $('#s-err').textContent = 'Check the next PO number.';
-    const data = { company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), costCodes: $('#s-codes').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked, glExport: $('#s-gl').checked };
+    const data = { company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), costCodes: $('#s-codes').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked, glExport: $('#s-gl').checked, printPrefix: $('#s-pre').value.trim() };
     const r = await sb.from('po_settings').update({ data, next_no: next }).eq('id', 1); if (r.error) return $('#s-err').textContent = errMsg(r.error);
     await refresh(); toast('Settings saved', 'ok');
   };
