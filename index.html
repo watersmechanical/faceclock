@@ -2706,7 +2706,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.51';
+const APP_VERSION = '2.52';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -3784,8 +3784,40 @@ async function trucksReport(out, force) {
         ${c.rows.map(r => `<tr><td>${esc(r.day.toLocaleDateString([], { weekday: 'short' }))} ${r.day.getMonth() + 1}/${r.day.getDate()}</td><td>${r.sheet.length ? rng(r.sheet) + `<br><span class="muted">(${h2(r.paid)})</span>` : '<span class="muted">—</span>'}</td>
           <td>${r.gps.length ? rng(r.gps) + `<br><span class="muted">(${h2(r.atJob)})</span>` : '<span class="muted">—</span>'}</td><td class="small">${r.notes.map(n => esc(n)).join(' ')}</td><td class="small">${r.other.length ? r.other.map(o => `<div>${vzStopLine(o, hm)}</div>`).join('') : '<span class="muted">None</span>'}</td></tr>`).join('')}
         <tr><td><b>Week</b></td><td><b>${h2(c.rows.reduce((a, r) => a + r.paid, 0))}</b></td><td><b>${h2(c.rows.reduce((a, r) => a + r.atJob, 0))}</b></td><td class="small muted">Timesheet hours paid, next to hours the truck was at the job.</td><td class="small muted">Stops of 2 minutes or more away from a job site. Click an address for the map.</td></tr></table></div>`}</div>`).join('')}`;
+    vzFolderSave(out, false);
   } catch (x) { out.className = ''; out.innerHTML = `<span class="err">${esc(errMsg(x))}</span>`; }
   $('#tr-go').disabled = $('#tr-again').disabled = $('#tr-print').disabled = false;
+}
+// The report as a page of its own, for printing and for the copy saved to a folder.
+function vzReportHtml(o, print) {
+  return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Timesheet against GPS</title><style>body{font-family:Arial,Helvetica,sans-serif;font-size:12px;margin:24px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #ccc;padding:6px;text-align:left;vertical-align:top}th{font-size:11px}h3{margin:18px 0 6px}.muted{color:#555}.vzrep{break-inside:avoid}</style></head><body><h2 style="color:#1A4780;margin:0">Timesheet against truck GPS</h2><div>${esc(settings().company || 'Waters Mechanical')}</div>${o.innerHTML}${print ? '<script>setTimeout(function(){print()},300)<\/script>' : `<p class="muted">Saved ${esc(new Date().toLocaleString())} from the time clock.</p>`}</body></html>`;
+}
+// Saving each report to a folder on this computer (a synced shared drive folder works). The browser remembers the folder; Chrome and Edge on a computer only.
+const VZF = { h: null, ready: false };
+function vzIdb(mode, fn) { return new Promise((res, rej) => { const rq = indexedDB.open('fc-files', 1); rq.onupgradeneeded = () => rq.result.createObjectStore('kv'); rq.onerror = () => rej(rq.error);
+  rq.onsuccess = () => { try { const tx = rq.result.transaction('kv', mode), r = fn(tx.objectStore('kv')); tx.oncomplete = () => res(r && r.result); tx.onerror = () => rej(tx.error); tx.onabort = () => rej(tx.error); } catch (e) { rej(e); } }; }); }
+async function vzFolderLoad() { if (VZF.ready) return VZF.h; VZF.ready = true; try { VZF.h = (await vzIdb('readonly', s => s.get('vzFolder'))) || null; } catch (e) { VZF.h = null; } return VZF.h; }
+async function vzFolderUi(o) {
+  const box = $('#tr-save'); if (!box) return; const can = !!window.showDirectoryPicker, hnd = can ? await vzFolderLoad() : null; if (!$('#tr-save')) return;
+  box.innerHTML = !can ? '<span class="muted">To save each report to a folder automatically, open the time clock in Chrome or Edge on a computer.</span>'
+    : hnd ? `Each report is saved to the folder <b>${esc(hnd.name)}</b>. <span id="tr-saved" class="muted"></span> <a href="#" id="tr-fchg">Change folder</a> · <a href="#" id="tr-fstop">Stop saving</a>`
+    : '<a href="#" id="tr-fset">Save each report to a folder…</a> <span class="muted">Pick a folder on the shared drive once, and every report you run is saved there.</span>';
+  const pick = async ev => { ev.preventDefault(); let d; try { d = await window.showDirectoryPicker({ mode: 'readwrite', id: 'fc-trucks' }); } catch (e) { return; }
+    VZF.h = d; VZF.ready = true; try { await vzIdb('readwrite', s => s.put(d, 'vzFolder')); } catch (e) { } await vzFolderUi(o); if ($('.vzrep', o)) vzFolderSave(o, true); };
+  if ($('#tr-fset')) $('#tr-fset').onclick = pick; if ($('#tr-fchg')) $('#tr-fchg').onclick = pick;
+  if ($('#tr-fstop')) $('#tr-fstop').onclick = async ev => { ev.preventDefault(); VZF.h = null; try { await vzIdb('readwrite', s => s.delete('vzFolder')); } catch (e) { } vzFolderUi(o); };
+}
+// Writes the report that is on screen into the chosen folder. One file per week and group, replaced when the same report is run again.
+async function vzFolderSave(o, asked) {
+  const hnd = window.showDirectoryPicker ? await vzFolderLoad() : null, note = t => { if ($('#tr-saved')) $('#tr-saved').innerHTML = t; }; if (!hnd || !$('.vzrep', o)) return;
+  try {
+    let perm = await hnd.queryPermission({ mode: 'readwrite' });
+    if (perm !== 'granted' && asked) perm = await hnd.requestPermission({ mode: 'readwrite' });
+    if (perm !== 'granted') { note('<a href="#" id="tr-fnow"><b>Click to save this report</b></a> (the browser needs your OK to use the folder again).'); if ($('#tr-fnow')) $('#tr-fnow').onclick = ev => { ev.preventDefault(); vzFolderSave(o, true); }; return; }
+    const who = A.trWho === 'foremen' ? ' - foremen' : A.trWho ? ' - ' + ((empById(A.trWho) || {}).name || '').replace(/[^\w .-]+/g, '') : '', name = `Truck report week of ${A.trDay}${who}.html`;
+    const f = await hnd.getFileHandle(name, { create: true }), w = await f.createWritable(); await w.write(vzReportHtml(o, false)); await w.close();
+    note(`Saved <b>${esc(name)}</b> at ${esc(fmtTime(new Date()))}.`);
+  } catch (e) { note(`<span class="err">Could not save to the folder: ${esc(e && e.message || String(e))}. Click Change folder and pick it again.</span>`); }
 }
 // Truck weeks start on the first day of the work week (Monday), and the date box always shows that day
 const vzWeekStart = d => ymd(weekStartOf(d instanceof Date ? d : parseYmd(d), settings().weekStart));
@@ -3808,10 +3840,11 @@ async function tabTrucks() {
         <button type="button" class="sec sm" id="tr-day-last">Last week</button><button type="button" class="sec sm" id="tr-day-this">This week</button>
         <div><label>Who</label><select id="tr-who"><option value="">Everyone with a truck (${withTruck.length})</option><option value="foremen" ${A.trWho === 'foremen' ? 'selected' : ''}>Foremen only</option>${withTruck.map(e => `<option value="${e.id}" ${A.trWho === e.id ? 'selected' : ''}>${esc(e.name)}</option>`).join('')}</select></div>
         <button type="button" id="tr-go">Run the report</button><button type="button" class="sec" id="tr-again">Read from Verizon again</button><button type="button" class="sec" id="tr-print">Print</button><span class="grow"></span></div>
+      <div id="tr-save" class="small" style="margin-top:8px"></div>
       <div id="tr-out" class="muted" style="margin-top:8px"></div></div>`;
     wire(); const o = $('#tr-out'); vzWeekPick('tr-day', 'trDay', () => trucksReport(o, false)); $('#tr-who').onchange = () => trucksReport(o, false); $('#tr-go').onclick = () => trucksReport(o, false); $('#tr-again').onclick = () => trucksReport(o, true);
-    $('#tr-print').onclick = () => { const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000);
-      w.document.write(`<!DOCTYPE html><html><head><title>Timesheet against GPS</title><style>body{font-family:Arial,Helvetica,sans-serif;font-size:12px;margin:24px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #ccc;padding:6px;text-align:left;vertical-align:top}th{font-size:11px}h3{margin:18px 0 6px}.muted{color:#555}.vzrep{break-inside:avoid}</style></head><body><h2 style="color:#1A4780;margin:0">Timesheet against truck GPS</h2><div>${esc(settings().company || 'Waters Mechanical')}</div>${o.innerHTML}<script>setTimeout(function(){print()},300)<\/script></body></html>`); w.document.close(); };
+    $('#tr-print').onclick = () => { const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000); w.document.write(vzReportHtml(o, true)); w.document.close(); };
+    vzFolderUi(o);
     return trucksReport(o, false);
   }
   if (A.tkMode === 'week') {
