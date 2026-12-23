@@ -2706,7 +2706,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.50';
+const APP_VERSION = '2.51';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -3646,6 +3646,19 @@ function vzCompare(punches, segs, site, limitMin) {
 }
 // Hours a truck spent parked at a job site on one day. A stop counts from when the truck arrived to when it left.
 // If the truck was already there at the start of the day, or never left, the driver's clock-in and clock-out close the gap.
+// Everywhere else the truck stopped that day: where it started, each stop that was not at a job site, and where it ended up.
+function vzOtherStops(segs, sites) {
+  const at = l => l && l.lat != null && l.lng != null ? sites.find(s => meters(s, l) <= Math.max(s.radius_m || 300, 250) + 150) || null : null, out = [];
+  const has = l => l && (l.addr || l.lat != null);
+  if (!segs.length) return out;
+  if (has(segs[0].from) && !at(segs[0].from)) out.push({ kind: 'start', loc: segs[0].from, start: null, end: segs[0].start });
+  for (let i = 0; i < segs.length; i++) { const s = segs[i], nx = segs[i + 1]; if (!s.end || !has(s.to) || at(s.to)) continue;
+    if (nx) { const min = Math.round((nx.start - s.end) / 60000); if (min >= 2) out.push({ kind: 'stop', loc: s.to, start: s.end, end: nx.start, min }); }
+    else out.push({ kind: 'end', loc: s.to, start: s.end, end: null }); }
+  return out;
+}
+const vzAddr = l => { const t = l.addr || (l.lat != null ? l.lat.toFixed(5) + ', ' + l.lng.toFixed(5) : 'address not given'); return l.lat != null ? `<a href="https://www.google.com/maps?q=${l.lat},${l.lng}" target="_blank" rel="noopener" title="Open in Google Maps">${esc(t)}</a>` : esc(t); };
+const vzStopLine = (o, t) => o.kind === 'start' ? `Started the day at ${vzAddr(o.loc)}, left ${t(o.end)}` : o.kind === 'end' ? `${t(o.start)} parked for the rest of the day at ${vzAddr(o.loc)}` : `${t(o.start)}–${t(o.end)} (${o.min} min) ${vzAddr(o.loc)}`;
 function vzSiteStops(segs, sites, day, next, punches, carry) {
   const at = l => l && l.lat != null && l.lng != null ? sites.find(s => meters(s, l) <= Math.max(s.radius_m || 300, 250) + 150) || null : null;
   const ins = punches.filter(p => p.kind === 'in'), outs = punches.filter(p => p.kind === 'out');
@@ -3683,7 +3696,7 @@ async function trucksWeek(out, force) {
         const ps = all.filter(p => p.employee_id === e.id && new Date(p.ts) >= day && new Date(p.ts) < next).sort((a, b) => new Date(a.ts) - new Date(b.ts));
         const x = vzSiteStops(segs, sites, day, next, ps, carry); carry = x.last;
         const shifts = buildShifts(ps, Date.now()); applyAutoLunch(shifts, st);
-        days.push({ day, stops: x.stops, hours: x.stops.reduce((a, s) => a + s.hours, 0), trips: segs.length, punched: ps.length > 0, clock: shifts.reduce((a, s) => a + s.workMin, 0) / 60, sheet: shifts.filter(s => s.in).map(s => ({ a: new Date(s.in), b: s.out ? new Date(s.out) : null })) });
+        days.push({ day, stops: x.stops, hours: x.stops.reduce((a, s) => a + s.hours, 0), trips: segs.length, other: vzOtherStops(segs, sites), punched: ps.length > 0, clock: shifts.reduce((a, s) => a + s.workMin, 0) / 60, sheet: shifts.filter(s => s.in).map(s => ({ a: new Date(s.in), b: s.out ? new Date(s.out) : null })) });
       }
       rows.push({ e, days, bad, total: days.reduce((a, d) => a + (d ? d.hours : 0), 0), clock: days.reduce((a, d) => a + (d ? d.clock : 0), 0) });
       if (bad && /not accept|not set up|http extension/i.test(bad)) break;
@@ -3701,7 +3714,8 @@ async function trucksWeek(out, force) {
         <p><b>On the clock:</b> ${d.sheet.length ? d.sheet.map(s => fmtTime(s.a) + ' to ' + (s.b ? fmtTime(s.b) : 'still in')).join(', ') + ` <span class="muted">(${h(d.clock)} hours paid)</span>` : '<span class="muted">no punches</span>'}</p>
         <p style="margin-bottom:4px"><b>Truck at the job:</b> ${d.stops.length ? `<span class="muted">(${h(d.hours)} hours)</span>` : '<span class="muted">not at a job site this day</span>'}</p>
         ${d.stops.length ? `<table><tr><th>Site</th><th>Arrived</th><th>Left</th><th class="num">Hours</th><th></th></tr>
-        ${d.stops.map(s => `<tr><td>${esc(s.site.name)}</td><td>${fmtTime(s.start)}</td><td>${fmtTime(s.end)}</td><td class="num">${h(s.hours)}</td><td class="muted small">${esc(s.note || '')}</td></tr>`).join('')}</table>` : ''}`); });
+        ${d.stops.map(s => `<tr><td>${esc(s.site.name)}</td><td>${fmtTime(s.start)}</td><td>${fmtTime(s.end)}</td><td class="num">${h(s.hours)}</td><td class="muted small">${esc(s.note || '')}</td></tr>`).join('')}</table>` : ''}
+        <p style="margin:12px 0 4px"><b>Other stops that day:</b>${d.other.length ? '' : ' <span class="muted">none</span>'}</p>${d.other.map(o => `<div class="small">${vzStopLine(o, fmtTime)}</div>`).join('')}`); });
   } catch (x) { out.innerHTML = `<span class="err">${esc(errMsg(x))}</span>`; }
   $('#tw-go').disabled = $('#tw-again').disabled = false;
 }
@@ -3714,7 +3728,8 @@ function vzDayReport(day, next, ps, segs, sites, carry, st) {
   // Short trips away stay inside one range and are described in the notes; a longer one splits the range
   const gps = []; for (const s of stops) { const g = gps[gps.length - 1]; if (g && mins(s.start, g.b) < 45) g.b = s.end; else gps.push({ a: s.start, b: s.end, site: s.site }); }
   const atJob = stops.reduce((a, s) => a + s.hours, 0);
-  if (!sheet.length && !segs.length) return { sheet, gps, paid, atJob, notes, last: x.last, empty: true };
+  const other = vzOtherStops(segs, sites);
+  if (!sheet.length && !segs.length) return { sheet, gps, paid, atJob, notes, other, last: x.last, empty: true };
   if (!sheet.length) notes.push('No punches this day, but the truck was driven.');
   else if (!segs.length && !stops.length) notes.push('The truck did not move this day.');
   else if (!stops.length) notes.push('The truck was not at a job site this day. They may have ridden with someone else.');
@@ -3736,7 +3751,7 @@ function vzDayReport(day, next, ps, segs, sites, carry, st) {
       notes.push(`${mid ? 'Midday' : 'Left the job'} ${hm(a)}–${hm(b)} (${n} min)${dest ? ', went to ' + dest : ''}${off ? ', clocked out for it.' : ', on the clock.'}`); }
   }
   if (lunch > 0) notes.push(`Timesheet takes ${(Math.round(lunch / 6) / 10).toString()} off for lunch.`);
-  return { sheet, gps, paid, atJob, notes, last: x.last };
+  return { sheet, gps, paid, atJob, notes, other, last: x.last };
 }
 async function trucksReport(out, force) {
   const st = settings(); A.trDay = $('#tr-day').value || A.trDay; const ws = weekStartOf(parseYmd(A.trDay), st.weekStart), who = $('#tr-who').value; A.trWho = who;
@@ -3765,10 +3780,10 @@ async function trucksReport(out, force) {
     }
     const h2 = n => (Math.round(n * 100) / 100).toFixed(2), rng = a => a.map(r => `${hm(r.a)}–${r.b ? hm(r.b) : 'open'}`).join(',<br>');
     out.className = ''; out.innerHTML = `<p class="muted">Week of ${esc(ws.toLocaleDateString([], { month: 'short', day: 'numeric' }))} to ${esc(addDays(ws, 6).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }))}. Times are on the 24-hour clock.${sites.length ? '' : ' <span class="err">No site has a location pin, so GPS at job is empty. Set each site\'s location under Sites.</span>'}</p>
-      ${cards.map(c => `<div class="vzrep"><h3 style="margin:18px 0 6px">${esc(c.e.name)} (${esc(vzName(c.e.vz_vehicle))})</h3>${c.bad ? `<p class="err">${esc(c.bad)}</p>` : !c.rows.length ? '<p class="muted">No punches and no truck trips this week.</p>' : `<div class="tablewrap"><table><tr><th style="width:110px">Day</th><th style="width:150px">Timesheet</th><th style="width:150px">GPS at job</th><th>Notes</th></tr>
+      ${cards.map(c => `<div class="vzrep"><h3 style="margin:18px 0 6px">${esc(c.e.name)} (${esc(vzName(c.e.vz_vehicle))})</h3>${c.bad ? `<p class="err">${esc(c.bad)}</p>` : !c.rows.length ? '<p class="muted">No punches and no truck trips this week.</p>' : `<div class="tablewrap"><table><tr><th style="width:110px">Day</th><th style="width:150px">Timesheet</th><th style="width:150px">GPS at job</th><th>Notes</th><th style="width:30%">Other stops that day</th></tr>
         ${c.rows.map(r => `<tr><td>${esc(r.day.toLocaleDateString([], { weekday: 'short' }))} ${r.day.getMonth() + 1}/${r.day.getDate()}</td><td>${r.sheet.length ? rng(r.sheet) + `<br><span class="muted">(${h2(r.paid)})</span>` : '<span class="muted">—</span>'}</td>
-          <td>${r.gps.length ? rng(r.gps) + `<br><span class="muted">(${h2(r.atJob)})</span>` : '<span class="muted">—</span>'}</td><td class="small">${r.notes.map(n => esc(n)).join(' ')}</td></tr>`).join('')}
-        <tr><td><b>Week</b></td><td><b>${h2(c.rows.reduce((a, r) => a + r.paid, 0))}</b></td><td><b>${h2(c.rows.reduce((a, r) => a + r.atJob, 0))}</b></td><td class="small muted">Timesheet hours paid, next to hours the truck was at the job.</td></tr></table></div>`}</div>`).join('')}`;
+          <td>${r.gps.length ? rng(r.gps) + `<br><span class="muted">(${h2(r.atJob)})</span>` : '<span class="muted">—</span>'}</td><td class="small">${r.notes.map(n => esc(n)).join(' ')}</td><td class="small">${r.other.length ? r.other.map(o => `<div>${vzStopLine(o, hm)}</div>`).join('') : '<span class="muted">None</span>'}</td></tr>`).join('')}
+        <tr><td><b>Week</b></td><td><b>${h2(c.rows.reduce((a, r) => a + r.paid, 0))}</b></td><td><b>${h2(c.rows.reduce((a, r) => a + r.atJob, 0))}</b></td><td class="small muted">Timesheet hours paid, next to hours the truck was at the job.</td><td class="small muted">Stops of 2 minutes or more away from a job site. Click an address for the map.</td></tr></table></div>`}</div>`).join('')}`;
   } catch (x) { out.className = ''; out.innerHTML = `<span class="err">${esc(errMsg(x))}</span>`; }
   $('#tr-go').disabled = $('#tr-again').disabled = $('#tr-print').disabled = false;
 }
