@@ -250,7 +250,7 @@ function viewEdit() {
   const lists = codeLists(po.job_id);
   const t = isNew ? null : totals(po);
   $('#view').innerHTML = `<div class="card">
-    <div class="row" style="align-items:center"><button type="button" class="sec sm" id="back">← All POs</button><h1 style="margin:0">${po.kind === 'sub' ? 'Subcontract' : 'Purchase order'} ${isNew ? '(new)' : esc(po.po_no)}</h1>${isNew ? '' : pill(po)}<span class="grow"></span>
+    <div class="row" style="align-items:center"><button type="button" class="sec sm" id="back">← All POs</button><h1 style="margin:0">${po.kind === 'sub' ? 'Subcontract' : 'Purchase order'} ${isNew ? '(new)' : '· PO no. ' + esc(po.po_no)}</h1>${isNew ? '<span class="small muted">The PO number is given when you click Save.</span>' : S().printPrefix ? `<span class="small muted">Prints as ${esc(S().printPrefix + po.po_no)}</span>` : ''}${isNew ? '' : pill(po)}<span class="grow"></span>
       ${locked ? '' : '<button type="button" class="sm" id="ai-read" title="Reads a quote (PDF, scan or photo) and fills in this PO for you to check">Fill in from a quote</button><input type="file" id="ai-file" accept="application/pdf,image/*,.pdf" hidden>'}
       ${isNew ? '' : '<button type="button" class="sec sm" id="print">Print / PDF</button>'}</div>
     <div id="ai-box">${locked ? '' : aiBanner(E)}</div>
@@ -339,13 +339,13 @@ function viewEdit() {
     const row = { kind: po.kind, vendor_id: po.vendor_id, job_id: po.job_id || null, po_date: po.po_date, delivery_date: po.delivery_date || null, description: po.description.trim() || null, ship_to: po.ship_to.trim() || null,
       instructions: po.instructions.trim() || null, terms: po.terms.trim() || null, retainage_pct: po.retainage_pct, tax_pct: po.tax_pct, status: issue ? 'issued' : 'draft' };
     try {
-      let id = po.id;
-      if (!id) { row.po_no = must(await sb.rpc('po_next_no')); row.status = 'draft'; id = must(await sb.from('pos').insert(row).select('id').single()).id; if (issue) row.status = 'issued'; }
+      let id = po.id, newNo = '';
+      if (!id) { row.po_no = newNo = must(await sb.rpc('po_next_no')); row.status = 'draft'; id = must(await sb.from('pos').insert(row).select('id').single()).id; if (issue) row.status = 'issued'; }
       must(await sb.rpc('po_save_lines', { p_po: id, p_co: 0, p_lines: lines }));
       delete row.po_no; must(await sb.from('pos').update(row).eq('id', id));
       let lost = '';
       for (const f of E.pending || []) { try { await uploadDoc(id, 0, f); } catch (x) { lost = f.name; } }
-      await loadAll(); toast(lost ? `Saved, but ${lost} could not be attached. Attach it under Documents.` : issue ? 'PO issued' : 'Saved', lost ? 'bad' : 'ok', lost ? 7000 : 0); openPo(id);
+      await loadAll(); toast(lost ? `Saved, but ${lost} could not be attached. Attach it under Documents.` : newNo ? `Saved as PO number ${newNo}${issue ? ' and issued' : ''}` : issue ? 'PO issued' : 'Saved', lost ? 'bad' : 'ok', lost ? 7000 : newNo ? 5000 : 0); openPo(id);
     } catch (e) { err(errMsg(e)); }
   };
   const setStatus = async (st, msg) => { try { must(await sb.from('pos').update({ status: st }).eq('id', po.id)); await loadAll(); toast(msg, 'ok'); openPo(po.id); } catch (e) { err(errMsg(e)); } };
@@ -605,7 +605,7 @@ async function printDoc(poId, coNo) {
     .tot td{padding:3px 6px;border:0}.sig{margin-top:44px}.void{color:#b91c1c;font-size:28px;font-weight:bold;border:3px solid #b91c1c;display:inline-block;padding:2px 14px;transform:rotate(-6deg)}
     @media print{body{margin:10mm}}</style></head><body>
     <table class="top"><tr><td style="width:55%">${logo ? `<img src="${logo}" alt="" style="height:64px;display:block;margin-bottom:6px">` : ''}<div style="${logo ? 'font-weight:bold' : 'font-size:18px;font-weight:bold;color:#1A4780'}">${nl(s.company.split('\n')[0])}</div><div>${nl(s.company.split('\n').slice(1).join('\n'))}</div></td>
-      <td class="r"><h1>${esc(title)}</h1><div style="font-size:16px;margin-top:4px"><b>${co ? 'To ' + (po.kind === 'sub' ? 'subcontract' : 'PO') + ' no. ' : 'No. '}${esc(S().printPrefix + po.po_no)}</b></div><div>Date: ${mdy(co ? co.co_date : po.po_date)}</div>${!co && po.delivery_date ? `<div>Needed by: ${mdy(po.delivery_date)}</div>` : ''}
+      <td class="r"><h1>${esc(title)}</h1><div style="font-size:16px;margin-top:4px"><b>${co ? 'To ' + (po.kind === 'sub' ? 'subcontract, PO' : 'PO') + ' no. ' : 'PO No. '}${esc(S().printPrefix + po.po_no)}</b></div><div>Date: ${mdy(co ? co.co_date : po.po_date)}</div>${!co && po.delivery_date ? `<div>Needed by: ${mdy(po.delivery_date)}</div>` : ''}
         ${(co ? co.status : po.status) === 'void' ? '<div class="void">VOID</div>' : (co ? co.status === 'pending' : po.status === 'draft') ? '<div style="color:#b45309;font-weight:bold">DRAFT, NOT ISSUED</div>' : ''}</td></tr></table>
     <table class="top" style="margin-top:14px"><tr><td style="width:49%"><div class="box"><div class="lbl">Vendor</div><b>${esc(v.name || '')}</b><br>${nl([v.address1, v.address2, [v.city, v.state].filter(Boolean).join(', ') + (v.zip ? ' ' + v.zip : '')].filter(x => x && x.trim()).join('\n'))}${v.contact ? '<br>Attn: ' + esc(v.contact) : ''}${v.phone ? '<br>' + esc(v.phone) : ''}</div></td>
       <td style="width:2%"></td><td style="width:49%"><div class="box"><div class="lbl">${co && !String(po.ship_to || '').trim() ? 'Job' : 'Ship to'}</div>${String(po.ship_to || '').trim() ? nl(po.ship_to) + '<br>' : ''}${po.job_id ? `<b>Job ${esc(jobLabel(po.job_id))}</b>` : ''}${!co && po.terms ? '<br>Terms: ' + esc(po.terms) : ''}</div></td></tr></table>
