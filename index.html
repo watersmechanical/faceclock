@@ -2706,7 +2706,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.53';
+const APP_VERSION = '2.54';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5373,7 +5373,11 @@ function apprCell(t) {
     const late = mine.some((a, i) => new Date(a.at) > approvalDue(weeks[i]));
     return `<span class="pill ok">Approved</span>${late ? ' <span class="muted small">late</span>' : ''}${changed ? ` <span class="pill" title="Hours were ${hrs(Number(mine[0].minutes))} when approved">changed after</span>` : ''}`;
   }
-  if (weeks.some((w, i) => !mine[i] && Date.now() > approvalDue(w).getTime())) return '<span class="pill warn">Missed deadline</span>';
+  // Weeks that came from Field Log were worked before the time clock existed, so nobody could approve them here.
+  const impWeek = w => { const a = w.getTime(), b = addDays(w, 7).getTime(), sh = t.shifts.filter(s => s.in >= a && s.in < b); return sh.length > 0 && sh.every(s => (s.punches || []).some(p => String(p.note || '').startsWith(FL_NOTE))); };
+  const missed = weeks.filter((w, i) => !mine[i] && Date.now() > approvalDue(w).getTime());
+  if (missed.length && missed.every(impWeek)) return '<span class="pill" title="This time came from Field Log, before the time clock was in use">Imported from previous system</span>';
+  if (missed.length) return '<span class="pill warn">Missed deadline</span>';
   return weeks.some(w => addDays(w, 6) <= startOfDay(new Date())) ? '<span class="muted small">not yet</span>' : '';
 }
 function lv(t, k) { const v = ((A.leave || {})[t.emp.id] || {})[k] || 0; return v ? v.toFixed(2) : ''; }
