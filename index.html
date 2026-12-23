@@ -2706,7 +2706,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.54';
+const APP_VERSION = '2.55';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -3950,19 +3950,20 @@ function flParse(text) {
   return out;
 }
 // One person, one day of Field Log lines -> clock in, break, clock out. Built so the time clock comes to the same hours Field Log paid.
-function flDayPunches(emp, day, lines, st) {
+function flDayPunches(emp, day, lines, st, floor) {   // floor: minutes into this day that the day before ran to (0 when it did not)
   lines = lines.slice().sort((a, b) => (a.tin == null ? 1e9 : a.tin) - (b.tin == null ? 1e9 : b.tin));
   const hrs = lines.reduce((a, l) => a + l.hours, 0), brks = lines.reduce((a, l) => a + l.brk, 0);
   const extra = st.autoLunch && hrs * 60 > st.autoLunchAfterHours * 60 ? Math.max(0, st.autoLunchMinutes - Math.round(brks * 60)) : 0;   // so the time clock's own lunch rule takes nothing more off
   const d0 = parseYmd(day), at = min => new Date(d0.getFullYear(), d0.getMonth(), d0.getDate(), 0, min).toISOString(), out = []; let cur = null;
   lines.forEach((l, i) => {
-    let start = l.tin != null ? l.tin : cur != null ? cur : 7 * 60; if (cur != null && start < cur) start = cur;
+    let start = l.tin != null ? l.tin : cur != null ? cur : 7 * 60; if (cur != null && start < cur) start = cur; if (floor && start < floor) start = floor;
     const work = Math.round(l.hours * 60), brk = Math.round(l.brk * 60) + (i === lines.length - 1 ? extra : 0), end = start + work + brk, j = S.data.jobs.find(x => String(x.code).trim() === l.jobCode);
     const base = { employee_id: emp.id, method: 'admin', job_id: j ? j.id : null, site_id: j && j.site_id ? j.site_id : null, note: FL_NOTE + (j || !l.job ? '' : ' (job ' + l.job.slice(0, 60) + ')') }, id = k => `fl-${emp.id}-${day}-${i}-${k}`;
     out.push({ ...base, kind: 'in', ts: at(start), client_id: id('in') });
     if (brk > 0) { const mid = start + Math.floor(work / 2); out.push({ ...base, kind: 'break_start', ts: at(mid), client_id: id('bs') }, { ...base, kind: 'break_end', ts: at(mid + brk), client_id: id('be') }); }
     out.push({ ...base, kind: 'out', ts: at(end), client_id: id('out') }); cur = end;
   });
+  out.endMin = cur;
   return out;
 }
 function flImportDialog() {
@@ -3991,7 +3992,11 @@ function flImportDialog() {
         const k = p.emp.id + '|' + l.day; if (done.has(k)) { tally.done++; continue; } if (mine.has(k)) { tally.clock++; continue; } if (locked(l.day)) { tally.locked++; continue; }
         p.lines++; p.hours += l.hours; if (!days.has(k)) { days.set(k, { emp: p.emp, day: l.day, lines: [] }); p.days++; } days.get(k).lines.push(l);
       }
-      const rows = [...people.values()].sort((a, b) => a.name.localeCompare(b.name)), punches = []; for (const d of days.values()) punches.push(...flDayPunches(d.emp, d.day, d.lines, st));
+      const rows = [...people.values()].sort((a, b) => a.name.localeCompare(b.name)), punches = [], long = []; let prev = null;
+      for (const d of [...days.values()].sort((a, b) => a.emp.id.localeCompare(b.emp.id) || a.day.localeCompare(b.day))) {   // in date order for each person, so a day that runs past midnight pushes the next one back
+        const start = parseYmd(d.day).getTime(), floor = prev && prev.emp === d.emp.id && prev.end > start ? Math.ceil((prev.end - start) / 60000) + 1 : 0, ps = flDayPunches(d.emp, d.day, d.lines, st, floor);
+        punches.push(...ps); prev = { emp: d.emp.id, end: start + ps.endMin * 60000 }; const hrsDay = d.lines.reduce((a, l) => a + l.hours, 0); if (hrsDay > 16) long.push(`${d.emp.name} ${parseYmd(d.day).toLocaleDateString()} (${hrsDay.toFixed(2)})`);
+      }
       const noJob = new Set(); for (const d of days.values()) for (const l of d.lines) if (l.jobCode && !S.data.jobs.some(j => String(j.code).trim() === l.jobCode)) noJob.add(l.job);
       plan = { punches, days: days.size };
       out.innerHTML = `<p><b>${days.size}</b> days of time for <b>${rows.filter(p => p.emp && p.days).length}</b> people are ready to import (${(rows.filter(p => p.emp).reduce((a, p) => a + p.hours, 0)).toFixed(2)} hours), ${esc(parseYmd(from).toLocaleDateString())} to ${esc(parseYmd(to).toLocaleDateString())}.</p>
@@ -3999,6 +4004,7 @@ function flImportDialog() {
         ${rows.map(p => `<tr class="${p.emp ? '' : 'muted'}"><td>${esc(p.name)}</td><td>${p.emp ? esc(p.emp.name) : p.known ? 'Not active, left out' : 'Not in the time clock, left out'}</td><td class="num">${p.emp ? p.days : ''}</td><td class="num">${p.hours.toFixed(2)}</td></tr>`).join('')}</table></div>
         <p class="muted">Left out: ${[tally.done && `${tally.done} lines already imported`, tally.clock && `${tally.clock} lines on days the person already has time clock punches`, tally.off && `${tally.off} sick or vacation lines (add those under Time off)`, tally.locked && `${tally.locked} lines in approved, locked weeks`, tally.zero && `${tally.zero} lines with no hours`].filter(Boolean).join('; ') || 'nothing else'}.
         ${noJob.size ? `<br><span class="err">These jobs are not in the time clock, so their time comes in with no job: ${esc([...noJob].join(', '))}. Add them under Jobs first if you want them tied to the job.</span>` : ''}
+        ${long.length ? `<br><span class="err">${long.length} day${long.length === 1 ? ' has' : 's have'} more than 16 hours in Field Log, usually the same day entered twice. They come in the way Field Log has them: ${esc(long.join(', '))}.</span>` : ''}
         <br>Imported time is marked "${FL_NOTE}" and is left out of the Foundation timecard file.</p>`;
       $('#fl-go', el).disabled = !punches.length; $('#fl-go', el).textContent = punches.length ? `Import ${days.size} days` : 'Import';
     } catch (e) { out.innerHTML = ''; err(errMsg(e)); }
