@@ -52,7 +52,7 @@
 </style>
 </head>
 <body>
-<header><b>Waters Mechanical</b><span class="muted">Purchase orders and change orders</span><span class="grow"></span><span id="nav" hidden><a class="clock" href="./">Time clock</a><a class="forms" href="forms-admin.html">Employee forms</a></span><span class="small muted" id="who"></span><button id="out" class="sm" hidden>Sign out</button></header>
+<header><b>Waters Mechanical</b><span class="muted">Purchase orders, delivery tickets and change orders</span><span class="grow"></span><span id="nav" hidden><a class="clock" href="./">Time clock</a><a class="forms" href="forms-admin.html">Employee forms</a></span><span class="small muted" id="who"></span><button id="out" class="sm" hidden>Sign out</button></header>
 <main>
   <div class="card narrow" id="signin">
     <h1>Office sign-in</h1><p class="muted small">Use your time clock admin email and password.</p>
@@ -104,7 +104,7 @@ function download(name, text, type) { const a = document.createElement('a'); a.h
 function must(r) { if (r.error) throw r.error; return r.data; }
 
 /* ---------- data ---------- */
-const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [] };
+const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [], gc: [], gcl: [], gcf: [], dbv: 0 };
 const A = { tab: 'pos', f: { q: '', status: '', job: '' } };
 const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 9, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
   costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glAccounts: '', cardVendors: 'American Express\nQueensborough', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
@@ -127,6 +127,8 @@ async function loadAll() {
       if (t !== D.set.glAccounts) { const r = await sb.from('po_settings').update({ data: { ...D.set, glAccounts: t } }).eq('id', 1); if (!r.error) D.set.glAccounts = t; } }
   }
   const si = await sb.from('sites').select('id,name,address'); D.sites = si.error ? [] : si.data;
+  if (D.dbv >= 27) { const [g1, g2, g3] = await Promise.all([sb.from('gc_changes').select('*').order('co_no'), sb.from('gc_change_lines').select('*').order('line_no'), sb.from('gc_change_files').select('*').order('uploaded_at')]);
+    D.gc = g1.error ? [] : g1.data; D.gcl = g2.error ? [] : g2.data; D.gcf = g3.error ? [] : g3.data; }
   const ai = await sb.rpc('po_ai_status'); D.ai = (!ai.error && ai.data) || {};
   await sb.rpc('po_tickets_sync');   // picks up answers from the reader for tickets sent since last time
   const [tk, tp] = await Promise.all([sb.from('po_tickets').select('*').order('created_at'), sb.from('po_ticket_pages').select('id,ticket_id,page_no,mime,file_id').order('page_no')]);
@@ -170,13 +172,13 @@ const STATUS = { draft: ['Draft', ''], issued: ['Issued', 'ok'], closed: ['Close
 const pill = po => `<span class="pill ${STATUS[po.status][1]}">${STATUS[po.status][0]}</span>${po.exported_at ? ' <span class="pill blue" title="Sent to Foundation">In Foundation</span>' : ''}`;
 
 /* ---------- tabs ---------- */
-const TABS = [['pos', 'Purchase orders'], ['tickets', 'Delivery tickets'], ['vendors', 'Vendors'], ['reports', 'Committed cost'], ['export', 'Send to Foundation'], ['settings', 'Settings']];
+const TABS = [['pos', 'Purchase orders'], ['tickets', 'Delivery tickets'], ['gc', 'Change orders to GC'], ['vendors', 'Vendors'], ['reports', 'Committed cost'], ['export', 'Send to Foundation'], ['settings', 'Settings']];
 function render() {
   const ready = exportReady();
   $('#tabs').innerHTML = TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${A.tab === k ? 'on' : ''}">${l}${k === 'export' && (ready.pos.length + ready.cos.length) ? ` <span class="pill warn">${ready.pos.length + ready.cos.length}</span>` : ''}${k === 'tickets' && needPo().length ? ` <span class="pill warn">${needPo().length}</span>` : ''}</button>`).join('');
-  $$('[data-tab]').forEach(b => b.onclick = () => { A.tab = b.dataset.tab; A.edit = null; render(); });
-  if (A.edit) return viewEdit();
-  ({ pos: viewList, tickets: viewTickets, vendors: viewVendors, reports: viewReports, export: viewExport, settings: viewSettings })[A.tab]();
+  $$('[data-tab]').forEach(b => b.onclick = () => { A.tab = b.dataset.tab; A.edit = null; A.gc = null; render(); });
+  if (A.edit && A.tab !== 'gc') return viewEdit();
+  ({ pos: viewList, tickets: viewTickets, gc: viewGc, vendors: viewVendors, reports: viewReports, export: viewExport, settings: viewSettings })[A.tab]();
 }
 async function refresh() { await loadAll(); render(); }
 
@@ -1001,6 +1003,161 @@ function viewTickets() {
   });
 }
 
+/* ---------- change orders issued to the general contractor ---------- */
+// Numbered by job. Priced like the office already does: line items, an optional markup on a line, then overhead on the subtotal.
+const GC_STATUS = { estimate: ['Estimate', ''], pending: ['Pending', 'warn'], approved: ['Approved', 'ok'], rejected: ['Rejected', 'bad'], void: ['Void', 'bad'] };
+const GC_REASONS = ['Owner request', 'Plan error', 'Field condition', 'RFI response', 'Schedule or delay', 'Credit or deduct', 'Other'];
+const gcLines = id => D.gcl.filter(l => l.change_id === id).sort((a, b) => a.line_no - b.line_no);
+const gcPill = c => `<span class="pill ${GC_STATUS[c.status][1]}">${GC_STATUS[c.status][0]}</span>`;
+function gcTotals(lines, ohPct) {
+  const cost = r2(lines.reduce((a, l) => a + r2(num(l.qty) * num(l.unit_cost)), 0)), price = r2(lines.reduce((a, l) => a + r2(num(l.qty) * num(l.unit_cost) * (1 + num(l.markup_pct) / 100)), 0));
+  const oh = r2(price * num(ohPct) / 100), total = r2(price + oh), profit = r2(total - cost);
+  return { cost, price, oh, total, profit, pct: total ? Math.round(profit / total * 100) : 0, hours: r2(lines.reduce((a, l) => a + num(l.hours), 0)) };
+}
+const gcTotal = c => gcTotals(gcLines(c.id), c.overhead_pct).total;
+const gcBlank = () => ({ description: '', qty: 1, um: 'Each', unit_cost: 0, markup_pct: 0, hours: '', cost_code: '', cost_class: '' });
+function viewGc() {
+  if (D.dbv < 27) { $('#view').innerHTML = '<div class="card"><h2>Change orders to the GC</h2><p>One more step: open the time clock admin, click <b>Copy database script</b> on the yellow bar, and run it in Supabase. Then reload this page.</p></div>'; return; }
+  if (A.gc) return viewGcEdit();
+  const f = A.gf = A.gf || { job: '', status: '' };
+  const rows = D.gc.filter(c => (!f.job || c.job_id === f.job) && (!f.status || c.status === f.status)).sort((a, b) => (job(a.job_id).code || '').localeCompare(job(b.job_id).code || '', undefined, { numeric: true }) || a.co_no - b.co_no);
+  const sumBy = st => r2(rows.filter(c => c.status === st).reduce((a, c) => a + gcTotal(c), 0)), jobsWith = [...new Set(D.gc.map(c => c.job_id))];
+  $('#view').innerHTML = `<div class="card"><div class="row">
+      <div><label>Job</label><select id="g-job"><option value="">All jobs</option>${D.jobs.filter(j => j.active || jobsWith.includes(j.id)).map(j => `<option value="${j.id}" ${f.job === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select></div>
+      <div><label>Status</label><select id="g-st"><option value="">All</option>${Object.entries(GC_STATUS).map(([k, v]) => `<option value="${k}" ${f.status === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select></div>
+      <span class="grow"></span><button type="button" class="sec" id="g-csv">Download log (CSV)</button><button type="button" class="sec" id="g-print">Print log</button><button type="button" id="g-new">+ New change order</button></div></div>
+    <div class="card"><div class="row" style="gap:24px;margin-bottom:8px"><div><div class="small muted">Approved</div><b>${money(sumBy('approved'))}</b></div><div><div class="small muted">Pending</div><b>${money(sumBy('pending'))}</b></div><div><div class="small muted">Estimates</div><b>${money(sumBy('estimate'))}</b></div><div><div class="small muted">Rejected</div><b>${money(sumBy('rejected'))}</b></div></div>
+      ${rows.length ? `<div class="tablewrap"><table><tr><th>Job</th><th>CO no</th><th>Title</th><th>Date</th><th>GC's no</th><th class="num">Days</th><th class="num">Total price</th><th>Status</th></tr>
+        ${rows.map(c => `<tr class="click" data-gc="${c.id}"><td>${esc(jobLabel(c.job_id))}</td><td><b>${c.co_no}</b></td><td>${esc(c.title)}${D.gcf.some(x => x.change_id === c.id) ? ' <span title="Has documents">📎</span>' : ''}</td><td>${mdy(c.co_date)}</td><td>${esc(c.gc_ref || '')}</td><td class="num">${c.sched_days || ''}</td><td class="num"><b>${money(gcTotal(c))}</b></td><td>${gcPill(c)}</td></tr>`).join('')}</table></div>`
+        : `<p class="muted">${D.gc.length ? 'No change orders match.' : 'No change orders yet. Click + New change order to price the first one.'}</p>`}</div>`;
+  $('#g-job').onchange = () => { f.job = $('#g-job').value; render(); }; $('#g-st').onchange = () => { f.status = $('#g-st').value; render(); };
+  $$('[data-gc]').forEach(tr => tr.onclick = () => gcOpen(tr.dataset.gc));
+  const logRows = () => [['Job', 'CO no', 'Title', 'Date', 'Status', "GC's no", 'Reason', 'Schedule days', 'Price subtotal', 'Overhead', 'Total price', 'Our cost', 'Profit']].concat(rows.map(c => { const t = gcTotals(gcLines(c.id), c.overhead_pct);
+    return [jobLabel(c.job_id), c.co_no, c.title, mdy(c.co_date), GC_STATUS[c.status][0], c.gc_ref || '', c.reason || '', c.sched_days || '', t.price.toFixed(2), t.oh.toFixed(2), t.total.toFixed(2), t.cost.toFixed(2), t.profit.toFixed(2)]; }));
+  $('#g-csv').onclick = () => download(`change-order-log-${today()}.csv`, csvText(logRows()));
+  $('#g-print').onclick = () => { const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000); const lr = logRows();
+    w.document.write(`<!DOCTYPE html><html><head><title>Change order log</title><style>body{font-family:Arial,Helvetica,sans-serif;font-size:12px;margin:24px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #ccc;padding:5px 6px;text-align:left}th{background:#1A4780;color:#fff}.r{text-align:right}</style></head><body>
+      <h2 style="color:#1A4780;margin:0 0 4px">Change order log</h2><div>${esc(S().company.split('\n')[0])} · ${f.job ? 'Job ' + esc(jobLabel(f.job)) : 'All jobs'}${f.status ? ' · ' + GC_STATUS[f.status][0] : ''} · ${mdy(today())}</div>
+      <table style="margin-top:10px"><tr>${lr[0].slice(0, 11).map((h, i) => `<th class="${i >= 7 ? 'r' : ''}">${esc(h)}</th>`).join('')}</tr>${lr.slice(1).map(r => `<tr>${r.slice(0, 11).map((v, i) => `<td class="${i >= 7 ? 'r' : ''}">${i >= 8 ? money(Number(v)) : esc(v)}</td>`).join('')}</tr>`).join('')}</table>
+      <script>setTimeout(function(){print()},300)<\/script></body></html>`); w.document.close(); };
+  $('#g-new').onclick = () => { const m = modal(`<h2>New change order</h2><label>Job</label><select id="gn-job"><option value="">Choose the job</option>${D.jobs.filter(j => j.active).map(j => `<option value="${j.id}" ${f.job === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select>
+      <label>Title</label><input id="gn-title" maxlength="200" placeholder="e.g. MVD addition in hangar bays"><div class="small muted" id="gn-no"></div><div class="err" id="gn-err"></div>
+      <div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="gn-go">Create</button></div>`);
+    const no = () => { const j = $('#gn-job', m.el).value; $('#gn-no', m.el).textContent = j ? `This will be change order ${Math.max(0, ...D.gc.filter(c => c.job_id === j).map(c => c.co_no)) + 1} on this job.` : ''; }; $('#gn-job', m.el).onchange = no; no();
+    $('#gn-go', m.el).onclick = async () => { const r = await sb.rpc('gc_new', { p_job: $('#gn-job', m.el).value || null, p_title: $('#gn-title', m.el).value });
+      if (r.error) return $('#gn-err', m.el).textContent = errMsg(r.error); m.close(); await loadAll(); gcOpen(r.data); }; };
+}
+function gcOpen(id) {
+  const c = D.gc.find(x => x.id === id); if (!c) return;
+  const prev = D.gc.filter(x => x.job_id === c.job_id && x.id !== c.id && x.gc_name).sort((a, b) => b.co_no - a.co_no)[0];
+  const lines = gcLines(id).map(l => ({ ...l }));
+  A.gc = { c: { ...c, gc_name: c.gc_name || (prev ? prev.gc_name : ''), sent_to: c.sent_to || (prev && !c.gc_name ? prev.sent_to || '' : '') }, lines: lines.length ? lines : [gcBlank()] }; render();
+}
+function viewGcEdit() {
+  const E = A.gc, c = E.c, locked = !!c.exported_at || c.status === 'void', lists = codeLists(c.job_id), dis = locked ? 'disabled' : '';
+  const v = k => esc(c[k] == null ? '' : c[k]);
+  $('#view').innerHTML = `<div class="card">
+    <div class="row" style="align-items:center"><button type="button" class="sec sm" id="g-back">← All change orders</button><h1 style="margin:0">Job ${esc(job(c.job_id).code || '')} · Change order ${c.co_no}</h1>${gcPill(c)}<span class="grow"></span><button type="button" class="sec sm" id="g-pdf">Print / PDF</button></div>
+    <div class="small muted" style="margin:4px 0 0">${esc(jobLabel(c.job_id))}${c.exported_at ? ' · Sent to Foundation, so the prices are locked.' : ''}</div>
+    <label>Title</label><input id="g-title" maxlength="200" value="${v('title')}" ${dis}>
+    <div class="grid"><div><label>Date</label><input type="date" id="g-date" value="${v('co_date')}" ${dis}></div>
+      <div><label>Status</label><select id="g-status" ${c.exported_at ? 'disabled' : ''}>${Object.entries(GC_STATUS).map(([k, x]) => `<option value="${k}" ${c.status === k ? 'selected' : ''}>${x[0]}</option>`).join('')}</select></div>
+      <div><label>Reason for the change</label><input id="g-reason" list="dl-reasons" value="${v('reason')}" ${dis}><datalist id="dl-reasons">${GC_REASONS.map(r => `<option value="${r}">`).join('')}</datalist></div>
+      <div><label>Answer needed by</label><input type="date" id="g-due" value="${v('due_date')}" ${dis}></div></div>
+    <div class="grid"><div><label>General contractor</label><input id="g-gc" value="${v('gc_name')}" ${dis} placeholder="e.g. ACC Construction Co."></div>
+      <div><label>Sent to (name or email)</label><input id="g-to" value="${v('sent_to')}" ${dis}></div>
+      <div><label>GC's change order no (when they give one)</label><input id="g-ref" value="${v('gc_ref')}" ${dis}></div></div>
+    <label>Description of the change (prints on the request)</label><textarea id="g-desc" rows="3" ${dis}>${v('description')}</textarea>
+    <div class="grid"><div><label>Schedule impact (working days)</label><input id="g-days" class="num" inputmode="numeric" value="${v('sched_days')}" ${dis}></div>
+      <div style="grid-column:span 2"><label>Schedule impact notes (prints on the request)</label><textarea id="g-snote" rows="2" ${dis}>${v('sched_notes')}</textarea></div></div>
+    <h3>Scope of work and pricing</h3>
+    <datalist id="dl-codes">${lists.codes.map(([k, n]) => `<option value="${esc(k)}">${esc(n)}</option>`).join('')}</datalist><datalist id="dl-classes">${lists.classes.map(([k, n]) => `<option value="${esc(k)}">${esc(n)}</option>`).join('')}</datalist>
+    <div id="g-lines"></div>
+    <div class="grid" style="align-items:start"><div><label>Overhead % (added on top of the subtotal)</label><input id="g-oh" class="num" inputmode="decimal" style="max-width:120px" value="${v('overhead_pct')}" ${dis}>
+        <label>Office note (never printed)</label><textarea id="g-note" rows="2" ${dis}>${v('note')}</textarea></div>
+      <table class="totals" style="margin-left:auto"><tr><td>Price subtotal</td><td class="num" id="gt-price"></td></tr><tr><td id="gt-ohl">Overhead</td><td class="num" id="gt-oh"></td></tr><tr><td><b>Total price to the GC</b></td><td class="num"><b id="gt-total"></b></td></tr>
+        <tr><td class="muted" style="padding-top:10px">Our cost</td><td class="num muted" id="gt-cost" style="padding-top:10px"></td></tr><tr><td class="muted">Profit</td><td class="num muted" id="gt-profit"></td></tr><tr><td class="muted">Field labor hours</td><td class="num muted" id="gt-hours"></td></tr></table></div>
+    <div class="small muted">Our cost, profit, cost codes and the office note stay here. The printed request shows prices only.</div>
+    <div class="err" id="g-err"></div>
+    <div class="row" style="margin-top:8px">${locked ? '' : '<button type="button" id="g-save">Save</button>'}${c.status === 'estimate' && !locked ? '<button type="button" class="ok" id="g-send">Save and mark as sent to the GC</button>' : ''}<span class="grow"></span>${c.exported_at ? '' : '<button type="button" class="ghost" id="g-del">Delete</button>'}</div></div>
+    <div class="card" id="g-docs"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Documents</h2><input type="file" id="gd-file" multiple hidden><button type="button" id="gd-add">+ Attach files</button></div>
+      <p class="small muted" style="margin:4px 0 8px">Vendor quotes, RFIs, photos, the signed copy. Up to 25 MB each.</p>
+      ${D.gcf.filter(x => x.change_id === c.id).length ? `<table>${D.gcf.filter(x => x.change_id === c.id).map(x => `<tr><td><a href="#" data-gopen="${x.id}"><b>${esc(x.name)}</b></a></td><td class="small muted">${fileSize(x.size)}</td><td class="small muted">${esc(String(x.uploaded_by || '').split('@')[0])} ${mdy(x.uploaded_at)}</td><td class="num"><button type="button" class="ghost sm" data-grm="${x.id}">Remove</button></td></tr>`).join('')}</table>` : '<p class="muted">Nothing attached yet.</p>'}
+      <div class="err" id="gd-err"></div></div>`;
+  const err = t => { $('#g-err').textContent = t || ''; };
+  const read = () => { Object.assign(c, { title: $('#g-title').value, co_date: $('#g-date').value, status: $('#g-status').value, reason: $('#g-reason').value, due_date: $('#g-due').value, gc_name: $('#g-gc').value, sent_to: $('#g-to').value, gc_ref: $('#g-ref').value,
+    description: $('#g-desc').value, sched_days: $('#g-days').value, sched_notes: $('#g-snote').value, overhead_pct: $('#g-oh').value, note: $('#g-note').value }); };
+  const tot = () => { const t = gcTotals(E.lines, $('#g-oh').value); $('#gt-price').textContent = money(t.price); $('#gt-ohl').textContent = `Overhead (${num($('#g-oh').value)}%)`; $('#gt-oh').textContent = money(t.oh); $('#gt-total').textContent = money(t.total);
+    $('#gt-cost').textContent = money(t.cost); $('#gt-profit').textContent = `${money(t.profit)} (${t.pct}%)`; $('#gt-hours').textContent = t.hours || '—';
+    $$('#g-lines [data-i]').forEach(tr => { const l = E.lines[Number(tr.dataset.i)]; $('[data-price]', tr).textContent = money(r2(num(l.qty) * num(l.unit_cost) * (1 + num(l.markup_pct) / 100))); }); };
+  const draw = () => {
+    $('#g-lines').innerHTML = `<div class="tablewrap"><table class="lines"><tr><th style="width:26px">#</th><th>Description</th><th style="width:70px">Qty</th><th style="width:70px">Unit</th><th style="width:105px">Unit cost</th><th style="width:80px">Markup %</th><th style="width:70px" title="Field labor hours on this line">Hours</th><th style="width:95px">Cost code</th><th style="width:95px">Cost class</th><th class="num" style="width:110px">Price</th><th style="width:30px"></th></tr>
+      ${E.lines.map((l, i) => `<tr data-i="${i}"><td class="muted">${i + 1}</td><td><input data-f="description" value="${esc(l.description || '')}" ${dis}></td><td><input data-f="qty" class="num" inputmode="decimal" value="${esc(l.qty)}" ${dis}></td><td><input data-f="um" value="${esc(l.um || '')}" ${dis}></td>
+        <td><input data-f="unit_cost" class="num" inputmode="decimal" value="${esc(l.unit_cost)}" ${dis}></td><td><input data-f="markup_pct" class="num" inputmode="decimal" value="${esc(num(l.markup_pct) || '')}" ${dis}></td><td><input data-f="hours" class="num" inputmode="decimal" value="${esc(l.hours == null ? '' : l.hours)}" ${dis}></td>
+        <td><input data-f="cost_code" list="dl-codes" value="${esc(l.cost_code || '')}" ${dis}></td><td><input data-f="cost_class" list="dl-classes" value="${esc(l.cost_class || '')}" ${dis}></td><td class="num" data-price></td><td>${locked ? '' : `<button type="button" class="ghost sm" data-del title="Remove this line">✕</button>`}</td></tr>`).join('')}</table></div>${locked ? '' : '<button type="button" class="sec sm" id="g-addl" style="margin-top:6px">+ Add line</button>'}`;
+    $$('#g-lines [data-i]').forEach(tr => { const i = Number(tr.dataset.i); $$('[data-f]', tr).forEach(inp => inp.oninput = () => { E.lines[i][inp.dataset.f] = inp.value; tot(); });
+      if ($('[data-del]', tr)) $('[data-del]', tr).onclick = () => { E.lines.splice(i, 1); if (!E.lines.length) E.lines.push(gcBlank()); draw(); }; });
+    if ($('#g-addl')) $('#g-addl').onclick = () => { const p = E.lines[E.lines.length - 1] || {}; E.lines.push({ ...gcBlank(), um: p.um || 'Each', cost_code: p.cost_code || '', cost_class: p.cost_class || '' }); draw(); const ins = $$('#g-lines [data-f="description"]'); ins[ins.length - 1].focus(); };
+    tot();
+  };
+  draw(); $('#g-oh').oninput = tot;
+  $('#g-back').onclick = () => { A.gc = null; render(); };
+  const save = async sent => {
+    read(); err(); if (!c.title.trim()) return err('Give the change order a title.'); if (!c.co_date) return err('Enter the date.');
+    const lines = E.lines.filter(l => String(l.description || '').trim()).map(l => ({ description: String(l.description).trim(), qty: num(l.qty) || 1, um: String(l.um || '').trim(), unit_cost: num(l.unit_cost), markup_pct: num(l.markup_pct), hours: String(l.hours == null ? '' : l.hours).trim() === '' ? null : num(l.hours), cost_code: codeClean(l.cost_code), cost_class: codeClean(l.cost_class) }));
+    let status = sent ? 'pending' : c.status; const was = (D.gc.find(x => x.id === c.id) || {}).status;
+    if ((sent || status !== 'estimate') && status !== 'void' && !lines.length) return err('Add at least one priced line first.');
+    const row = { title: c.title.trim().slice(0, 200), co_date: c.co_date, status, reason: c.reason.trim() || null, due_date: c.due_date || null, gc_name: c.gc_name.trim() || null, sent_to: c.sent_to.trim() || null, gc_ref: c.gc_ref.trim() || null, description: c.description.trim() || null,
+      sched_days: String(c.sched_days).trim() === '' ? null : Math.round(num(c.sched_days)), sched_notes: c.sched_notes.trim() || null, overhead_pct: num(c.overhead_pct), note: c.note.trim() || null,
+      decided_on: status === 'approved' || status === 'rejected' ? (was === status && c.decided_on ? c.decided_on : today()) : null };
+    try { if (!c.exported_at) must(await sb.rpc('gc_save_lines', { p_change: c.id, p_lines: lines })); must(await sb.from('gc_changes').update(row).eq('id', c.id)); await loadAll(); toast(sent ? 'Saved and marked as sent' : 'Saved', 'ok'); gcOpen(c.id); } catch (e) { err(errMsg(e)); }
+  };
+  if ($('#g-save')) $('#g-save').onclick = () => save(false); if ($('#g-send')) $('#g-send').onclick = () => save(true);
+  if (locked && !c.exported_at) $('#g-status').onchange = async () => { try { must(await sb.from('gc_changes').update({ status: $('#g-status').value }).eq('id', c.id)); await loadAll(); gcOpen(c.id); } catch (e) { err(errMsg(e)); } };
+  if ($('#g-del')) $('#g-del').onclick = async () => { if (!await confirmBox('Delete change order', `Delete change order ${c.co_no} on job ${job(c.job_id).code} and its documents for good? If it went to the GC, mark it Void instead so the number stays in the log.`, 'Delete', true)) return;
+    try { const paths = D.gcf.filter(x => x.change_id === c.id).map(x => x.path); if (paths.length) await sb.storage.from(BUCKET).remove(paths); must(await sb.from('gc_changes').delete().eq('id', c.id)); A.gc = null; await refresh(); toast('Deleted', 'ok'); } catch (e) { err(errMsg(e)); } };
+  $('#g-pdf').onclick = () => { if (!locked) read(); gcPrint(c, E.lines.filter(l => String(l.description || '').trim())); };
+  const derr = t => { $('#gd-err').textContent = t || ''; };
+  $('#gd-add').onclick = () => $('#gd-file').click();
+  $('#gd-file').onchange = async ev => { const files = [...ev.target.files]; ev.target.value = ''; if (!files.length) return; derr(); const big = files.find(x => x.size > MAX_FILE); if (big) return derr(`"${big.name}" is over 25 MB.`);
+    if (!locked) read(); $('#gd-add').disabled = true;
+    try { for (const fl of files) { const safe = fl.name.replace(/[^\w.\- ]+/g, '_').slice(-120), path = `gc/${c.id}/${(crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random().toString(36).slice(2))}-${safe}`;
+        const up = await sb.storage.from(BUCKET).upload(path, fl, { contentType: fl.type || 'application/octet-stream', upsert: false }); if (up.error) throw up.error;
+        const ins = await sb.from('gc_change_files').insert({ change_id: c.id, name: fl.name.slice(0, 200), path, size: fl.size, mime: fl.type || null }); if (ins.error) { await sb.storage.from(BUCKET).remove([path]); throw ins.error; } }
+      const r = await sb.from('gc_change_files').select('*').order('uploaded_at'); if (!r.error) D.gcf = r.data; toast(`${files.length} file${files.length === 1 ? '' : 's'} attached`, 'ok'); render();
+    } catch (x) { $('#gd-add').disabled = false; derr(/bucket/i.test(errMsg(x)) ? 'Document storage is not set up yet. Run the database update again.' : errMsg(x)); } };
+  $$('[data-gopen]').forEach(a => a.onclick = async ev => { ev.preventDefault(); const x = D.gcf.find(y => y.id === a.dataset.gopen), w = window.open('', '_blank'), r = await sb.storage.from(BUCKET).createSignedUrl(x.path, 300);
+    if (r.error) { if (w) w.close(); return derr(errMsg(r.error)); } if (w) w.location = r.data.signedUrl; else location.href = r.data.signedUrl; });
+  $$('[data-grm]').forEach(b => b.onclick = async () => { const x = D.gcf.find(y => y.id === b.dataset.grm); if (!await confirmBox('Remove document', `Remove "${x.name}"? The file is deleted for good.`, 'Remove', true)) return;
+    if (!locked) read(); const r = await sb.storage.from(BUCKET).remove([x.path]); if (r.error) return derr(errMsg(r.error)); const d = await sb.from('gc_change_files').delete().eq('id', x.id); if (d.error) return derr(errMsg(d.error)); D.gcf = D.gcf.filter(y => y.id !== x.id); render(); });
+}
+// The request that goes to the GC: prices only. Cost, markup, cost codes and the office note are left off.
+async function gcPrint(c, lines) {
+  const s = S(), t = gcTotals(lines, c.overhead_pct), nl = x => esc(x || '').replace(/\n/g, '<br>');
+  const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000);
+  const logo = s.printLogo ? await logoData() : '';
+  w.document.write(`<!DOCTYPE html><html><head><title>Change order ${c.co_no} - Job ${esc(job(c.job_id).code || '')}</title><style>
+    body{font-family:Arial,Helvetica,sans-serif;font-size:12.5px;color:#000;margin:28px}h1{font-size:22px;margin:0;color:#1A4780}table{border-collapse:collapse;width:100%}
+    .top td{vertical-align:top;border:0;padding:0}.box{border:1px solid #999;padding:8px 10px;min-height:70px}.lbl{font-size:10px;text-transform:uppercase;color:#555;letter-spacing:.04em;margin-bottom:3px}
+    .items th{background:#1A4780;color:#fff;text-align:left;padding:5px 6px;font-size:11px}.items td{border-bottom:1px solid #ccc;padding:5px 6px;vertical-align:top}.r{text-align:right}
+    .tot td{padding:3px 6px;border:0}.sig{margin-top:40px}@media print{body{margin:10mm}}</style></head><body>
+    <table class="top"><tr><td style="width:55%">${logo ? `<img src="${logo}" alt="" style="height:64px;display:block;margin-bottom:6px">` : ''}<div style="${logo ? 'font-weight:bold' : 'font-size:18px;font-weight:bold;color:#1A4780'}">${nl(s.company.split('\n')[0])}</div><div>${nl(s.company.split('\n').slice(1).join('\n'))}</div></td>
+      <td class="r"><h1>CHANGE ORDER REQUEST</h1><div style="font-size:16px;margin-top:4px"><b>No. ${c.co_no}</b></div><div>Date: ${mdy(c.co_date)}</div>${c.gc_ref ? `<div>Contractor's no.: ${esc(c.gc_ref)}</div>` : ''}${c.due_date ? `<div>Answer needed by: ${mdy(c.due_date)}</div>` : ''}
+        ${c.status === 'void' ? '<div style="color:#b91c1c;font-weight:bold;font-size:20px">VOID</div>' : c.status === 'estimate' ? '<div style="color:#b45309;font-weight:bold">ESTIMATE</div>' : ''}</td></tr></table>
+    <table class="top" style="margin-top:14px"><tr><td style="width:49%"><div class="box"><div class="lbl">To</div><b>${esc(c.gc_name || '')}</b>${c.sent_to ? '<br>Attn: ' + esc(c.sent_to) : ''}</div></td><td style="width:2%"></td>
+      <td style="width:49%"><div class="box"><div class="lbl">Project</div><b>${esc(job(c.job_id).name || '')}</b><br>Our job no. ${esc(job(c.job_id).code || '')}${c.reason ? '<br>Reason: ' + esc(c.reason) : ''}</div></td></tr></table>
+    <p style="font-size:14px"><b>${esc(c.title || '')}</b></p>${c.description ? `<p>${nl(c.description)}</p>` : ''}
+    <table class="items"><tr><th style="width:30px">#</th><th>Description</th><th class="r" style="width:60px">Qty</th><th style="width:55px">Unit</th><th class="r" style="width:95px">Unit price</th><th class="r" style="width:105px">Amount</th></tr>
+      ${lines.map((l, i) => { const up = r2(num(l.unit_cost) * (1 + num(l.markup_pct) / 100)); return `<tr><td>${i + 1}</td><td>${esc(l.description)}</td><td class="r">${num(l.qty)}</td><td>${esc(l.um || '')}</td><td class="r">${money(up)}</td><td class="r">${money(r2(num(l.qty) * num(l.unit_cost) * (1 + num(l.markup_pct) / 100)))}</td></tr>`; }).join('')}</table>
+    <table class="tot" style="width:320px;margin-left:auto;margin-top:8px"><tr><td>Subtotal</td><td class="r">${money(t.price)}</td></tr>${t.oh ? `<tr><td>Overhead (${num(c.overhead_pct)}%)</td><td class="r">${money(t.oh)}</td></tr>` : ''}<tr><td><b>Total ${t.total < 0 ? 'credit' : 'add'} to contract</b></td><td class="r"><b>${money(t.total)}</b></td></tr></table>
+    ${num(c.sched_days) || c.sched_notes ? `<p><b>Schedule impact:</b> ${num(c.sched_days) ? num(c.sched_days) + ' working day' + (num(c.sched_days) === 1 ? '' : 's') : ''}${c.sched_notes ? '<br>' + nl(c.sched_notes) : ''}</p>` : ''}
+    <p style="font-size:11.5px;color:#333">Work covered by this request will proceed on written approval. Please sign and return one copy.</p>
+    <table class="top sig"><tr><td style="width:48%">Submitted by: ______________________________<br><span style="font-size:11px">${nl(s.company.split('\n')[0])}</span><br><br>Date: ____________</td><td style="width:4%"></td>
+      <td style="width:48%">Approved by: ______________________________<br><span style="font-size:11px">${esc(c.gc_name || 'General contractor')}</span><br><br>Date: ____________</td></tr></table>
+    <script>setTimeout(function(){print()},350)<\/script></body></html>`);
+  w.document.close();
+}
+
 /* ---------- sign-in ---------- */
 async function start() {
   const { data: { session } } = await sb.auth.getSession();
@@ -1013,9 +1170,10 @@ async function start() {
     try { if (!localStorage.getItem('fc.cfg')) localStorage.setItem('fc.cfg', JSON.stringify({ url: SUPABASE_URL, key: SUPABASE_KEY })); } catch (e) { }
     const v = await sb.rpc('fc_schema_version');
     if (v.error || v.data < NEED_DB) { $('#out').hidden = false; return err('One more step: open the time clock admin, click "Copy database script" on the yellow bar, and run it in Supabase. Then reload this page.'); }
+    D.dbv = v.data;
     await loadAll();
   } catch (e) { $('#out').hidden = false; return err(errMsg(e)); }
-  if (/^#(tickets|vendors|export|settings)$/.test(location.hash) && !start.linked) { A.tab = location.hash.slice(1); start.linked = true; }
+  if (/^#(tickets|gc|vendors|export|settings)$/.test(location.hash) && !start.linked) { A.tab = location.hash.slice(1); start.linked = true; }
   $('#signin').hidden = true; $('#app').hidden = false; $('#out').hidden = false; $('#nav').hidden = false; $('#who').textContent = session.user.email; render();
 }
 $('#si').onsubmit = async e => {
