@@ -572,7 +572,7 @@ create policy fc_mobile_insert on public.punches for insert to authenticated
 create table if not exists public.leave_requests (
   id             uuid primary key default gen_random_uuid(),
   employee_id    uuid not null references public.employees(id) on delete cascade,
-  kind           text not null check (kind in ('sick','vacation','personal','other')),
+  kind           text not null check (kind in ('sick','vacation','personal','other','holiday')),
   start_date     date not null,
   end_date       date not null,
   hours_per_day  numeric(4,2) not null default 8 check (hours_per_day > 0 and hours_per_day <= 24),
@@ -2692,8 +2692,12 @@ end $$;
 revoke all on function public.rfi_new(uuid, text) from public, anon;
 grant execute on function public.rfi_new(uuid, text) to authenticated;
 
+-- Holiday is a kind of time off the office adds (employees cannot ask for it themselves).
+alter table public.leave_requests drop constraint if exists leave_requests_kind_check;
+alter table public.leave_requests add constraint leave_requests_kind_check check (kind in ('sick','vacation','personal','other','holiday'));
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 31 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 32 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -2702,13 +2706,13 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.46';
+const APP_VERSION = '2.47';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
   company: '', otWeekly: 40, otMultiplier: 1.5, weekStart: 1, matchThreshold: 0.5,
   blinkCheck: false, requireFace: true, newHireCode: '', savePhotos: true, photoDays: 60, gps: false, requireLocation: false, autoLunch: true, autoLunchAfterHours: 6, autoLunchMinutes: 30, cooldownSec: 60, missedOutHours: 16,
-  otWarn: 32, fdnReg: 'REG', fdnOt: 'OT', fdnCC: '1', fdnSick: 'SICK', fdnVac: 'VAC'
+  otWarn: 32, fdnReg: 'REG', fdnOt: 'OT', fdnCC: '1', fdnSick: 'SICK', fdnVac: 'VAC', fdnHol: 'HOL'
 };
 
 /* ---------- small helpers ---------- */
@@ -4332,8 +4336,8 @@ async function mobilePunch(emp, kind) {
 }
 
 /* ===================== time-off requests ===================== */
-const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 31;
+const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday' };   // holiday is added by the office only
+const SCHEMA_VERSION = 32;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -4347,7 +4351,7 @@ function leaveStatusHTML(list) {
 function leaveFormHTML(emp) {
   const today = ymd(new Date());
   return `${modalHead('Request time off · ' + emp.name)}
-    <label>Type</label><select id="lv-k">${Object.entries(LEAVE_KIND).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select>
+    <label>Type</label><select id="lv-k">${Object.entries(LEAVE_KIND).filter(([k]) => k !== 'holiday').map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select>
     <div class="row"><div class="grow"><label>First day</label><input type="date" id="lv-s" value="${today}"></div><div class="grow"><label>Last day</label><input type="date" id="lv-e" value="${today}"></div>
       <div><label>Hours per day</label><input type="number" id="lv-h" min="1" max="24" step="0.5" value="8" style="width:100px"></div></div>
     <label>Reason (optional)</label><input id="lv-n" maxlength="300">
@@ -4397,6 +4401,7 @@ async function tabLeave() {
       const emp = empById($('#lv-emp', m.el).value);
       $('#lv-f', m.el).innerHTML = leaveFormHTML(emp).replace(/^[\s\S]*?<\/div>/, '').replace('Send request', 'Add as approved');
       $$('[data-close]', m.el).forEach(b => b.onclick = () => m.close());
+      if (S.dbv >= 32) $('#lv-k', m.el).insertAdjacentHTML('beforeend', '<option value="holiday">Holiday</option>');   // office only
       wireLeaveForm(m, emp, db(), { status: 'approved', decided_at: new Date().toISOString(), decision_note: 'Added by office' }).then(tabLeave);
     };
     $('#lv-emp', m.el).onchange = draw; draw();
@@ -4499,7 +4504,7 @@ async function checkSchema() {
 }
 
 /* ===================== weekly time review (shared by the app and mytime.html) ===================== */
-const WK_LEAVE = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Time off' };
+const WK_LEAVE = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Time off', holiday: 'Holiday' };
 const WK_DEFAULTS = { otWeekly: 40, weekStart: 1, missedOutHours: 16, autoLunch: true, autoLunchAfterHours: 6, autoLunchMinutes: 30 };
 
 // The week employees should review: on the last day of the pay week it's the current week, otherwise last week.
@@ -4772,10 +4777,10 @@ async function deletedPunches() {
     : '<p class="muted">No deleted punches yet.</p>';
 }
 // One line per employee, day, job, cost code and earn code, ready for Foundation's Enter Timecards → Import.
-// Approved sick time and vacation go in the Foundation file too, on the job the person has been clocking in at:
+// Approved sick time, vacation and holiday pay go in the Foundation file too, on the job the person has been clocking in at:
 // the job they worked most in these dates, or the last job they clocked in at if they were out the whole time.
 async function fdnSickLines(ts, st) {
-  const out = [], codes = { sick: st.fdnSick == null ? 'SICK' : String(st.fdnSick).trim(), vacation: st.fdnVac == null ? 'VAC' : String(st.fdnVac).trim() }, kinds = Object.keys(codes).filter(k => codes[k]); if (!kinds.length) return out;
+  const out = [], codes = { sick: st.fdnSick == null ? 'SICK' : String(st.fdnSick).trim(), vacation: st.fdnVac == null ? 'VAC' : String(st.fdnVac).trim(), holiday: st.fdnHol == null ? 'HOL' : String(st.fdnHol).trim() }, kinds = Object.keys(codes).filter(k => codes[k]); if (!kinds.length) return out;
   const r = await db().from('leave_requests').select('employee_id,kind,start_date,end_date,hours_per_day').eq('status', 'approved').in('kind', kinds).lte('start_date', A.to).gte('end_date', A.from);
   if (r.error) throw r.error;
   const lastJob = {};
@@ -6066,6 +6071,7 @@ function tabSettings() {
       <div class="grow"><label>Foundation earn code: overtime</label><input id="s-fo" value="${esc(st.fdnOt)}" maxlength="10"></div>
       <div class="grow"><label>Foundation earn code: sick</label><input id="s-fs" value="${esc(st.fdnSick == null ? 'SICK' : st.fdnSick)}" maxlength="10" title="Leave empty to keep sick time out of the Foundation file"></div>
       <div class="grow"><label>Foundation earn code: vacation</label><input id="s-fv" value="${esc(st.fdnVac == null ? 'VAC' : st.fdnVac)}" maxlength="10" title="Leave empty to keep vacation out of the Foundation file"></div>
+      <div class="grow"><label>Foundation earn code: holiday</label><input id="s-fh" value="${esc(st.fdnHol == null ? 'HOL' : st.fdnHol)}" maxlength="10" title="Leave empty to keep holiday pay out of the Foundation file"></div>
       <div class="grow"><label>Foundation cost code (when the punch has none)</label><input id="s-fcc" value="${esc(st.fdnCC)}" maxlength="20" placeholder="1 = General Costs"></div></div>
     <label class="chk" style="margin-top:12px"><input type="checkbox" id="s-lunch" ${st.autoLunch ? 'checked' : ''}> Automatic lunch: deduct <input id="s-lunchm" type="number" min="5" step="5" value="${st.autoLunchMinutes}" style="width:70px;margin:0 6px"> minutes on days worked over <input id="s-lunchh" type="number" min="1" step="0.5" value="${st.autoLunchAfterHours}" style="width:70px;margin:0 6px"> hours (breaks they clock count toward it)</label>
     <h3>Clock-in rules</h3>
@@ -6116,7 +6122,7 @@ function tabSettings() {
   };
   $('#s-save').onclick = async () => {
     const n = (id, min) => { const v = Number($(id).value); return isFinite(v) && v >= min ? v : null; };
-    const data = { company: $('#s-company').value.trim(), otWeekly: n('#s-ot', 0), weekStart: Number($('#s-ws').value), matchThreshold: Number($('#s-thr').value), cooldownSec: n('#s-cd', 0), missedOutHours: n('#s-mo', 4), blinkCheck: $('#s-blink').checked, consentText: $('#s-consent').value.trim(), requireLocation: $('#s-reqloc').checked, requireFace: $('#s-reqface').checked, newHireCode: $('#s-nhc').value.trim(), autoLunch: $('#s-lunch').checked, autoLunchMinutes: n('#s-lunchm', 0), autoLunchAfterHours: n('#s-lunchh', 0), savePhotos: $('#s-photo').checked, photoDays: n('#s-pd', 1), gps: $('#s-gps').checked, otWarn: n('#s-otw', 0), fdnReg: $('#s-fr').value.trim() || 'REG', fdnOt: $('#s-fo').value.trim() || 'OT', fdnSick: $('#s-fs').value.trim(), fdnVac: $('#s-fv').value.trim(), fdnCC: $('#s-fcc').value.trim() };
+    const data = { company: $('#s-company').value.trim(), otWeekly: n('#s-ot', 0), weekStart: Number($('#s-ws').value), matchThreshold: Number($('#s-thr').value), cooldownSec: n('#s-cd', 0), missedOutHours: n('#s-mo', 4), blinkCheck: $('#s-blink').checked, consentText: $('#s-consent').value.trim(), requireLocation: $('#s-reqloc').checked, requireFace: $('#s-reqface').checked, newHireCode: $('#s-nhc').value.trim(), autoLunch: $('#s-lunch').checked, autoLunchMinutes: n('#s-lunchm', 0), autoLunchAfterHours: n('#s-lunchh', 0), savePhotos: $('#s-photo').checked, photoDays: n('#s-pd', 1), gps: $('#s-gps').checked, otWarn: n('#s-otw', 0), fdnReg: $('#s-fr').value.trim() || 'REG', fdnOt: $('#s-fo').value.trim() || 'OT', fdnSick: $('#s-fs').value.trim(), fdnVac: $('#s-fv').value.trim(), fdnHol: $('#s-fh').value.trim(), fdnCC: $('#s-fcc').value.trim() };
     if (Object.values(data).some(v => v === null)) return $('#s-err').textContent = 'Check the numbers: one of them is not valid.';
     if (S.data.settings && S.data.settings.att) data.att = S.data.settings.att;   // site hours are set on the Attendance tab
     const { error } = await db().from('settings').update({ data }).eq('id', 1);

@@ -464,7 +464,7 @@ create policy fc_mobile_insert on public.punches for insert to authenticated
 create table if not exists public.leave_requests (
   id             uuid primary key default gen_random_uuid(),
   employee_id    uuid not null references public.employees(id) on delete cascade,
-  kind           text not null check (kind in ('sick','vacation','personal','other')),
+  kind           text not null check (kind in ('sick','vacation','personal','other','holiday')),
   start_date     date not null,
   end_date       date not null,
   hours_per_day  numeric(4,2) not null default 8 check (hours_per_day > 0 and hours_per_day <= 24),
@@ -2584,8 +2584,12 @@ end $$;
 revoke all on function public.rfi_new(uuid, text) from public, anon;
 grant execute on function public.rfi_new(uuid, text) to authenticated;
 
+-- Holiday is a kind of time off the office adds (employees cannot ask for it themselves).
+alter table public.leave_requests drop constraint if exists leave_requests_kind_check;
+alter table public.leave_requests add constraint leave_requests_kind_check check (kind in ('sick','vacation','personal','other','holiday'));
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 31 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 32 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

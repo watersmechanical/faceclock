@@ -154,7 +154,7 @@ function computeTimesheet(punches, employees, st, fromDate, toDate, nowMs = Date
 }
 
 /* ===================== weekly time review (shared by the app and mytime.html) ===================== */
-const WK_LEAVE = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Time off' };
+const WK_LEAVE = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Time off', holiday: 'Holiday' };
 const WK_DEFAULTS = { otWeekly: 40, weekStart: 1, missedOutHours: 16, autoLunch: true, autoLunchAfterHours: 6, autoLunchMinutes: 30 };
 
 // The week employees should review: on the last day of the pay week it's the current week, otherwise last week.
