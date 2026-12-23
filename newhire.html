@@ -38,7 +38,7 @@
         <div><label for="last">Last name</label><input id="last" autocomplete="family-name" required></div>
       </div>
       <label for="phone">Cell phone</label><input id="phone" type="tel" inputmode="tel" autocomplete="tel" required>
-      <label for="email">Email (optional)</label><input id="email" type="email" autocomplete="email">
+      <label for="email">Email</label><input id="email" type="email" inputmode="email" autocomplete="email" autocapitalize="none" maxlength="80" required>
       <label for="ssn">Last 4 of your SSN</label><input id="ssn" type="password" inputmode="numeric" maxlength="4" required>
       <p class="muted small" style="margin:4px 0 0">You'll use these 4 digits with your PIN to sign in to our employee pages. They're stored scrambled, and nobody can read them back.</p>
       <div class="err" id="err"></div>
@@ -71,8 +71,10 @@ $('f').addEventListener('submit', async ev => {
   try {
     const first = $('first').value.trim(), last = $('last').value.trim(), ssn = $('ssn').value.trim();
     if (!first || !last) throw new Error('Enter your first and last name.');
+    const email = $('email').value.trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) throw new Error('Enter your email address, like name@example.com.');
     if (!/^\d{4}$/.test(ssn)) throw new Error('Enter the last 4 digits of your SSN.');
-    const r = await rpc('web_new_hire', { p_code: $('code').value, p_name: first + ' ' + last, p_phone: $('phone').value, p_email: $('email').value, p_ssn4: ssn });
+    const r = await rpc('web_new_hire', { p_code: $('code').value, p_name: first + ' ' + last, p_phone: $('phone').value, p_email: email, p_ssn4: ssn });
     $('hi').textContent = `You're signed up, ${first}!`; $('pin').textContent = r.pin;
     $('formcard').hidden = true; $('done').hidden = false; window.scrollTo(0, 0);
   } catch (e) { $('err').textContent = e.message; } finally { $('go').disabled = false; }
