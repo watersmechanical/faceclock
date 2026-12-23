@@ -1030,7 +1030,7 @@ function viewGc() {
   $('#view').innerHTML = `<div class="card"><div class="row">
       <div><label>Job</label><select id="g-job"><option value="">All jobs</option>${D.jobs.filter(j => j.active || jobsWith.includes(j.id)).map(j => `<option value="${j.id}" ${f.job === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select></div>
       <div><label>Status</label><select id="g-st"><option value="">All</option>${Object.entries(GC_STATUS).map(([k, v]) => `<option value="${k}" ${f.status === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select></div>
-      <span class="grow"></span><button type="button" class="sec" id="g-csv">Download log (CSV)</button><button type="button" class="sec" id="g-print">Print log</button><button type="button" id="g-new">+ New change order</button></div></div>
+      <span class="grow"></span><input type="file" id="g-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="g-imp" title="Brings in change orders from a file, keeping their numbers">Import…</button><button type="button" class="sec" id="g-csv">Download log (CSV)</button><button type="button" class="sec" id="g-print">Print log</button><button type="button" id="g-new">+ New change order</button></div></div>
     <div class="card"><div class="row" style="gap:24px;margin-bottom:8px"><div><div class="small muted">Approved</div><b>${money(sumBy('approved'))}</b></div><div><div class="small muted">Pending</div><b>${money(sumBy('pending'))}</b></div><div><div class="small muted">Estimates</div><b>${money(sumBy('estimate'))}</b></div><div><div class="small muted">Rejected</div><b>${money(sumBy('rejected'))}</b></div></div>
       ${rows.length ? `<div class="tablewrap"><table><tr><th>Job</th><th>CO no</th><th>Title</th><th>Date</th><th>GC's no</th><th class="num">Days</th><th class="num">Total price</th><th>Status</th></tr>
         ${rows.map(c => `<tr class="click" data-gc="${c.id}"><td>${esc(jobLabel(c.job_id))}</td><td><b>${c.co_no}</b></td><td>${esc(c.title)}${D.gcf.some(x => x.change_id === c.id) ? ' <span title="Has documents">📎</span>' : ''}</td><td>${mdy(c.co_date)}</td><td>${esc(c.gc_ref || '')}</td><td class="num">${c.sched_days || ''}</td><td class="num"><b>${money(gcTotal(c))}</b></td><td>${gcPill(c)}</td></tr>`).join('')}</table></div>`
@@ -1040,6 +1040,8 @@ function viewGc() {
   const logRows = () => [['Job', 'CO no', 'Title', 'Date', 'Status', "GC's no", 'Reason', 'Schedule days', 'Price subtotal', 'Overhead', 'Total price', 'Our cost', 'Profit']].concat(rows.map(c => { const t = gcTotals(gcLines(c.id), c.overhead_pct);
     return [jobLabel(c.job_id), c.co_no, c.title, mdy(c.co_date), GC_STATUS[c.status][0], c.gc_ref || '', c.reason || '', c.sched_days || '', t.price.toFixed(2), t.oh.toFixed(2), t.total.toFixed(2), t.cost.toFixed(2), t.profit.toFixed(2)]; }));
   $('#g-csv').onclick = () => download(`change-order-log-${today()}.csv`, csvText(logRows()));
+  $('#g-imp').onclick = () => { $('#g-imp-file').value = ''; $('#g-imp-file').click(); };
+  $('#g-imp-file').onchange = async ev => { const fl = ev.target.files[0]; if (!fl) return; let list; try { list = JSON.parse(await fl.text()); if (!Array.isArray(list)) throw 0; } catch (e) { return toast('That file is not a change order import file.', 'bad', 5000); } gcImport(list); };
   $('#g-print').onclick = () => { const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000); const lr = logRows();
     w.document.write(`<!DOCTYPE html><html><head><title>Change order log</title><style>body{font-family:Arial,Helvetica,sans-serif;font-size:12px;margin:24px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #ccc;padding:5px 6px;text-align:left}th{background:#1A4780;color:#fff}.r{text-align:right}</style></head><body>
       <h2 style="color:#1A4780;margin:0 0 4px">Change order log</h2><div>${esc(S().company.split('\n')[0])} · ${f.job ? 'Job ' + esc(jobLabel(f.job)) : 'All jobs'}${f.status ? ' · ' + GC_STATUS[f.status][0] : ''} · ${mdy(today())}</div>
@@ -1051,6 +1053,27 @@ function viewGc() {
     const no = () => { const j = $('#gn-job', m.el).value; $('#gn-no', m.el).textContent = j ? `This will be change order ${Math.max(0, ...D.gc.filter(c => c.job_id === j).map(c => c.co_no)) + 1} on this job.` : ''; }; $('#gn-job', m.el).onchange = no; no();
     $('#gn-go', m.el).onclick = async () => { const r = await sb.rpc('gc_new', { p_job: $('#gn-job', m.el).value || null, p_title: $('#gn-title', m.el).value });
       if (r.error) return $('#gn-err', m.el).textContent = errMsg(r.error); m.close(); await loadAll(); gcOpen(r.data); }; };
+}
+// Brings in change orders that already exist somewhere else (Project HQ), keeping their numbers so new ones carry on from the last.
+function gcImport(list) {
+  const byCode = c => D.jobs.find(j => String(j.code).trim().toLowerCase() === String(c == null ? '' : c).trim().toLowerCase());
+  const rows = list.map(x => { const j = byCode(x.job), no = Math.round(Number(x.co_no)); const st = GC_STATUS[x.status] ? x.status : 'estimate';
+    const why = !j ? `job ${x.job} is not in the time clock's job list` : !(no > 0) ? 'no change order number' : !String(x.title || '').trim() ? 'no title' : D.gc.some(c => c.job_id === j.id && c.co_no === no) ? 'already here' : '';
+    return { x, j, no, st, why, total: gcTotals(Array.isArray(x.lines) ? x.lines : [], x.overhead_pct == null ? 0 : x.overhead_pct).total }; });
+  const ok = rows.filter(r => !r.why), skip = rows.filter(r => r.why);
+  const m = modal(`<h2>Import change orders</h2><p><b>${ok.length}</b> to bring in${skip.length ? `, <b>${skip.length}</b> skipped` : ''}. Numbers are kept, so the next new one on each job carries on from the highest.</p>
+    <div class="tablewrap" style="max-height:340px;overflow:auto"><table><tr><th>Job</th><th>CO</th><th>Title</th><th>Status</th><th class="num">Total</th><th></th></tr>${rows.map(r => `<tr${r.why ? ' class="muted"' : ''}><td>${esc(r.j ? r.j.code : r.x.job)}</td><td>${r.no || ''}</td><td>${esc(String(r.x.title || '').slice(0, 60))}</td><td>${GC_STATUS[r.st][0]}</td><td class="num">${money(r.total)}</td><td class="small">${r.why ? 'Skipped: ' + esc(r.why) : ''}</td></tr>`).join('')}</table></div>
+    <div class="err" id="gi-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button>${ok.length ? `<button type="button" id="gi-go">Import ${ok.length}</button>` : ''}</div>`);
+  if (!ok.length) return;
+  $('#gi-go', m.el).onclick = async () => { const btn = $('#gi-go', m.el); btn.disabled = true; let done = 0; const str = (v, n) => { const t = String(v == null ? '' : v).trim(); return t ? t.slice(0, n) : null; }, dt = v => /^\d{4}-\d\d-\d\d$/.test(String(v || '')) ? v : null;
+    try { for (const r of ok) { btn.textContent = `Importing ${done + 1} of ${ok.length}…`; const x = r.x;
+        const id = must(await sb.from('gc_changes').insert({ job_id: r.j.id, co_no: r.no, title: str(x.title, 200), status: r.st, reason: str(x.reason, 100), co_date: dt(x.co_date) || today(), due_date: dt(x.due_date), gc_name: str(x.gc_name, 200), sent_to: str(x.sent_to, 200), gc_ref: str(x.gc_ref, 60),
+          description: str(x.description, 4000), note: str(x.note, 2000), sched_days: x.sched_days == null || x.sched_days === '' ? null : Math.round(num(x.sched_days)), sched_notes: str(x.sched_notes, 4000), overhead_pct: num(x.overhead_pct), decided_on: r.st === 'approved' || r.st === 'rejected' ? dt(x.decided_on) || dt(x.co_date) : null }).select('id').single()).id;
+        const lines = (Array.isArray(x.lines) ? x.lines : []).filter(l => String(l.description || '').trim()).map(l => ({ description: String(l.description).trim(), qty: l.qty == null ? 1 : num(l.qty), um: String(l.um || ''), unit_cost: num(l.unit_cost), markup_pct: num(l.markup_pct), hours: l.hours == null || l.hours === '' ? null : num(l.hours), cost_code: codeClean(l.cost_code), cost_class: codeClean(l.cost_class) }));
+        if (lines.length) must(await sb.rpc('gc_save_lines', { p_change: id, p_lines: lines })); done++; }
+      m.close(); await refresh(); toast(`${done} change order${done === 1 ? '' : 's'} imported`, 'ok', 5000);
+    } catch (e) { $('#gi-err', m.el).textContent = `Stopped after ${done}: ${errMsg(e)}`; btn.disabled = false; btn.textContent = 'Try the rest again'; await loadAll(); }
+  };
 }
 function gcOpen(id) {
   const c = D.gc.find(x => x.id === id); if (!c) return;

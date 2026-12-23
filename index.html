@@ -2597,7 +2597,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.40';
+const APP_VERSION = '2.41';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -3592,20 +3592,110 @@ async function trucksWeek(out, force) {
   } catch (x) { out.innerHTML = `<span class="err">${esc(errMsg(x))}</span>`; }
   $('#tw-go').disabled = $('#tw-again').disabled = false;
 }
+// Weekly report for each person with a truck: the timesheet next to when GPS had the truck at the job, with notes on what differs.
+const hm = d => { d = new Date(d); return String(d.getHours()).padStart(2, '0') + String(d.getMinutes()).padStart(2, '0'); };
+function vzDayReport(day, next, ps, segs, sites, carry, st) {
+  const shifts = buildShifts(ps, Date.now()); applyAutoLunch(shifts, st);
+  const sheet = shifts.filter(s => s.in).map(s => ({ a: new Date(s.in), b: s.out ? new Date(s.out) : null })), paid = shifts.reduce((a, s) => a + s.workMin, 0) / 60, lunch = shifts.reduce((a, s) => a + (s.lunchMin || 0), 0);
+  const x = vzSiteStops(segs, sites, day, next, ps, carry), stops = x.stops, notes = [], mins = (a, b) => Math.round((a - b) / 60000);
+  // Short trips away stay inside one range and are described in the notes; a longer one splits the range
+  const gps = []; for (const s of stops) { const g = gps[gps.length - 1]; if (g && mins(s.start, g.b) < 45) g.b = s.end; else gps.push({ a: s.start, b: s.end, site: s.site }); }
+  const atJob = stops.reduce((a, s) => a + s.hours, 0);
+  if (!sheet.length && !segs.length) return { sheet, gps, paid, atJob, notes, last: x.last, empty: true };
+  if (!sheet.length) notes.push('No punches this day, but the truck was driven.');
+  else if (!segs.length && !stops.length) notes.push('The truck did not move this day.');
+  else if (!stops.length) notes.push('The truck was not at a job site this day. They may have ridden with someone else.');
+  else {
+    const closed = sheet.filter(s => s.b);
+    if (closed.length === gps.length && closed.every((s, i) => Math.abs(mins(s.a, gps[i].a)) <= 2 && Math.abs(mins(s.b, gps[i].b)) <= 2)) notes.push('Exact match.');
+    else {
+      const d1 = mins(gps[0].a, sheet[0].a), last = closed[closed.length - 1], d2 = last ? mins(last.b, gps[gps.length - 1].b) : 0;
+      if (Math.abs(d1) <= 2 && Math.abs(d2) <= 2) notes.push('Start and end match.');
+      if (d1 > 2) notes.push(`Clocked in ${d1} min before the truck reached the job (${hm(gps[0].a)}).`); else if (d1 < -2) notes.push(`Clocked in ${-d1} min after the truck reached the job (${hm(gps[0].a)}).`);
+      if (d2 > 2) notes.push(`Clocked out ${d2} min after the truck left the job (${hm(gps[gps.length - 1].b)}).`); else if (d2 < -2) notes.push(`Clocked out ${-d2} min before the truck left the job (${hm(gps[gps.length - 1].b)}).`);
+    }
+    for (const s of stops) if (s.note) notes.push(s.note === 'already at the site' ? 'The truck was already at the job in the morning, so the clock-in is used as the start.' : s.note === 'parked at the site all day' ? 'The truck stayed parked at the job all day.' : 'The truck was still at the job at clock-out.');
+    // Every time the truck left the job and came back
+    for (let i = 0; i + 1 < stops.length; i++) { const a = stops[i].end, b = stops[i + 1].start, n = mins(b, a); if (n < 5) continue;
+      const trip = segs.filter(g => g.start >= new Date(a.getTime() - 60000) && g.end && g.end <= new Date(b.getTime() + 60000)), dest = trip.slice(0, -1).map(g => g.to && g.to.addr).filter(Boolean)[0] || (trip.length === 1 && trip[0].to && stops[i + 1].site !== stops[i].site ? '' : '');
+      const off = sheet.some(s => s.b && s.b <= new Date(a.getTime() + 10 * 60000) && sheet.some(z => z.a >= new Date(b.getTime() - 10 * 60000) && z.a > s.b));
+      const mid = a.getHours() * 60 + a.getMinutes() >= 10 * 60 + 30 && b.getHours() * 60 + b.getMinutes() <= 14 * 60;
+      notes.push(`${mid ? 'Midday' : 'Left the job'} ${hm(a)}–${hm(b)} (${n} min)${dest ? ', went to ' + dest : ''}${off ? ', clocked out for it.' : ', on the clock.'}`); }
+  }
+  if (lunch > 0) notes.push(`Timesheet takes ${(Math.round(lunch / 6) / 10).toString()} off for lunch.`);
+  return { sheet, gps, paid, atJob, notes, last: x.last };
+}
+async function trucksReport(out, force) {
+  const st = settings(); A.trDay = $('#tr-day').value || A.trDay; const ws = weekStartOf(parseYmd(A.trDay), st.weekStart), who = $('#tr-who').value; A.trWho = who;
+  if (S.dbv < 26) { out.innerHTML = 'Run the database update first (yellow bar at the top).'; return; }
+  const s0 = await db().rpc('vz_status'); if (s0.error) { out.innerHTML = `<span class="err">${esc(errMsg(s0.error))}</span>`; return; }
+  if (!s0.data.has_keys) { out.innerHTML = 'Verizon Connect is not set up yet. Add the Client ID and secret under Settings.'; return; }
+  await vzVehicles();
+  const emps = S.data.employees.filter(e => e.active && e.vz_vehicle && (!who || who === e.id || (who === 'foremen' && e.foreman)));
+  if (!emps.length) { out.innerHTML = 'No one in that group has a truck set. Open Employees, edit the person, and choose their truck.'; return; }
+  const sites = S.data.sites.filter(s => s.active && s.lat != null && s.lng != null);
+  $('#tr-go').disabled = $('#tr-again').disabled = $('#tr-print').disabled = true;
+  try {
+    out.className = 'muted'; out.innerHTML = 'Loading punches…'; const all = await loadPunches(ymd(ws), ymd(addDays(ws, 6))), cards = [];
+    for (let i = 0; i < emps.length; i++) {
+      const e = emps[i], rows = []; let carry = null, bad = '';
+      for (let d = 0; d < 7; d++) {
+        const day = addDays(ws, d), next = addDays(day, 1); if (day > new Date()) break;
+        out.innerHTML = `Reading ${esc(e.name)}'s truck, ${day.toLocaleDateString([], { weekday: 'long' })} (${i + 1} of ${emps.length})…`;
+        const r = await db().rpc('vz_day', { p_vehicle: e.vz_vehicle, p_day: ymd(day), p_start: day.toISOString(), p_force: !!force });
+        if (r.error) { bad = errMsg(r.error); break; }
+        const segs = vzSegments(r.data.data).filter(s => s.start < next && (s.end || s.start) >= day);
+        const ps = all.filter(p => p.employee_id === e.id && new Date(p.ts) >= day && new Date(p.ts) < next).sort((a, b) => new Date(a.ts) - new Date(b.ts));
+        const x = vzDayReport(day, next, ps, segs, sites, carry, st); carry = x.last; if (!x.empty) rows.push({ day, ...x });
+      }
+      cards.push({ e, rows, bad }); if (bad && /not accept|not set up|http extension/i.test(bad)) break;
+    }
+    const h2 = n => (Math.round(n * 100) / 100).toFixed(2), rng = a => a.map(r => `${hm(r.a)}–${r.b ? hm(r.b) : 'open'}`).join(',<br>');
+    out.className = ''; out.innerHTML = `<p class="muted">Week of ${esc(ws.toLocaleDateString([], { month: 'short', day: 'numeric' }))} to ${esc(addDays(ws, 6).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' }))}. Times are on the 24-hour clock.${sites.length ? '' : ' <span class="err">No site has a location pin, so GPS at job is empty. Set each site\'s location under Sites.</span>'}</p>
+      ${cards.map(c => `<div class="vzrep"><h3 style="margin:18px 0 6px">${esc(c.e.name)} (${esc(vzName(c.e.vz_vehicle))})</h3>${c.bad ? `<p class="err">${esc(c.bad)}</p>` : !c.rows.length ? '<p class="muted">No punches and no truck trips this week.</p>' : `<div class="tablewrap"><table><tr><th style="width:110px">Day</th><th style="width:150px">Timesheet</th><th style="width:150px">GPS at job</th><th>Notes</th></tr>
+        ${c.rows.map(r => `<tr><td>${esc(r.day.toLocaleDateString([], { weekday: 'short' }))} ${r.day.getMonth() + 1}/${r.day.getDate()}</td><td>${r.sheet.length ? rng(r.sheet) + `<br><span class="muted">(${h2(r.paid)})</span>` : '<span class="muted">—</span>'}</td>
+          <td>${r.gps.length ? rng(r.gps) + `<br><span class="muted">(${h2(r.atJob)})</span>` : '<span class="muted">—</span>'}</td><td class="small">${r.notes.map(n => esc(n)).join(' ')}</td></tr>`).join('')}
+        <tr><td><b>Week</b></td><td><b>${h2(c.rows.reduce((a, r) => a + r.paid, 0))}</b></td><td><b>${h2(c.rows.reduce((a, r) => a + r.atJob, 0))}</b></td><td class="small muted">Timesheet hours paid, next to hours the truck was at the job.</td></tr></table></div>`}</div>`).join('')}`;
+  } catch (x) { out.className = ''; out.innerHTML = `<span class="err">${esc(errMsg(x))}</span>`; }
+  $('#tr-go').disabled = $('#tr-again').disabled = $('#tr-print').disabled = false;
+}
+// Truck weeks start on the first day of the work week (Monday), and the date box always shows that day
+const vzWeekStart = d => ymd(weekStartOf(d instanceof Date ? d : parseYmd(d), settings().weekStart));
+const vzWeekName = () => ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][settings().weekStart] || 'Monday';
+function vzWeekPick(id, key, run) {
+  const el = $('#' + id), set = v => { A[key] = el.value = vzWeekStart(v); run(); };
+  el.onchange = () => { if (el.value) set(el.value); };
+  $('#' + id + '-last').onclick = () => set(addDays(new Date(), -7)); $('#' + id + '-this').onclick = () => set(new Date());
+}
 async function tabTrucks() {
   if (!A.tkDay) A.tkDay = ymd(new Date());
-  if (!A.tkMode) A.tkMode = 'day';
-  const modeBar = `<div class="row" style="margin-bottom:12px"><button type="button" class="${A.tkMode === 'day' ? '' : 'sec'}" id="tk-m1">Day check: punches against the truck</button><button type="button" class="${A.tkMode === 'week' ? '' : 'sec'}" id="tk-m2">Foremen: hours at the job this week</button></div>`;
-  const wire = () => { $('#tk-m1').onclick = () => { A.tkMode = 'day'; tabTrucks(); }; $('#tk-m2').onclick = () => { A.tkMode = 'week'; tabTrucks(); }; };
-  if (A.tkMode === 'week') {
-    if (!A.twDay) A.twDay = ymd(addDays(new Date(), -7));
+  if (!A.tkMode) A.tkMode = 'rep';
+  const modeBar = `<div class="row" style="margin-bottom:12px"><button type="button" class="${A.tkMode === 'rep' ? '' : 'sec'}" id="tk-m3">Weekly report: timesheet against GPS</button><button type="button" class="${A.tkMode === 'day' ? '' : 'sec'}" id="tk-m1">Day check</button><button type="button" class="${A.tkMode === 'week' ? '' : 'sec'}" id="tk-m2">Foremen: hours at the job</button></div>`;
+  const wire = () => { $('#tk-m1').onclick = () => { A.tkMode = 'day'; tabTrucks(); }; $('#tk-m2').onclick = () => { A.tkMode = 'week'; tabTrucks(); }; $('#tk-m3').onclick = () => { A.tkMode = 'rep'; tabTrucks(); }; };
+  if (A.tkMode === 'rep') {
+    A.trDay = vzWeekStart(A.trDay || addDays(new Date(), -7));
+    const withTruck = S.data.employees.filter(e => e.active && e.vz_vehicle);
     $('#page').innerHTML = `<div class="card">${modeBar}<div class="row" style="align-items:flex-end">
-        <div><label>Any day in the week</label><input type="date" id="tw-day" value="${A.twDay}" max="${ymd(new Date())}"></div>
+        <div><label>Week starting (${vzWeekName()})</label><input type="date" id="tr-day" value="${A.trDay}" max="${ymd(new Date())}"></div>
+        <button type="button" class="sec sm" id="tr-day-last">Last week</button><button type="button" class="sec sm" id="tr-day-this">This week</button>
+        <div><label>Who</label><select id="tr-who"><option value="">Everyone with a truck (${withTruck.length})</option><option value="foremen" ${A.trWho === 'foremen' ? 'selected' : ''}>Foremen only</option>${withTruck.map(e => `<option value="${e.id}" ${A.trWho === e.id ? 'selected' : ''}>${esc(e.name)}</option>`).join('')}</select></div>
+        <button type="button" id="tr-go">Run the report</button><button type="button" class="sec" id="tr-again">Read from Verizon again</button><button type="button" class="sec" id="tr-print">Print</button><span class="grow"></span></div>
+      <div id="tr-out" class="muted" style="margin-top:8px"></div></div>`;
+    wire(); const o = $('#tr-out'); vzWeekPick('tr-day', 'trDay', () => trucksReport(o, false)); $('#tr-who').onchange = () => trucksReport(o, false); $('#tr-go').onclick = () => trucksReport(o, false); $('#tr-again').onclick = () => trucksReport(o, true);
+    $('#tr-print').onclick = () => { const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000);
+      w.document.write(`<!DOCTYPE html><html><head><title>Timesheet against GPS</title><style>body{font-family:Arial,Helvetica,sans-serif;font-size:12px;margin:24px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #ccc;padding:6px;text-align:left;vertical-align:top}th{font-size:11px}h3{margin:18px 0 6px}.muted{color:#555}.vzrep{break-inside:avoid}</style></head><body><h2 style="color:#1A4780;margin:0">Timesheet against truck GPS</h2><div>${esc(settings().company || 'Waters Mechanical')}</div>${o.innerHTML}<script>setTimeout(function(){print()},300)<\/script></body></html>`); w.document.close(); };
+    return trucksReport(o, false);
+  }
+  if (A.tkMode === 'week') {
+    A.twDay = vzWeekStart(A.twDay || addDays(new Date(), -7));
+    $('#page').innerHTML = `<div class="card">${modeBar}<div class="row" style="align-items:flex-end">
+        <div><label>Week starting (${vzWeekName()})</label><input type="date" id="tw-day" value="${A.twDay}" max="${ymd(new Date())}"></div>
+        <button type="button" class="sec sm" id="tw-day-last">Last week</button><button type="button" class="sec sm" id="tw-day-this">This week</button>
         <div><label>Alert when under (hours)</label><input id="tw-need" inputmode="decimal" style="width:90px" value="${Math.max(1, Number(LS.get('fc.vzNeed', 40)) || 40)}"></div>
         <button type="button" id="tw-go">Check the week</button><button type="button" class="sec" id="tw-again">Read from Verizon again</button><span class="grow"></span></div>
       <p class="muted small">For each foreman with a truck: how many hours the truck was parked at a job site each day, from Verizon Connect, and an alert when the week comes to less than the hours you set.</p>
       <div id="tw-out" class="muted"></div></div>`;
-    wire(); $('#tw-go').onclick = () => trucksWeek($('#tw-out'), false); $('#tw-again').onclick = () => trucksWeek($('#tw-out'), true); $('#tw-day').onchange = () => trucksWeek($('#tw-out'), false);
+    wire(); $('#tw-go').onclick = () => trucksWeek($('#tw-out'), false); $('#tw-again').onclick = () => trucksWeek($('#tw-out'), true); vzWeekPick('tw-day', 'twDay', () => trucksWeek($('#tw-out'), false));
     return trucksWeek($('#tw-out'), false);
   }
   const limit = Math.max(1, Number(LS.get('fc.vzLimit', 10)) || 10);
