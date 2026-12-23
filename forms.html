@@ -220,12 +220,12 @@
       <!-- Info change -->
       <div data-form="info_change">
         <h2>Address &amp; contact information</h2>
-        <p class="muted small" style="margin:0">Fill in only what's changing. If you moved, also update your W-4 and G-4.</p>
+        <p class="muted small" style="margin:0">Fill in only what's changing, plus your personal email, which is always required. If you moved, also update your W-4 and G-4.</p>
         <h3>Mailing address</h3>
         <div class="row wrap"><div style="flex:3"><label>Street address</label><input name="street" maxlength="80"></div><div><label>Apt / unit</label><input name="apt" maxlength="20"></div></div>
         <div class="row"><div style="flex:2"><label>City</label><input name="city" maxlength="40"></div><div><label>State</label><input name="state" maxlength="2" value="GA"></div><div><label>ZIP</label><input name="zip" inputmode="numeric" maxlength="10"></div></div>
         <h3>Phone and email</h3>
-        <div class="row wrap"><div><label>Phone number</label><input name="phone" type="tel" maxlength="20"></div><div><label>Personal email</label><input name="email" type="email" maxlength="80"></div></div>
+        <div class="row wrap"><div><label>Phone number</label><input name="phone" type="tel" maxlength="20"></div><div><label>Personal email (required)</label><input name="email" type="email" maxlength="80" required></div></div>
         <h3>Emergency contact</h3>
         <label>Name</label><input name="ec_name" maxlength="60">
         <div class="row wrap"><div><label>Relationship</label><input name="ec_rel" maxlength="30"></div><div><label>Phone</label><input name="ec_phone" type="tel" maxlength="20"></div></div>
@@ -425,6 +425,7 @@ function collect() {
   const names = ['street', 'apt', 'city', 'state', 'zip', 'phone', 'email', 'ec_name', 'ec_rel', 'ec_phone'];
   const d = {}; names.forEach(n => d[n] = val(k, n));
   if (!names.some(n => n !== 'state' && d[n])) throw new Error('Fill in what\'s changing.');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(d.email)) throw new Error('Enter your personal email address. The office needs it to set up your payroll account.');
   if (d.street && (!d.city || !d.zip)) throw new Error('Enter the full address with city and ZIP.');
   return d;
 }
