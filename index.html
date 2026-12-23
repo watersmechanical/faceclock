@@ -1654,8 +1654,121 @@ do $$ begin
 exception when others then raise notice 'Could not schedule the overtime email: %', sqlerrm;
 end $$;
 
+-- ===== Version 2.34: clock-in problem log =====
+-- The iPads and phones write a line here when someone tries to clock in and can't, so the office can see why.
+create table if not exists public.clock_issues (
+  id          uuid primary key default gen_random_uuid(),
+  at          timestamptz not null default now(),
+  site_id     uuid references public.sites(id) on delete set null,
+  employee_id uuid references public.employees(id) on delete cascade,
+  device      text not null default 'ipad' check (device in ('ipad', 'phone')),
+  code        text not null check (char_length(code) between 1 and 40),
+  message     text not null check (char_length(message) <= 400),
+  detail      jsonb check (detail is null or pg_column_size(detail) <= 2000),
+  created_by  uuid,
+  emailed_at  timestamptz
+);
+create index if not exists clock_issues_at on public.clock_issues (at desc);
+alter table public.clock_issues enable row level security;
+revoke all on public.clock_issues from anon, authenticated;
+grant select, insert, delete on public.clock_issues to authenticated;
+drop policy if exists fc_issue_insert on public.clock_issues;
+create policy fc_issue_insert on public.clock_issues for insert to authenticated
+  with check (public.fc_role() = 'site' or public.fc_is_admin()
+              or (public.fc_role() = 'mobile' and device = 'phone' and (employee_id is null or employee_id = public.fc_employee())));
+drop policy if exists fc_issue_read on public.clock_issues;
+create policy fc_issue_read on public.clock_issues for select to authenticated using (public.fc_is_admin());
+drop policy if exists fc_issue_delete on public.clock_issues;
+create policy fc_issue_delete on public.clock_issues for delete to authenticated using (public.fc_is_admin());
+create or replace function public.fc_issue_stamp() returns trigger language plpgsql as $$
+begin
+  new.created_by := auth.uid(); new.emailed_at := null;
+  if new.at is null or new.at > now() + interval '5 minutes' or new.at < now() - interval '7 days' then new.at := now(); end if;
+  return new;
+end $$;
+drop trigger if exists fc_issue_stamp on public.clock_issues;
+create trigger fc_issue_stamp before insert on public.clock_issues for each row execute function public.fc_issue_stamp();
+
+alter table public.fc_alerts add column if not exists problems boolean not null default true;
+
+create or replace function public.get_alerts() returns jsonb
+language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  return (select jsonb_build_object(
+      'email', a.email, 'morning', a.morning, 'backup', a.backup, 'from_addr', a.from_addr,
+      'overtime', a.overtime, 'ot_near', a.ot_near, 'ot_over', a.ot_over, 'problems', a.problems,
+      'has_key', exists (select 1 from vault.decrypted_secrets where name = 'resend_api_key' and decrypted_secret not like 'PASTE_%'),
+      'cron', exists (select 1 from pg_extension where extname = 'pg_cron'))
+    from public.fc_alerts a where a.id = 1);
+end $$;
+create or replace function public.set_alert_flag(p_name text, p_on boolean) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_name = 'problems' then update public.fc_alerts set problems = coalesce(p_on, true) where id = 1;
+  else raise exception 'Unknown setting.'; end if;
+end $$;
+revoke all on function public.set_alert_flag(text, boolean) from public, anon;
+grant execute on function public.set_alert_flag(text, boolean) to authenticated;
+
+-- Email: new clock-in problems since the last email (checked every 10 minutes).
+create or replace function public.fc_issue_alert(p_force boolean default false) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  tz constant text := 'America/New_York';
+  v_on boolean; v_list text := ''; n int := 0; v_total int; r record;
+begin
+  select problems into v_on from public.fc_alerts where id = 1;
+  if not coalesce(v_on, false) and not p_force then return 'off'; end if;
+  delete from public.clock_issues where at < now() - interval '45 days';
+  select count(*) into v_total from public.clock_issues i
+   where i.at > now() - interval '24 hours' and (p_force or i.emailed_at is null);
+  if v_total = 0 and not p_force then return 'nothing new'; end if;
+  for r in
+    select i.at, i.device, i.message, e.name as emp, s.name as site, i.detail ->> 'closest' as closest
+    from public.clock_issues i
+    left join public.employees e on e.id = i.employee_id
+    left join public.sites s on s.id = i.site_id
+    where i.at > now() - interval '24 hours' and (p_force or i.emailed_at is null)
+    order by i.at desc limit 40
+  loop
+    n := n + 1;
+    v_list := v_list || '<li><b>' || to_char(r.at at time zone tz, 'Dy HH12:MI AM') || '</b> · ' ||
+      fc_html(case when r.device = 'phone' then 'Phone' else coalesce(r.site, 'iPad') end) || ' · <b>' ||
+      fc_html(coalesce(r.emp, case when r.closest is not null then 'Maybe ' || r.closest else 'Unknown person' end)) || '</b><br>' ||
+      fc_html(r.message) || '</li>';
+  end loop;
+  if not public.fc_send(
+      'Time clock: ' || case when v_total = 0 then 'no clock-in problems' else v_total || ' clock-in problem' || case when v_total = 1 then '' else 's' end end,
+      '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Someone had trouble clocking in or out</h3>' ||
+      case when n > 0 then '<ul>' || v_list || '</ul>' || case when v_total > n then '<p>…and ' || (v_total - n) || ' more.</p>' else '' end else '<p>Nothing in the last 24 hours.</p>' end ||
+      '<p>Open the <b>Problems</b> tab in the time clock for what to do about each one. If someone still needs to be clocked in, use Clock in/out.</p>' ||
+      '<p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then
+    return 'email not set up';
+  end if;
+  if not p_force then update public.clock_issues set emailed_at = now() where emailed_at is null and at > now() - interval '24 hours'; end if;
+  return 'sent';
+end $$;
+revoke all on function public.fc_issue_alert(boolean) from public, anon, authenticated;
+
+create or replace function public.send_test_email(p_which text) returns text
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_which = 'backup' then return public.fc_weekly_backup(true); end if;
+  if p_which = 'overtime' then return public.fc_overtime_alert(true); end if;
+  if p_which = 'problems' then return public.fc_issue_alert(true); end if;
+  return public.fc_morning_alert(true);
+end $$;
+
+do $$ begin
+  perform cron.schedule('fc-issue-alert', '*/10 * * * *', 'select public.fc_issue_alert(false)');
+exception when others then raise notice 'Could not schedule the problems email: %', sqlerrm;
+end $$;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 22 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 23 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -1664,7 +1777,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.33';
+const APP_VERSION = '2.34';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -2127,7 +2240,7 @@ function faceGuide(det, video, minH = 0.2) {
   const vw = (det && det.detection.imageWidth) || video.videoWidth, vh = (det && det.detection.imageHeight) || video.videoHeight;
   if (!vw || !vh) return { state: 'none', msg: GUIDE_MSG.none };
   const b = det ? det.detection.box : null, L = faceLuma(video, b, vw, vh);
-  const g = k => ({ state: k, msg: GUIDE_MSG[k] || '' });
+  const g = k => ({ state: k, msg: GUIDE_MSG[k] || '', light: Math.round(L.all), faceLight: L.face == null ? null : Math.round(L.face) });
   if (!det) return g(L.all < 45 ? 'dark' : 'none');
   const cx = (b.x + b.width / 2) / vw, cy = (b.y + b.height / 2) / vh;
   if (b.height / vh > 0.85 || b.width / vw > 0.85) return g('close');
@@ -2201,6 +2314,7 @@ const Q = {
         if (error && error.code !== '23505') {
           if (!error.code || isNetErr(error)) break;          // offline: try later
           const f = this.failed(); f.push({ row, error: errMsg(error), at: new Date().toISOString() }); LS.set('fc.failed', f);
+          Issues.log('punch_refused', `${(empById(row.employee_id) || {}).name || 'Someone'}'s ${(KIND_LABEL[row.kind] || row.kind).toLowerCase()} at ${fmtTime(row.ts)} was refused and NOT saved: ${errMsg(error)}`, { emp: row.employee_id, site: row.site_id || null, device: row.method === 'mobile' ? 'phone' : 'ipad', every: 1000 });
         }
         else if (!error && K.recent && !K.recent.some(p => p.client_id === row.client_id)) {
           const { photo, ...lite } = row; K.recent.push(lite); LS.set('fc.recent', K.recent);
@@ -2256,7 +2370,7 @@ async function startKiosk(siteId) {
   renderSync(); renderOnClock();
   K.flushT = setInterval(() => Q.flush(), 15000);
   K.recentT = setInterval(refreshRecent, 60000);
-  K.dataT = setInterval(() => { loadData(S.sb).catch(() => { }); kioskDbv(); }, 5 * 60000);
+  K.dataT = setInterval(() => { loadData(S.sb).catch(() => { }); kioskDbv(); Issues.flush(); }, 5 * 60000);
   kioskDbv();
   K.onOnline = () => { Q.flush(); refreshRecent(); renderSync(); };
   window.addEventListener('online', K.onOnline); window.addEventListener('offline', renderSync);
@@ -2271,7 +2385,7 @@ async function startKiosk(siteId) {
   }
   Q.flush(); refreshRecent();
   try { K.stream = await startCamera(K.video); }
-  catch (e) { setMsg('Camera unavailable: ' + errMsg(e) + ' Use PIN.'); return; }
+  catch (e) { setMsg('Camera unavailable: ' + errMsg(e) + ' Use PIN.'); setTimeout(() => Issues.log('camera', 'The iPad camera did not start: ' + errMsg(e), { every: 600000 }), 8000); return; }
   if (!K.active) { stopStream(K.stream); return; }
   setMsg('Loading face recognition…');
   loadFaceWithRetry();
@@ -2280,6 +2394,7 @@ async function startKiosk(siteId) {
 function loadFaceWithRetry() {
   Face.load().then(() => { if (K.active) setMsg('Look at the camera'); }).catch(() => {
     if (!K.active) return; setMsg('Face recognition needs internet to start. Use PIN for now.');
+    Issues.log('face_load', 'Face recognition could not load on the iPad (no internet when it started).', { every: 900000 });
     K.faceRetryT = setTimeout(loadFaceWithRetry, 60000);
   });
 }
@@ -2362,12 +2477,22 @@ function handleDetection(det) {
   if (!m || m.dist >= st.matchThreshold) {
     if (K.cand && Date.now() - K.cand.seen < graceMs) return;
     K.cand = null; setRing('seen');
-    if (guide.state !== 'ok') { K.unknown = 0; setMsg(guide.msg); return; }   // tell them what to fix before calling it "not recognised"
+    const near = m && m.dist < st.matchThreshold + 0.2 ? m : null;      // who it most looks like, if anyone
+    const idet = { guide: guide.state, light: guide.light, face_light: guide.faceLight, limit: st.matchThreshold, ...(near ? { closest: near.emp.name, closest_id: near.emp.id, score: Math.round(near.dist * 100) / 100 } : {}) };
+    if (guide.state !== 'ok') {
+      K.unknown = 0; setMsg(guide.msg);
+      if (!K.gbad || K.gbad.state !== guide.state) K.gbad = { state: guide.state, since: Date.now() };
+      else if (Date.now() - K.gbad.since > 6000 && det.detection.box.height / Math.min(K.video.videoWidth || 1, K.video.videoHeight || 1) > 0.1)
+        Issues.log('face_' + guide.state, `Could not read a face at the iPad: ${guide.msg}`, { detail: idet, every: 300000 });
+      return;
+    }   // tell them what to fix before calling it "not recognised"
+    K.gbad = null;
     if (++K.unknown >= 4) setMsg(S.data.employees.some(e => e.face_descriptors && e.face_descriptors.length) ? 'Face not recognised. Use your PIN or ask a manager.' : 'No faces enrolled yet. A manager can enroll employees.');
     else setMsg('Hold still…');
+    if (K.unknown === 6) Issues.log('not_recognised', near ? `Face not recognised. Closest match: ${near.emp.name} (score ${idet.score}, needs under ${st.matchThreshold}).` : 'Face not recognised. It did not look like anyone on file.', { detail: idet });
     return;
   }
-  K.unknown = 0;
+  K.unknown = 0; K.gbad = null;
   if (!K.cand || K.cand.id !== m.emp.id) { K.cand = { id: m.emp.id, n: 0, seen: Date.now() }; K.blink = { open: false, closed: false, done: false, max: 0, start: Date.now() }; }
   K.cand.n++; K.cand.seen = Date.now();
   setRing('match');
@@ -2382,6 +2507,7 @@ function handleDetection(det) {
     if (openNow) { if (b.closed) b.done = true; b.open = true; }
     else if (shut && b.open) b.closed = true;
     if (!b.done) {
+      if (Date.now() - b.start > 8000) Issues.log('no_blink', `Recognised ${m.emp.name}, but no blink was seen after 8 seconds.`, { emp: m.emp.id, detail: { guide: guide.state, light: guide.light, face_light: guide.faceLight, score: Math.round(m.dist * 100) / 100 } });
       setMsg(guide.state === 'far' ? `${first}, step closer and blink` : Date.now() - b.start > 5000 ? `${first}, blink once slowly, or tap PIN` : `Hi ${first}, please blink`);
       return;
     }
@@ -2393,7 +2519,7 @@ function handleDetection(det) {
     setMsg(`${first}, you already punched at ${fmtTime(s.last ? s.last.ts : cd)}. Step away.`);
     return;
   }
-  const lb = locationBlock(); if (lb) { setMsg(lb); return; }
+  const lb = locationBlock(); if (lb) { setMsg(lb); Issues.log('ipad_location', `${m.emp.name} was recognised, but the iPad's location check stopped the punch: ${lb}`, { emp: m.emp.id, every: 600000 }); return; }
   K.lastMatch = { id: m.emp.id, dist: m.dist };
   openActionPanel(m.emp, 'face', snapPhoto(K.video));
 }
@@ -2490,17 +2616,19 @@ function openPinPad() {
       const r = await S.sb.rpc('pin_lookup', { p_pin: pin });
       if (r.error) throw r.error;
       const emp = r.data && empById(r.data);
-      if (!emp) { pin = ''; show(); $('#pp-err', el).textContent = 'PIN not recognised'; busy = false; return; }
+      if (!emp) { pin = ''; show(); $('#pp-err', el).textContent = 'PIN not recognised'; busy = false; Issues.log('pin_wrong', 'Someone typed a PIN that is not on file.', { every: 30000 }); return; }
       const enrolled = emp.face_descriptors && emp.face_descriptors.length;
       if (!pinPunchOK(emp)) {
-        if (enrolled) { pin = ''; show(); $('#pp-err', el).textContent = 'Clock in with your face: look at the camera. If it keeps failing, see the office.'; busy = false; return; }
+        if (enrolled) { pin = ''; show(); $('#pp-err', el).textContent = 'Clock in with your face: look at the camera. If it keeps failing, see the office.'; busy = false;
+          Issues.log('pin_blocked', `${emp.name} tried their PIN, but they have a face on file and PINs are not accepted.`, { emp: emp.id }); return; }
         if (!Face.ready) { $('#pp-err', el).textContent = 'Face scan is still loading. Try again in a moment.'; busy = false; return; }
         K.panel.close(); kioskSelfEnroll(emp, pin); return;
       }
       K.panel.close();
       if (!enrolled && Face.ready && !(Date.now() - (LS.get('fc.declined', {})[emp.id] || 0) < 14 * 864e5)) kioskSelfEnroll(emp, pin);
       else openActionPanel(emp, 'pin', snapPhoto(K.video));
-    } catch (e) { busy = false; $('#pp-err', el).textContent = isNetErr(e) ? 'PIN needs internet. Use your face, or try again.' : errMsg(e); }
+    } catch (e) { busy = false; $('#pp-err', el).textContent = isNetErr(e) ? 'PIN needs internet. Use your face, or try again.' : errMsg(e);
+      Issues.log('pin_error', 'A PIN could not be checked: ' + (isNetErr(e) ? 'the iPad was offline.' : errMsg(e))); }
   });
   show();
 }
@@ -2837,6 +2965,7 @@ async function refreshMine() {
   if (S.view === 'mobile' && !M.busy) renderMobile();
 }
 function renderMobile() {
+  if (S.dbv == null) kioskDbv();
   const emp = empById(S.me.employee_id); const st = settings();
   const s = empStatus(emp.id);
   const jobs = S.data.jobs;
@@ -2908,6 +3037,7 @@ async function nearbyJobs(fresh) {
   if (!ok.length) {
     sel.innerHTML = '<option value="">No jobs here</option>';
     const near = here.sort((a, b) => a.d - b.d)[0];
+    if (near && near.d < 3000) { if (S.dbv == null) kioskDbv(); setTimeout(() => Issues.log('phone_no_jobs', `${me ? me.name : 'Someone'} opened the phone clock ${distText(near.d)} from ${near.site.name}, outside its allowed ${Math.round((near.site.radius_m || 300) * 3.28)} feet, so no jobs were listed.`, { emp: me ? me.id : null, site: null, device: 'phone', every: 600000 }), 1500); }
     hint.textContent = `You're not at a job site, so you can't clock in.${near ? ` Closest: ${near.site.name}, about ${near.d >= 1000 ? (near.d / 1609).toFixed(1) + ' miles' : Math.round(near.d * 3.28) + ' feet'} away.` : ''}`;
     return;
   }
@@ -2941,35 +3071,39 @@ async function mobilePunch(emp, kind) {
     <div style="position:relative;border-radius:14px;overflow:hidden;background:#000;aspect-ratio:3/4;max-height:55vh;margin:0 auto"><video id="mp-v" playsinline muted style="width:100%;height:100%;object-fit:cover;transform:scaleX(-1)"></video></div>
     <div class="err" id="mp-err"></div><div class="row" style="margin-top:12px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button></div>`,
     { sticky: true, onClose: () => { running = false; stopStream(stream); M.busy = false; } });
-  const el = m.el, msg = t => $('#mp-msg', el).textContent = t, fail = t => { $('#mp-err', el).textContent = t; msg('Not clocked'); };
+  const el = m.el, msg = t => $('#mp-msg', el).textContent = t;
+  const fail = (t, code, detail) => { $('#mp-err', el).textContent = t; msg('Not clocked'); if (code) Issues.log(code, `${KIND_LABEL[kind]} by phone failed: ${t}`, { emp: emp.id, site: null, device: 'phone', detail, every: 60000 }); };
+  if (S.dbv == null) kioskDbv();
   let pos;
   try { pos = await getPosition(20000); }
-  catch (e) { return fail('Location is required. Turn on Location Services (Settings → Privacy & Security → Location Services) and allow it for this website, then try again.'); }
+  catch (e) { return fail('Location is required. Turn on Location Services (Settings → Privacy & Security → Location Services) and allow it for this website, then try again.', 'phone_location'); }
   if (!running) return;
   if (kind === 'in' && !emp.any_location) {
     const site = jobPlace(empJob(jobId));
-    if (!site) return fail("This job doesn't have a location set yet, so you can't clock in to it by phone. Call the office.");
+    if (!site) return fail("This job doesn't have a location set yet, so you can't clock in to it by phone. Call the office.", 'phone_no_site');
     const d = meters(pos, site);
-    if (d > (site.radius_m || 300)) return fail(`You're about ${d >= 1000 ? (d / 1609).toFixed(1) + ' miles' : Math.round(d * 3.28) + ' feet'} from ${site.name}. You can only clock in at the job.`);
+    if (d > (site.radius_m || 300)) return fail(`You're about ${d >= 1000 ? (d / 1609).toFixed(1) + ' miles' : Math.round(d * 3.28) + ' feet'} from ${site.name}. You can only clock in at the job.`, 'phone_away', { feet: Math.round(d * 3.28), allowed_feet: Math.round((site.radius_m || 300) * 3.28) });
   }
   msg('Loading face check…');
-  try { stream = await startCamera($('#mp-v', el)); } catch (e) { return fail('Camera: ' + errMsg(e)); }
-  try { await Face.load(); } catch (e) { return fail('Face check needs internet to start. Try again when you have signal.'); }
+  try { stream = await startCamera($('#mp-v', el)); } catch (e) { return fail('Camera: ' + errMsg(e), 'phone_camera'); }
+  try { await Face.load(); } catch (e) { return fail('Face check needs internet to start. Try again when you have signal.', 'phone_face_load'); }
   msg('Look at the camera');
-  const v = $('#mp-v', el); const t0 = Date.now(); let hits = 0, photo = null, score = null;
+  const v = $('#mp-v', el); const t0 = Date.now(); let hits = 0, photo = null, score = null, lastTry = {};
   while (running && Date.now() - t0 < 20000) {
     let d = null; try { d = v.readyState >= 2 ? await Face.detect(v) : null; } catch (e) { }
     if (!running) return;
     const guide = faceGuide(d, v); faceBox(v, d, guide.state);
+    lastTry = { guide: guide.state, light: guide.light, face_light: guide.faceLight, limit: settings().matchThreshold };
     if (d) {
       const best = Math.min(...emp.face_descriptors.map(x => dist(d.descriptor, x)));
+      lastTry.score = Math.round(best * 100) / 100;
       if (best < settings().matchThreshold) { if (++hits >= 2) { photo = snapPhoto(v); score = best; break; } msg('Hold still…'); }
       else { hits = 0; msg(guide.state !== 'ok' ? guide.msg : 'That doesn\'t look like ' + emp.name.split(' ')[0] + '. Try again in better light.'); }
     } else msg(guide.msg);
     await new Promise(r => setTimeout(r, 250));
   }
   if (!running) return;
-  if (!photo) return fail('Could not confirm your face. Try again facing a light, or clock in at a site iPad.');
+  if (!photo) return fail('Could not confirm your face. Try again facing a light, or clock in at a site iPad.', 'phone_face', lastTry);
   const row = { client_id: uuid(), employee_id: emp.id, site_id: kind === 'in' && jobPlace(empJob(jobId)) ? jobPlace(empJob(jobId)).id : null, kind, ts: new Date().toISOString(), method: 'mobile', job_id: jobId || null,
     photo: settings().savePhotos ? photo : null, lat: pos.lat, lng: pos.lng, note: note || null };
   if (cc) { row.cost_code = cc; LS.set('fc.mobileCC', cc); }
@@ -2986,7 +3120,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 22;
+const SCHEMA_VERSION = 23;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -3238,7 +3372,7 @@ async function needsWeekReview(emp) {
 }
 
 /* ===================== admin ===================== */
-const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['review', 'Review'], ['perdiem', 'Per diem'], ['jobhrs', 'Job hours'], ['attend', 'Attendance'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['access', 'Access'], ['settings', 'Settings']];
+const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['review', 'Review'], ['issues', 'Problems'], ['perdiem', 'Per diem'], ['jobhrs', 'Job hours'], ['attend', 'Attendance'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['access', 'Access'], ['settings', 'Settings']];
 const A = { tab: 'time', idleT: null };
 function db() { return S.admin.db; }
 
@@ -3255,8 +3389,8 @@ function renderAdmin(tab) {
   if (temp) $('#ad-back').onclick = backToClock;
   else { $('#ad-out').onclick = signOutDevice; $('#ad-kiosk').onclick = chooseKioskSite; }
   armIdle();
-  refreshLeaveBadge(); reviewBadge(); checkSchema(); tryReload();
-  ({ time: tabTime, now: tabNow, review: tabReview, attend: tabAttendance, perdiem: tabPerDiem, jobhrs: tabJobHours, leave: tabLeave, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
+  refreshLeaveBadge(); reviewBadge(); issueBadge(); checkSchema(); tryReload();
+  ({ time: tabTime, now: tabNow, review: tabReview, issues: tabIssues, attend: tabAttendance, perdiem: tabPerDiem, jobhrs: tabJobHours, leave: tabLeave, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
 }
 function armIdle() {
   clearTimeout(A.idleT);
@@ -3446,6 +3580,104 @@ function exportFoundation(ts) {
   const warn = [];
   if (noCode.size) warn.push(`No Employee # for: ${[...noCode].join(', ')}. Add it under Employees → Edit so Foundation can match them.`);
   if (warn.length) toast(warn.join(' '), 'bad', 9000); else toast('Saved the Foundation file', 'ok');
+}
+/* ---------- clock-in problem log: iPads and phones record why someone couldn't clock in ---------- */
+const Issues = {
+  last: {}, busy: false,
+  // o: { emp, site, device, detail, every (ms between repeats of the same problem for the same person) }
+  log(code, message, o = {}) {
+    try {
+      if (!(S.dbv >= 23)) return;
+      const key = code + '|' + (o.emp || (o.detail && o.detail.closest) || '');
+      if (Date.now() - (this.last[key] || 0) < (o.every || 120000)) return;
+      this.last[key] = Date.now();
+      const q = LS.get('fc.issues', []); if (q.length >= 40) return;
+      q.push({ at: new Date().toISOString(), site_id: o.site !== undefined ? o.site : (K.siteId || null), employee_id: o.emp || null, device: o.device || 'ipad',
+        code, message: String(message).slice(0, 380), detail: { v: APP_VERSION, ...(o.detail || {}) } });
+      LS.set('fc.issues', q); this.flush();
+    } catch (e) { }
+  },
+  async flush() {
+    if (this.busy || !S.sb) return;
+    const q = LS.get('fc.issues', []); if (!q.length) return;
+    this.busy = true;
+    try {
+      const { error } = await S.sb.from('clock_issues').insert(q);
+      if (!error || (error.code && !isNetErr(error))) LS.set('fc.issues', LS.get('fc.issues', []).slice(q.length));   // sent, or refused for good
+    } catch (e) { } finally { this.busy = false; }
+  }
+};
+// What the office can do about each kind of problem
+const ISSUE_HELP = {
+  not_recognised: 'If this is the person named, their saved face is weak. Erase it (Employees → Edit → Erase face data) and have them set it up again in good light. If the score is far over the limit, it may be someone who isn\'t set up yet.',
+  face_far: 'They stood too far from the iPad. The screen now tells them to step closer.',
+  face_close: 'They stood too close to the iPad.',
+  face_side: 'Their face was at the edge of the picture. Check the iPad is aimed at where people stand.',
+  face_dark: 'It was too dark at the iPad. Add a light in front of where people stand.',
+  face_backlit: 'There was bright light behind them (a window or door). Turn the iPad so the light is behind it instead.',
+  no_blink: 'They were recognised, but the blink check didn\'t see a blink. Common with safety glasses or dim light. If it keeps happening, turn off "Require a blink" in Settings.',
+  camera: 'The iPad\'s camera didn\'t start. On the iPad: Settings → Apps → Safari → Camera → Allow, then reopen the time clock.',
+  face_load: 'Face recognition couldn\'t load. Check the iPad\'s internet, then reopen the time clock.',
+  pin_wrong: 'Someone typed a PIN that isn\'t on file. Reprint their slip from Employees → PIN slips.',
+  pin_blocked: 'They have a face on file and "Require face to clock in" is on, so their PIN isn\'t accepted. Fix the face problem, or tick "May clock in with PIN instead of face" on the employee.',
+  pin_error: 'The PIN couldn\'t be checked, usually because the iPad was offline.',
+  ipad_location: 'The iPad couldn\'t confirm it is at the site. Check Location Services on the iPad, or the site\'s pin and allowed distance.',
+  punch_refused: 'The database refused this punch, so it was NOT saved. If the week is locked, unlock it in Timesheets. Enter the punch from Clock in/out.',
+  phone_location: 'Their phone wouldn\'t share its location. They need Location Services on and allowed for this website.',
+  phone_no_site: 'The job they picked has no site location. Set the Job site under Jobs → Edit.',
+  phone_away: 'Their phone was outside the job site\'s allowed distance. Check the site\'s pin and distance under Sites if they really were there.',
+  phone_no_jobs: 'Their phone was close to a site but outside its allowed distance, so no jobs were listed. Check the site\'s pin and distance under Sites.',
+  phone_camera: 'Their phone\'s camera didn\'t start. They need to allow the camera for this website.',
+  phone_face_load: 'Face check couldn\'t load on their phone, usually weak signal.',
+  phone_face: 'Their phone couldn\'t match their face. Poor light is the usual cause. If it keeps happening, erase their face and set it up again.'
+};
+function issueBadge(fresh) {
+  const run = async () => {
+    if ((await dbVersion()) < 23) return;
+    if (fresh || !A.isBadge || Date.now() - A.isBadge.at > 120000) {
+      const r = await db().from('clock_issues').select('id', { count: 'exact', head: true }).gte('at', startOfDay(new Date()).toISOString());
+      if (r.error) return; A.isBadge = { n: r.count || 0, at: Date.now() };
+    }
+    const b = $('[data-tab=issues]'); if (b) b.innerHTML = 'Problems' + (A.isBadge.n ? ` <span class="pill warn">${A.isBadge.n}</span>` : '');
+  };
+  run().catch(() => { });
+}
+async function tabIssues() {
+  if (!A.isFrom) { A.isFrom = ymd(addDays(new Date(), -1)); A.isTo = ymd(new Date()); A.isSite = ''; A.isEmp = ''; }
+  $('#page').innerHTML = `<div class="card"><div class="row">
+      <div><label>From</label><input type="date" id="is-from" value="${A.isFrom}"></div>
+      <div><label>To</label><input type="date" id="is-to" value="${A.isTo}"></div>
+      <div><label>Where</label><select id="is-site"><option value="">Everywhere</option>${S.data.sites.map(x => `<option value="${x.id}" ${A.isSite === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}<option value="phone" ${A.isSite === 'phone' ? 'selected' : ''}>Phones</option></select></div>
+      <div><label>Who</label><select id="is-emp"><option value="">Everyone</option>${[...S.data.employees].sort((a, b) => a.name.localeCompare(b.name)).map(e => `<option value="${e.id}" ${A.isEmp === e.id ? 'selected' : ''}>${esc(e.name)}</option>`).join('')}</select></div>
+      <span class="grow"></span><div style="align-self:flex-end"><button type="button" class="sec" id="is-ref">Refresh</button></div>
+    </div><p class="muted small" style="margin:6px 0 0">Each time someone tries to clock in or out and can't, the iPad or phone writes down why. Kept for 45 days.</p></div>
+    <div class="card" style="margin-top:14px"><div id="is-out" class="tablewrap muted">Loading…</div></div>`;
+  const reload = () => { A.isFrom = $('#is-from').value; A.isTo = $('#is-to').value; A.isSite = $('#is-site').value; A.isEmp = $('#is-emp').value; tabIssues(); };
+  ['#is-from', '#is-to', '#is-site', '#is-emp'].forEach(id => $(id).onchange = reload); $('#is-ref').onclick = reload;
+  const out = $('#is-out');
+  if ((await dbVersion()) < 23) { out.textContent = 'Run the database update first (the yellow bar at the top). The iPads and phones start writing down problems after that.'; return; }
+  const r = await db().from('clock_issues').select('*').gte('at', parseYmd(A.isFrom).toISOString()).lt('at', addDays(parseYmd(A.isTo), 1).toISOString()).order('at', { ascending: false }).limit(1000);
+  if (!$('#is-out')) return;
+  if (r.error) { out.textContent = errMsg(r.error); return; }
+  const who = i => i.employee_id ? ((empById(i.employee_id) || {}).name || '?') : (i.detail && i.detail.closest ? 'Maybe ' + i.detail.closest : 'Unknown person');
+  let rows = r.data.filter(i => (!A.isSite || (A.isSite === 'phone' ? i.device === 'phone' : i.site_id === A.isSite))
+    && (!A.isEmp || i.employee_id === A.isEmp || (i.detail && i.detail.closest_id === A.isEmp)));
+  // fold repeats of the same problem for the same person within 10 minutes into one line
+  const folded = [];
+  for (const i of rows) {
+    const p = folded[folded.length - 1];
+    if (p && p.code === i.code && who(p) === who(i) && p.site_id === i.site_id && new Date(p.first).getTime() - new Date(i.at).getTime() < 600000) { p.n++; p.first = i.at; }
+    else folded.push({ ...i, n: 1, first: i.at });
+  }
+  out.classList.remove('muted');
+  out.innerHTML = folded.length ? `<p style="margin:0 0 8px"><b>${rows.length}</b> problem${rows.length === 1 ? '' : 's'}</p>
+    <table><tr><th>When</th><th>Where</th><th>Who</th><th>What happened</th><th>What to do</th></tr>${folded.map(i => `<tr>
+      <td style="white-space:nowrap">${fmtDT(i.at)}${i.n > 1 ? `<div class="small muted">${i.n} times since ${fmtTime(i.first)}</div>` : ''}</td>
+      <td>${i.device === 'phone' ? 'Phone' : esc(i.site_id ? siteName(i.site_id) : 'iPad')}</td>
+      <td><b>${esc(who(i))}</b></td>
+      <td>${esc(i.message)}${i.detail && i.detail.light != null ? `<div class="small muted">Light ${i.detail.light} of 255${i.detail.light < 60 ? ' (dark)' : ''}${i.detail.guide && i.detail.guide !== 'ok' ? ' · ' + esc(GUIDE_MSG[i.detail.guide] || i.detail.guide) : ''}</div>` : ''}</td>
+      <td class="small">${esc(ISSUE_HELP[i.code] || '')}</td></tr>`).join('')}</table>`
+    : `<p class="muted">No clock-in problems for these dates. 👍</p>`;
 }
 /* ---------- punch review queue ---------- */
 const REVIEW_KINDS = { pin: 'PIN punch', weak: 'Weak face match', away: 'Phone away from site', nojob: 'No job', office: 'Office entry or change' };
@@ -4543,23 +4775,25 @@ async function alertsCard() {
     <div class="row" style="margin:2px 0 6px 28px;align-items:center;gap:8px;flex-wrap:wrap"><span>About to hit overtime at</span><input id="al-on" type="number" min="1" max="100" step="0.5" value="${a.ot_near}" style="width:84px"><span>hours. Over when more than</span><input id="al-oo" type="number" min="0" max="60" step="0.25" value="${a.ot_over}" style="width:84px"><span>hours past ${settings().otWeekly}.</span></div>
     <p class="small muted" style="margin:0 0 6px 28px">Checked every 30 minutes, counting people still on the clock. One email per person for each level each week.</p>`
       : `<p class="small muted">Overtime alert emails: run the database update first (the yellow bar at the top).</p>`}
+    ${a.problems !== undefined ? `<label class="chk"><input type="checkbox" id="al-p" ${a.problems ? 'checked' : ''}> Clock-in problems: email within 10 minutes when someone can't clock in, with the reason</label>` : ''}
     <label>From address (optional)</label><input id="al-f" value="${esc(a.from_addr || '')}" placeholder="Waters Mechanical Time Clock <onboarding@resend.dev>">
     <p class="small muted" style="margin-top:4px">Leave this empty until you verify watersmechanical.net in Resend. Until then Resend only delivers to the email you signed up to Resend with.</p>
     <div class="row" style="margin-top:8px"><button type="button" id="al-save">Save email settings</button></div>
     <h3>Resend key</h3>
     <p class="small muted">${a.has_key ? '<span class="pill ok">Key saved</span> It is stored encrypted in your database. Paste a new one only to replace it.' : 'Make a free account at <b>resend.com</b>, go to <b>API Keys → Create API Key</b>, and paste it here. It is stored encrypted and never shown again.'}</p>
     <div class="row"><input id="al-k" type="password" autocomplete="off" placeholder="re_..." class="grow"><button type="button" class="sec" id="al-ksave">Save key</button></div>
-    <div class="row" style="margin-top:12px"><button type="button" class="sec" id="al-t1">Send a test morning alert</button><button type="button" class="sec" id="al-t2">Send a test backup</button>${v22 ? '<button type="button" class="sec" id="al-t3">Send a test overtime alert</button>' : ''}</div>
+    <div class="row" style="margin-top:12px"><button type="button" class="sec" id="al-t1">Send a test morning alert</button><button type="button" class="sec" id="al-t2">Send a test backup</button>${v22 ? '<button type="button" class="sec" id="al-t3">Send a test overtime alert</button>' : ''}${a.problems !== undefined ? '<button type="button" class="sec" id="al-t4">Send a test problems email</button>' : ''}</div>
     ${a.cron ? '' : '<p class="pill warn" style="display:block;margin-top:10px">Automatic sending is off because the pg_cron extension isn\'t on. In Supabase go to Database → Extensions, turn on pg_cron, then run the database script again.</p>'}
     <div class="err" id="al-err"></div>`;
   const err = t => $('#al-err').textContent = t || '';
   $('#al-save').onclick = async () => { err(); const args = { p_email: $('#al-e').value, p_morning: $('#al-m').checked, p_backup: $('#al-b').checked, p_from: $('#al-f').value };
     if (v22) { const near = Number($('#al-on').value), over = Number($('#al-oo').value); if (!(near > 0) || !(over >= 0)) return err('Check the overtime hours.'); Object.assign(args, { p_overtime: $('#al-o').checked, p_ot_near: near, p_ot_over: over }); }
+    if ($('#al-p')) { const y = await db().rpc('set_alert_flag', { p_name: 'problems', p_on: $('#al-p').checked }); if (y.error) return err(errMsg(y.error)); }
     const x = await db().rpc('set_alerts', args); if (x.error) return err(errMsg(x.error)); toast('Email settings saved', 'ok'); };
   $('#al-ksave').onclick = async () => { err(); const k = $('#al-k').value.trim(); if (!k) return err('Paste the key first.'); const x = await db().rpc('set_resend_key', { p_key: k }); $('#al-k').value = ''; if (x.error) return err(errMsg(x.error)); toast('Key saved', 'ok'); alertsCard(); };
   const test = async which => { err(); const x = await db().rpc('send_test_email', { p_which: which }); if (x.error) return err(errMsg(x.error));
     if (x.data === 'sent') toast('Sent. Check your inbox (and spam) in a minute.', 'ok', 6000); else err(x.data === 'email not set up' ? 'Save the email address and the Resend key first.' : String(x.data)); };
-  $('#al-t1').onclick = () => test('morning'); $('#al-t2').onclick = () => test('backup'); if ($('#al-t3')) $('#al-t3').onclick = () => test('overtime');
+  $('#al-t1').onclick = () => test('morning'); $('#al-t2').onclick = () => test('backup'); if ($('#al-t3')) $('#al-t3').onclick = () => test('overtime'); if ($('#al-t4')) $('#al-t4').onclick = () => test('problems');
 }
 function tabSettings() {
   const st = settings();

@@ -1547,8 +1547,121 @@ do $$ begin
 exception when others then raise notice 'Could not schedule the overtime email: %', sqlerrm;
 end $$;
 
+-- ===== Version 2.34: clock-in problem log =====
+-- The iPads and phones write a line here when someone tries to clock in and can't, so the office can see why.
+create table if not exists public.clock_issues (
+  id          uuid primary key default gen_random_uuid(),
+  at          timestamptz not null default now(),
+  site_id     uuid references public.sites(id) on delete set null,
+  employee_id uuid references public.employees(id) on delete cascade,
+  device      text not null default 'ipad' check (device in ('ipad', 'phone')),
+  code        text not null check (char_length(code) between 1 and 40),
+  message     text not null check (char_length(message) <= 400),
+  detail      jsonb check (detail is null or pg_column_size(detail) <= 2000),
+  created_by  uuid,
+  emailed_at  timestamptz
+);
+create index if not exists clock_issues_at on public.clock_issues (at desc);
+alter table public.clock_issues enable row level security;
+revoke all on public.clock_issues from anon, authenticated;
+grant select, insert, delete on public.clock_issues to authenticated;
+drop policy if exists fc_issue_insert on public.clock_issues;
+create policy fc_issue_insert on public.clock_issues for insert to authenticated
+  with check (public.fc_role() = 'site' or public.fc_is_admin()
+              or (public.fc_role() = 'mobile' and device = 'phone' and (employee_id is null or employee_id = public.fc_employee())));
+drop policy if exists fc_issue_read on public.clock_issues;
+create policy fc_issue_read on public.clock_issues for select to authenticated using (public.fc_is_admin());
+drop policy if exists fc_issue_delete on public.clock_issues;
+create policy fc_issue_delete on public.clock_issues for delete to authenticated using (public.fc_is_admin());
+create or replace function public.fc_issue_stamp() returns trigger language plpgsql as $$
+begin
+  new.created_by := auth.uid(); new.emailed_at := null;
+  if new.at is null or new.at > now() + interval '5 minutes' or new.at < now() - interval '7 days' then new.at := now(); end if;
+  return new;
+end $$;
+drop trigger if exists fc_issue_stamp on public.clock_issues;
+create trigger fc_issue_stamp before insert on public.clock_issues for each row execute function public.fc_issue_stamp();
+
+alter table public.fc_alerts add column if not exists problems boolean not null default true;
+
+create or replace function public.get_alerts() returns jsonb
+language plpgsql stable security definer set search_path = public, extensions as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  return (select jsonb_build_object(
+      'email', a.email, 'morning', a.morning, 'backup', a.backup, 'from_addr', a.from_addr,
+      'overtime', a.overtime, 'ot_near', a.ot_near, 'ot_over', a.ot_over, 'problems', a.problems,
+      'has_key', exists (select 1 from vault.decrypted_secrets where name = 'resend_api_key' and decrypted_secret not like 'PASTE_%'),
+      'cron', exists (select 1 from pg_extension where extname = 'pg_cron'))
+    from public.fc_alerts a where a.id = 1);
+end $$;
+create or replace function public.set_alert_flag(p_name text, p_on boolean) returns void
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_name = 'problems' then update public.fc_alerts set problems = coalesce(p_on, true) where id = 1;
+  else raise exception 'Unknown setting.'; end if;
+end $$;
+revoke all on function public.set_alert_flag(text, boolean) from public, anon;
+grant execute on function public.set_alert_flag(text, boolean) to authenticated;
+
+-- Email: new clock-in problems since the last email (checked every 10 minutes).
+create or replace function public.fc_issue_alert(p_force boolean default false) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  tz constant text := 'America/New_York';
+  v_on boolean; v_list text := ''; n int := 0; v_total int; r record;
+begin
+  select problems into v_on from public.fc_alerts where id = 1;
+  if not coalesce(v_on, false) and not p_force then return 'off'; end if;
+  delete from public.clock_issues where at < now() - interval '45 days';
+  select count(*) into v_total from public.clock_issues i
+   where i.at > now() - interval '24 hours' and (p_force or i.emailed_at is null);
+  if v_total = 0 and not p_force then return 'nothing new'; end if;
+  for r in
+    select i.at, i.device, i.message, e.name as emp, s.name as site, i.detail ->> 'closest' as closest
+    from public.clock_issues i
+    left join public.employees e on e.id = i.employee_id
+    left join public.sites s on s.id = i.site_id
+    where i.at > now() - interval '24 hours' and (p_force or i.emailed_at is null)
+    order by i.at desc limit 40
+  loop
+    n := n + 1;
+    v_list := v_list || '<li><b>' || to_char(r.at at time zone tz, 'Dy HH12:MI AM') || '</b> · ' ||
+      fc_html(case when r.device = 'phone' then 'Phone' else coalesce(r.site, 'iPad') end) || ' · <b>' ||
+      fc_html(coalesce(r.emp, case when r.closest is not null then 'Maybe ' || r.closest else 'Unknown person' end)) || '</b><br>' ||
+      fc_html(r.message) || '</li>';
+  end loop;
+  if not public.fc_send(
+      'Time clock: ' || case when v_total = 0 then 'no clock-in problems' else v_total || ' clock-in problem' || case when v_total = 1 then '' else 's' end end,
+      '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Someone had trouble clocking in or out</h3>' ||
+      case when n > 0 then '<ul>' || v_list || '</ul>' || case when v_total > n then '<p>…and ' || (v_total - n) || ' more.</p>' else '' end else '<p>Nothing in the last 24 hours.</p>' end ||
+      '<p>Open the <b>Problems</b> tab in the time clock for what to do about each one. If someone still needs to be clocked in, use Clock in/out.</p>' ||
+      '<p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then
+    return 'email not set up';
+  end if;
+  if not p_force then update public.clock_issues set emailed_at = now() where emailed_at is null and at > now() - interval '24 hours'; end if;
+  return 'sent';
+end $$;
+revoke all on function public.fc_issue_alert(boolean) from public, anon, authenticated;
+
+create or replace function public.send_test_email(p_which text) returns text
+language plpgsql security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if p_which = 'backup' then return public.fc_weekly_backup(true); end if;
+  if p_which = 'overtime' then return public.fc_overtime_alert(true); end if;
+  if p_which = 'problems' then return public.fc_issue_alert(true); end if;
+  return public.fc_morning_alert(true);
+end $$;
+
+do $$ begin
+  perform cron.schedule('fc-issue-alert', '*/10 * * * *', 'select public.fc_issue_alert(false)');
+exception when others then raise notice 'Could not schedule the problems email: %', sqlerrm;
+end $$;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 22 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 23 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
