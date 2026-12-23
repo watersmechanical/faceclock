@@ -107,7 +107,8 @@ function must(r) { if (r.error) throw r.error; return r.data; }
 const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [], gc: [], gcl: [], gcf: [], dbv: 0 };
 const A = { tab: 'pos', f: { q: '', status: '', job: '' } };
 const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 9, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
-  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glAccounts: '', cardVendors: 'American Express\nQueensborough', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
+  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glAccounts: '', cardVendors: 'American Express\nQueensborough', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', gcRate: 1196.59, gcJobs: {},
+  gcClause: 'For each day beyond {date}, Waters Mechanical reserves its rights for equitable adjustment at the rate of {rate} per calendar day for general conditions.', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
 const S = () => ({ ...DEF, ...(D.set || {}) });
 async function loadAll() {
   const [v, j, p, c, l, s, fl] = await Promise.all([
@@ -854,7 +855,7 @@ function viewSettings() {
     const r = await sb.rpc('po_ai_set_key', { p_key: '' }); if (r.error) return aiErr(errMsg(r.error)); await refresh(); toast('Key removed', 'ok'); };
   $('#s-save').onclick = async () => {
     const next = Math.floor(num($('#s-next').value)); if (!(next > 0)) return $('#s-err').textContent = 'Check the next PO number.';
-    const data = { company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), costCodes: $('#s-codes').value.trim(), glAccounts: $('#s-gls').value.trim(), cardVendors: $('#s-cards').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked, glExport: $('#s-gl').checked, printPrefix: $('#s-pre').value.trim(), printLogo: $('#s-logo').checked, aiModel: S().aiModel };
+    const data = { ...D.set, company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), costCodes: $('#s-codes').value.trim(), glAccounts: $('#s-gls').value.trim(), cardVendors: $('#s-cards').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked, glExport: $('#s-gl').checked, printPrefix: $('#s-pre').value.trim(), printLogo: $('#s-logo').checked, aiModel: S().aiModel };
     const r = await sb.from('po_settings').update({ data, next_no: next }).eq('id', 1); if (r.error) return $('#s-err').textContent = errMsg(r.error);
     await refresh(); toast('Settings saved', 'ok');
   };
@@ -1020,6 +1021,31 @@ function gcTotals(lines, ohPct) {
   return { cost, price, oh, total, profit, pct: total ? Math.round(profit / total * 100) : 0, hours: r2(lines.reduce((a, l) => a + num(l.hours), 0)) };
 }
 const gcTotal = c => gcTotals(gcLines(c.id), c.overhead_pct).total;
+// The standing line on every request: each job has its own contract date, and its own daily rate when it differs from the usual one
+const longDate = d => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(d || ''); if (!m) return ''; const n = Number(m[3]), th = n % 10 === 1 && n !== 11 ? 'st' : n % 10 === 2 && n !== 12 ? 'nd' : n % 10 === 3 && n !== 13 ? 'rd' : 'th';
+  return `${['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'][Number(m[2]) - 1]} ${n}${th}, ${m[1]}`; };
+const gcJobSet = id => (S().gcJobs || {})[id] || {};
+const gcRate = id => num(gcJobSet(id).rate) || num(S().gcRate);
+function gcClause(c) { const j = gcJobSet(c.job_id); if (!j.date || !gcRate(c.job_id)) return ''; return String(S().gcClause || DEF.gcClause).replace(/\{date\}/g, longDate(j.date)).replace(/\{rate\}/g, money(gcRate(c.job_id))); }
+const gcOwnClause = c => /equitable\s+adjustment/i.test((c.description || '') + ' ' + (c.sched_notes || ''));   // older ones already have it typed in
+function gcDates(after) {
+  const s = S(), withCo = new Set(D.gc.map(c => c.job_id)), jobs = D.jobs.filter(j => j.active || withCo.has(j.id));
+  const m = modal(`<h2>Contract dates</h2><p class="small muted" style="margin-top:0">This line prints on every change order request, with the job's own contract date. A job with no date here prints without the line.</p>
+    <label>Wording ({date} and {rate} are filled in for each job)</label><textarea id="gk-text" rows="3">${esc(s.gcClause)}</textarea>
+    <label>Usual rate per calendar day</label><input id="gk-rate" class="num" inputmode="decimal" style="max-width:140px" value="${esc(num(s.gcRate) ? num(s.gcRate).toFixed(2) : '')}">
+    <div class="tablewrap" style="margin-top:10px;max-height:46vh;overflow:auto"><table><tr><th>Job</th><th style="width:160px">Contract date</th><th style="width:150px">Rate, if different</th></tr>
+      ${jobs.map(j => { const x = gcJobSet(j.id); return `<tr data-j="${j.id}"><td>${esc(jobLabel(j.id))}</td><td><input type="date" data-d value="${esc(x.date || '')}"></td><td><input data-r class="num" inputmode="decimal" placeholder="usual" value="${esc(num(x.rate) ? num(x.rate).toFixed(2) : '')}"></td></tr>`; }).join('')}</table></div>
+    <div class="err" id="gk-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="gk-save">Save</button></div>`);
+  $('#gk-save', m.el).onclick = async () => {
+    const text = $('#gk-text', m.el).value.trim(), rate = num($('#gk-rate', m.el).value), e = t => { $('#gk-err', m.el).textContent = t; };
+    if (!/\{date\}/.test(text)) return e('Keep {date} in the wording so each job\'s contract date is filled in.');
+    if (!(rate > 0)) return e('Enter the usual rate per calendar day.');
+    const map = { ...(S().gcJobs || {}) };
+    $$('[data-j]', m.el).forEach(tr => { const d = $('[data-d]', tr).value, r = num($('[data-r]', tr).value); if (d || r > 0) map[tr.dataset.j] = { date: d || '', ...(r > 0 ? { rate: r } : {}) }; else delete map[tr.dataset.j]; });
+    const data = { ...D.set, gcClause: text, gcRate: rate, gcJobs: map }, r = await sb.from('po_settings').update({ data }).eq('id', 1); if (r.error) return e(errMsg(r.error));
+    D.set = data; m.close(); toast('Contract dates saved', 'ok'); if (after) after(); else render();
+  };
+}
 const gcBlank = () => ({ description: '', qty: 1, um: 'Each', unit_cost: 0, markup_pct: 0, hours: '', cost_code: '', cost_class: '' });
 function viewGc() {
   if (D.dbv < 27) { $('#view').innerHTML = '<div class="card"><h2>Change orders to the GC</h2><p>One more step: open the time clock admin, click <b>Copy database script</b> on the yellow bar, and run it in Supabase. Then reload this page.</p></div>'; return; }
@@ -1030,7 +1056,7 @@ function viewGc() {
   $('#view').innerHTML = `<div class="card"><div class="row">
       <div><label>Job</label><select id="g-job"><option value="">All jobs</option>${D.jobs.filter(j => j.active || jobsWith.includes(j.id)).map(j => `<option value="${j.id}" ${f.job === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select></div>
       <div><label>Status</label><select id="g-st"><option value="">All</option>${Object.entries(GC_STATUS).map(([k, v]) => `<option value="${k}" ${f.status === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select></div>
-      <span class="grow"></span><input type="file" id="g-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="g-imp" title="Brings in change orders from a file, keeping their numbers">Import…</button><button type="button" class="sec" id="g-csv">Download log (CSV)</button><button type="button" class="sec" id="g-print">Print log</button><button type="button" id="g-new">+ New change order</button></div></div>
+      <span class="grow"></span><input type="file" id="g-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="g-imp" title="Brings in change orders from a file, keeping their numbers">Import…</button><button type="button" class="sec" id="g-dates" title="The contract date for each job, printed on every change order request">Contract dates</button><button type="button" class="sec" id="g-csv">Download log (CSV)</button><button type="button" class="sec" id="g-print">Print log</button><button type="button" id="g-new">+ New change order</button></div></div>
     <div class="card"><div class="row" style="gap:24px;margin-bottom:8px"><div><div class="small muted">Approved</div><b>${money(sumBy('approved'))}</b></div><div><div class="small muted">Pending</div><b>${money(sumBy('pending'))}</b></div><div><div class="small muted">Estimates</div><b>${money(sumBy('estimate'))}</b></div><div><div class="small muted">Rejected</div><b>${money(sumBy('rejected'))}</b></div></div>
       ${rows.length ? `<div class="tablewrap"><table><tr><th>Job</th><th>CO no</th><th>Title</th><th>Date</th><th>GC's no</th><th class="num">Days</th><th class="num">Total price</th><th>Status</th></tr>
         ${rows.map(c => `<tr class="click" data-gc="${c.id}"><td>${esc(jobLabel(c.job_id))}</td><td><b>${c.co_no}</b></td><td>${esc(c.title)}${D.gcf.some(x => x.change_id === c.id) ? ' <span title="Has documents">📎</span>' : ''}</td><td>${mdy(c.co_date)}</td><td>${esc(c.gc_ref || '')}</td><td class="num">${c.sched_days || ''}</td><td class="num"><b>${money(gcTotal(c))}</b></td><td>${gcPill(c)}</td></tr>`).join('')}</table></div>`
@@ -1039,7 +1065,7 @@ function viewGc() {
   $$('[data-gc]').forEach(tr => tr.onclick = () => gcOpen(tr.dataset.gc));
   const logRows = () => [['Job', 'CO no', 'Title', 'Date', 'Status', "GC's no", 'Reason', 'Schedule days', 'Price subtotal', 'Overhead', 'Total price', 'Our cost', 'Profit']].concat(rows.map(c => { const t = gcTotals(gcLines(c.id), c.overhead_pct);
     return [jobLabel(c.job_id), c.co_no, c.title, mdy(c.co_date), GC_STATUS[c.status][0], c.gc_ref || '', c.reason || '', c.sched_days || '', t.price.toFixed(2), t.oh.toFixed(2), t.total.toFixed(2), t.cost.toFixed(2), t.profit.toFixed(2)]; }));
-  $('#g-csv').onclick = () => download(`change-order-log-${today()}.csv`, csvText(logRows()));
+  $('#g-csv').onclick = () => download(`change-order-log-${today()}.csv`, csvText(logRows())); $('#g-dates').onclick = () => gcDates();
   $('#g-imp').onclick = () => { $('#g-imp-file').value = ''; $('#g-imp-file').click(); };
   $('#g-imp-file').onchange = async ev => { const fl = ev.target.files[0]; if (!fl) return; let list; try { list = JSON.parse(await fl.text()); if (!Array.isArray(list)) throw 0; } catch (e) { return toast('That file is not a change order import file.', 'bad', 5000); } gcImport(list); };
   $('#g-print').onclick = () => { const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000); const lr = logRows();
@@ -1098,6 +1124,7 @@ function viewGcEdit() {
     <label>Description of the change (prints on the request)</label><textarea id="g-desc" rows="3" ${dis}>${v('description')}</textarea>
     <div class="grid"><div><label>Schedule impact (working days)</label><input id="g-days" class="num" inputmode="numeric" value="${v('sched_days')}" ${dis}></div>
       <div style="grid-column:span 2"><label>Schedule impact notes (prints on the request)</label><textarea id="g-snote" rows="2" ${dis}>${v('sched_notes')}</textarea></div></div>
+    <div class="small" id="g-clause" style="margin-top:6px">${gcOwnClause(c) ? '<span class="muted">This change order\'s own wording already has the equitable adjustment line, so it is not added a second time.</span>' : gcClause(c) ? `<span class="muted">Also prints on the request:</span> ${esc(gcClause(c))} <a href="#" id="g-cdates">Change</a>` : `<span class="pill warn">No contract date</span> Job ${esc(job(c.job_id).code || '')} has no contract date yet, so the equitable adjustment line will not print. <a href="#" id="g-cdates">Set the contract date</a>`}</div>
     <h3>Scope of work and pricing</h3>
     <datalist id="dl-codes">${lists.codes.map(([k, n]) => `<option value="${esc(k)}">${esc(n)}</option>`).join('')}</datalist><datalist id="dl-classes">${lists.classes.map(([k, n]) => `<option value="${esc(k)}">${esc(n)}</option>`).join('')}</datalist>
     <div id="g-lines"></div>
@@ -1130,6 +1157,7 @@ function viewGcEdit() {
   };
   draw(); $('#g-oh').oninput = tot;
   $('#g-back').onclick = () => { A.gc = null; render(); };
+  if ($('#g-cdates')) $('#g-cdates').onclick = ev => { ev.preventDefault(); if (!locked) read(); gcDates(() => render()); };
   const save = async sent => {
     read(); err(); if (!c.title.trim()) return err('Give the change order a title.'); if (!c.co_date) return err('Enter the date.');
     const lines = E.lines.filter(l => String(l.description || '').trim()).map(l => ({ description: String(l.description).trim(), qty: num(l.qty) || 1, um: String(l.um || '').trim(), unit_cost: num(l.unit_cost), markup_pct: num(l.markup_pct), hours: String(l.hours == null ? '' : l.hours).trim() === '' ? null : num(l.hours), cost_code: codeClean(l.cost_code), cost_class: codeClean(l.cost_class) }));
@@ -1161,7 +1189,7 @@ function viewGcEdit() {
 }
 // The request that goes to the GC: prices only. Cost, markup, cost codes and the office note are left off.
 async function gcPrint(c, lines) {
-  const s = S(), t = gcTotals(lines, c.overhead_pct), nl = x => esc(x || '').replace(/\n/g, '<br>');
+  const s = S(), t = gcTotals(lines, c.overhead_pct), nl = x => esc(x || '').replace(/\n/g, '<br>'), clause = gcOwnClause(c) ? '' : gcClause(c);
   const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000);
   const logo = s.printLogo ? await logoData() : '';
   w.document.write(`<!DOCTYPE html><html><head><title>Change order ${c.co_no} - Job ${esc(job(c.job_id).code || '')}</title><style>
@@ -1179,6 +1207,7 @@ async function gcPrint(c, lines) {
       ${lines.map((l, i) => { const up = r2(num(l.unit_cost) * (1 + num(l.markup_pct) / 100)); return `<tr><td>${i + 1}</td><td>${esc(l.description)}</td><td class="r">${num(l.qty)}</td><td>${esc(l.um || '')}</td><td class="r">${money(up)}</td><td class="r">${money(r2(num(l.qty) * num(l.unit_cost) * (1 + num(l.markup_pct) / 100)))}</td></tr>`; }).join('')}</table>
     <table class="tot" style="width:320px;margin-left:auto;margin-top:8px"><tr><td>Subtotal</td><td class="r">${money(t.price)}</td></tr>${t.oh ? `<tr><td>Overhead (${num(c.overhead_pct)}%)</td><td class="r">${money(t.oh)}</td></tr>` : ''}<tr><td><b>Total ${t.total < 0 ? 'credit' : 'add'} to contract</b></td><td class="r"><b>${money(t.total)}</b></td></tr></table>
     ${num(c.sched_days) || c.sched_notes ? `<p><b>Schedule impact:</b> ${num(c.sched_days) ? num(c.sched_days) + ' working day' + (num(c.sched_days) === 1 ? '' : 's') : ''}${c.sched_notes ? '<br>' + nl(c.sched_notes) : ''}</p>` : ''}
+    ${clause ? `<p>${esc(clause)}</p>` : ''}
     <p style="font-size:11.5px;color:#333">Work covered by this request will proceed on written approval. Please sign and return one copy.</p>
     <table class="top sig"><tr><td style="width:48%">Submitted by: ______________________________<br><span style="font-size:11px">${nl(s.company.split('\n')[0])}</span><br><br>Date: ____________</td><td style="width:4%"></td>
       <td style="width:48%">Approved by: ______________________________<br><span style="font-size:11px">${esc(c.gc_name || 'General contractor')}</span><br><br>Date: ____________</td></tr></table>
