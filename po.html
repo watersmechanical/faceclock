@@ -11,6 +11,7 @@
   * { box-sizing: border-box; }
   body { margin:0; font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--soft); }
   header { background:#0f172a; color:#fff; padding:12px 20px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  a.btnlink { display:inline-block; background:#0d9488; color:#fff; text-decoration:none; font-weight:700; font-size:13px; border-radius:8px; padding:6px 12px; white-space:nowrap; } a.btnlink:hover { filter:brightness(1.1); }
   #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; margin-left:8px; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; }
   header b { font-size:18px; } header .grow { flex:1; }
   header button { background:#334155; }
@@ -952,7 +953,7 @@ function viewTickets() {
     return `<option value="">Choose the PO</option>${same.length ? `<optgroup label="Job ${esc(jobLabel(t.job_id))}">${same.map(o).join('')}</optgroup>` : ''}${rest.length ? `<optgroup label="Other jobs">${rest.map(o).join('')}</optgroup>` : ''}`; };
   $('#view').innerHTML = `<div class="card"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Delivery tickets</h2>
       <select id="tk-f" style="width:auto"><option value="need" ${A.tk === 'need' ? 'selected' : ''}>Need a PO (${need})</option><option value="prob" ${A.tk === 'prob' ? 'selected' : ''}>Missing or damaged (${D.tickets.filter(t => t.problem).length})</option><option value="all" ${A.tk === 'all' ? 'selected' : ''}>All (${D.tickets.length})</option></select>
-      <button type="button" class="sm" id="tk-add">+ Add a ticket</button><button type="button" class="sec sm" id="tk-re">Refresh</button></div>
+      <button type="button" class="sm" id="tk-add">+ Add a ticket</button><a class="btnlink" href="ticket.html" target="_blank" rel="noopener" title="Opens the page foremen use to send a ticket from their phone">Open the foreman upload page</a><button type="button" class="sec sm" id="tk-re">Refresh</button></div>
     <p class="small muted" style="margin:6px 0 10px">The office can add one here with <b>+ Add a ticket</b>. Foremen send these from <b>${esc(location.origin + location.pathname.replace(/[^/]*$/, ''))}ticket.html</b>. A ticket with a PO number that can be read is put on that PO's documents by itself. The rest wait here.</p>
     ${rows.length ? `<div class="tablewrap"><table><tr><th>Sent</th><th>Job</th><th>On the ticket</th><th>From the foreman</th><th>PO</th><th></th></tr>${rows.map(t => { const po = D.pos.find(p => p.id === t.po_id); return `<tr data-tk="${t.id}">
       <td><b>${esc(stamp(t.created_at))}</b><div class="small muted">${esc(t.employee_name || '')}</div></td><td>${esc(jobLabel(t.job_id))}</td><td class="small">${ticketRead(t)}</td>
@@ -989,6 +990,7 @@ async function start() {
     if (v.error || v.data < NEED_DB) { $('#out').hidden = false; return err('One more step: open the time clock admin, click "Copy database script" on the yellow bar, and run it in Supabase. Then reload this page.'); }
     await loadAll();
   } catch (e) { $('#out').hidden = false; return err(errMsg(e)); }
+  if (/^#(tickets|vendors|export|settings)$/.test(location.hash) && !start.linked) { A.tab = location.hash.slice(1); start.linked = true; }
   $('#signin').hidden = true; $('#app').hidden = false; $('#out').hidden = false; $('#nav').hidden = false; $('#who').textContent = session.user.email; render();
 }
 $('#si').onsubmit = async e => {
