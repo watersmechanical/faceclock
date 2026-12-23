@@ -99,18 +99,19 @@ function download(name, text, type) { const a = document.createElement('a'); a.h
 function must(r) { if (r.error) throw r.error; return r.data; }
 
 /* ---------- data ---------- */
-const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {} };
+const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [] };
 const A = { tab: 'pos', f: { q: '', status: '', job: '' } };
 const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 9, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
   costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
 const S = () => ({ ...DEF, ...(D.set || {}) });
 async function loadAll() {
   const [v, j, p, c, l, s, fl] = await Promise.all([
-    sb.from('po_vendors').select('*').order('name'), sb.from('jobs').select('id,code,name,active,cost_codes').order('code'),
+    sb.from('po_vendors').select('*').order('name'), sb.from('jobs').select('id,code,name,active,cost_codes,site_id').order('code'),
     sb.from('pos').select('*').order('created_at', { ascending: false }), sb.from('po_changes').select('*').order('co_no'),
     sb.from('po_lines').select('*').order('line_no'), sb.from('po_settings').select('*').eq('id', 1).maybeSingle(), sb.from('po_files').select('*').order('uploaded_at')]);
   D.files = must(fl); D.vendors = must(v); D.jobs = must(j); D.pos = must(p); D.changes = must(c); D.lines = must(l);
   const st = must(s) || {}; D.set = st.data || {}; D.nextNo = st.next_no || 1001;
+  const si = await sb.from('sites').select('id,name,address'); D.sites = si.error ? [] : si.data;
   const ai = await sb.rpc('po_ai_status'); D.ai = (!ai.error && ai.data) || {};
   await sb.rpc('po_tickets_sync');   // picks up answers from the reader for tickets sent since last time
   const [tk, tp] = await Promise.all([sb.from('po_tickets').select('*').order('created_at'), sb.from('po_ticket_pages').select('id,ticket_id,page_no,mime,file_id').order('page_no')]);
@@ -120,6 +121,18 @@ async function loadAll() {
 }
 const vendor = id => D.vendors.find(x => x.id === id) || {};
 const job = id => D.jobs.find(x => x.id === id) || {};
+// Ship-to: the job's site address by default, or the office. Either can be typed over.
+const OFFICE_SHIP = 'Waters Mechanical, Inc.\n802 Walter L Dasher Road\nGlennville, GA 30427';
+const officeShip = () => S().shipTo || OFFICE_SHIP;
+const jobAddress = id => { const j = job(id), st = D.sites.find(x => x.id === j.site_id); return st && String(st.address || '').trim() ? String(st.address).trim() : ''; };
+function jobShip(id) {
+  const j = job(id), a = jobAddress(id); if (!j.id || !a) return '';
+  const cut = a.indexOf(','), lines = cut > 0 && !a.includes('\n') ? [a.slice(0, cut).trim(), a.slice(cut + 1).trim()] : a.split('\n').map(x => x.trim());
+  return [S().company.split('\n')[0], `Job ${j.code}${j.name ? ' · ' + j.name : ''}`].concat(lines).filter(Boolean).join('\n');
+}
+const sameText = (a, b) => String(a || '').replace(/\s+/g, ' ').trim() === String(b || '').replace(/\s+/g, ' ').trim();
+// While the ship-to still follows the job (E.ship === 'job'), changing the job changes the address
+function syncShip(E) { if (E.ship === 'job') E.po.ship_to = jobShip(E.po.job_id) || officeShip(); }
 const jobLabel = id => { const j = job(id); return j.code ? j.code + (j.name ? ' · ' + j.name : '') : ''; };
 const linesOf = (poId, co) => D.lines.filter(l => l.po_id === poId && l.co_no === co).sort((a, b) => a.line_no - b.line_no);
 const sum = a => r2(a.reduce((t, l) => t + Number(l.amount || 0), 0));
@@ -181,14 +194,15 @@ const capText = (f, val) => { const k = String(val || '').trim().split(/\s/)[0];
 function newPo(kind) {
   if (!D.vendors.some(v => v.active)) return toast('Add a vendor first (Vendors tab)', 'bad', 4000);
   const s = S();
-  A.edit = { po: { kind, vendor_id: '', job_id: '', po_date: today(), delivery_date: '', description: '', ship_to: s.shipTo, instructions: '', terms: s.terms, retainage_pct: kind === 'sub' ? 10 : 0, tax_pct: Number(s.taxPct) || 0, status: 'draft' }, lines: [blankLine()], co: null };
+  A.edit = { po: { kind, vendor_id: '', job_id: '', po_date: today(), delivery_date: '', description: '', ship_to: officeShip(), instructions: '', terms: s.terms, retainage_pct: kind === 'sub' ? 10 : 0, tax_pct: Number(s.taxPct) || 0, status: 'draft' }, lines: [blankLine()], co: null, ship: 'job' };
   render();
 }
 function openPo(id, coNo) {
   const po = D.pos.find(p => p.id === id); if (!po) return;
   const co = coNo ? D.changes.find(c => c.po_id === id && c.co_no === coNo) : null;
   const lines = linesOf(id, co ? co.co_no : 0).map(l => ({ ...l }));
-  A.edit = { po: { ...po }, lines: lines.length ? lines : [blankLine(null, vendor(po.vendor_id))], co: co ? { ...co } : null };
+  const js = jobShip(po.job_id), ship = !String(po.ship_to || '').trim() || (js && sameText(po.ship_to, js)) ? 'job' : sameText(po.ship_to, officeShip()) ? 'office' : 'custom';
+  A.edit = { po: { ...po }, lines: lines.length ? lines : [blankLine(null, vendor(po.vendor_id))], co: co ? { ...co } : null, ship };
   render();
 }
 function codeLists(jobId) {
@@ -251,7 +265,8 @@ function viewEdit() {
       ${po.kind === 'sub' ? `<div><label>Retainage %</label><input id="e-ret" class="num" inputmode="decimal" value="${esc(po.retainage_pct)}" ${locked ? 'disabled' : ''}></div>` : ''}
     </div>
     <label>Description (shows in Foundation)</label><input id="e-desc" maxlength="60" value="${esc(po.description || '')}" ${locked ? 'disabled' : ''} placeholder="e.g. Ductwork for level 2">
-    <div class="grid"><div><label>Ship to</label><textarea id="e-ship" rows="3" ${locked ? 'disabled' : ''}>${esc(po.ship_to || '')}</textarea></div>
+    <div class="grid"><div><label>Ship to</label>${locked ? '' : `<div class="row" style="gap:6px;margin-bottom:4px"><button type="button" class="sm ${E.ship === 'job' ? '' : 'sec'}" id="ship-job">Job site</button><button type="button" class="sm ${E.ship === 'office' ? '' : 'sec'}" id="ship-off">Office</button><span class="small muted" style="align-self:center">${E.ship === 'custom' ? 'Typed in' : ''}</span></div>`}
+      <textarea id="e-ship" rows="4" ${locked ? 'disabled' : ''}>${esc(po.ship_to || '')}</textarea>${!locked && E.ship === 'job' && po.job_id && !jobAddress(po.job_id) ? '<div class="small" style="color:var(--warn)">This job has no site address yet, so the office address is shown. Add the address under Sites in the time clock, and set the job\'s Job site.</div>' : !locked && E.ship === 'job' && !po.job_id ? '<div class="small muted">Changes to the job site address when you choose the job.</div>' : ''}</div>
       <div><label>Instructions to the vendor</label><textarea id="e-ins" rows="3" ${locked ? 'disabled' : ''}>${esc(po.instructions || '')}</textarea></div></div>
     <h3>Items</h3>
     <datalist id="dl-codes">${lists.codes.map(([c, n]) => `<option value="${esc(c)}">${esc(n)}</option>`).join('')}</datalist>
@@ -280,7 +295,12 @@ function viewEdit() {
     $('#t-sub').textContent = money(sub); $('#t-tax').textContent = money(tax); $('#t-tot').textContent = money(sub + tax); };
   const drawLines = () => { $('#lines').innerHTML = linesTable(E.lines, locked, false); wireLines(E.lines, tot, drawLines, () => vendor($('#e-vendor').value)); tot(); };
   drawLines(); $('#e-tax').oninput = tot;
-  $('#e-job').onchange = () => { read(); render(); };
+  $('#e-job').onchange = () => { read(); syncShip(E); render(); };
+  if ($('#ship-job')) {
+    $('#ship-job').onclick = () => { read(); E.ship = 'job'; syncShip(E); render(); };
+    $('#ship-off').onclick = () => { read(); E.ship = 'office'; po.ship_to = officeShip(); render(); };
+    $('#e-ship').oninput = () => { if (E.ship !== 'custom') { E.ship = 'custom'; $('#ship-job').className = 'sm sec'; $('#ship-off').className = 'sm sec'; } };
+  }
   $('#e-vendor').onchange = () => { read(); const v = vendor(po.vendor_id); vendorDefaults(E.lines, v); if (v.terms && (!po.terms || po.terms === S().terms)) po.terms = v.terms; render(); };
   $('#back').onclick = () => { A.edit = null; render(); };
   const err = t => { $('#e-err').textContent = t || ''; };
@@ -296,7 +316,7 @@ function viewEdit() {
         if (A.edit !== E) return;
         if (q.readable === false) throw new Error('That does not look like a quote: ' + String(q.problem || 'it could not be read').slice(0, 200));
         if ($('#e-vendor')) read();
-        applyQuote(E, q, f.name); E.pending = (E.pending || []).filter(x => x.name !== f.name).concat([f]);
+        applyQuote(E, q, f.name); syncShip(E); E.pending = (E.pending || []).filter(x => x.name !== f.name).concat([f]);
         E.reading = false; D.ai.month = (D.ai.month || 0) + 1; render(); toast('Filled in from the quote. Check it over.', 'ok', 4000);
       } catch (x) { E.reading = false; if (A.edit !== E) return; if ($('#ai-read')) $('#ai-read').disabled = false; if ($('#ai-box')) $('#ai-box').innerHTML = `<div class="ai w"><b>The quote was not read.</b> ${esc(errMsg(x))}</div>`; }
     };
@@ -740,7 +760,7 @@ function viewSettings() {
         <label style="font-weight:normal;margin:8px 0 0"><input type="checkbox" id="s-logo" ${s.printLogo ? 'checked' : ''}> Put the Waters Mechanical logo at the top of the printed copy</label></div>
       <div><label>Usual terms</label><input id="s-terms" value="${esc(s.terms)}"></div><div><label>Usual sales tax %</label><input id="s-tax" class="num" inputmode="decimal" value="${esc(s.taxPct)}"></div></div>
     <div class="grid"><div><label>Company name and address (top of the printed PO)</label><textarea id="s-co" rows="5">${esc(s.company)}</textarea></div>
-      <div><label>Usual ship-to address</label><textarea id="s-ship" rows="5">${esc(s.shipTo)}</textarea></div>
+      <div><label>Office ship-to address</label><textarea id="s-ship" rows="5">${esc(officeShip())}</textarea><div class="small muted">POs ship to the job's site address unless you click Office on the PO.</div></div>
       <div><label>Cost classes (one per line: number - name)</label><textarea id="s-cc" rows="5">${esc(s.costClasses)}</textarea></div>
       <div><label>Cost codes (one per line: number - description)</label><textarea id="s-codes" rows="5">${esc(s.costCodes)}</textarea></div></div>
     <label>Note printed at the bottom of every PO</label><textarea id="s-notes" rows="2">${esc(s.notes)}</textarea>
