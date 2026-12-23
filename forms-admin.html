@@ -13,6 +13,8 @@
   body { margin:0; font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--soft); }
   header { background:#0f172a; color:#fff; padding:14px 20px; display:flex; gap:12px; align-items:center; }
   header b { font-size:18px; } header button { margin:0 0 0 auto; width:auto; padding:6px 14px; background:#334155; }
+  #nav { margin-left:auto; } #nav:not([hidden]) + button { margin-left:6px; }
+  #nav a { color:#e2e8f0; text-decoration:none; border:1px solid #475569; border-radius:8px; padding:5px 10px; font-size:13px; font-weight:600; margin-left:6px; } #nav a:hover { background:#1e293b; }
   main { max-width:900px; margin:24px auto; padding:0 16px 40px; }
   .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:16px; }
   .narrow { max-width:440px; margin-left:auto; margin-right:auto; }
@@ -36,7 +38,7 @@
 </style>
 </head>
 <body>
-<header><b>Waters Mechanical</b><span class="muted">Employee forms (office)</span><button id="out" hidden>Sign out</button></header>
+<header><b>Waters Mechanical</b><span class="muted">Employee forms (office)</span><span id="nav" hidden><a href="./">Time clock</a><a href="po.html">Purchase orders</a></span><button id="out" hidden>Sign out</button></header>
 <main>
   <div class="card narrow" id="login">
     <h1>Office sign-in</h1>
@@ -47,6 +49,7 @@
       <div class="err" id="lerr"></div>
       <button id="lgo">Sign in</button>
     </form>
+    <div class="err" id="gerr"></div>
   </div>
 
   <div class="card narrow" id="enroll" hidden>
@@ -98,8 +101,13 @@ PO Box 23, Glennville, GA 30427</textarea>
 <script>
 const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
-// Separate storage key and per-tab storage, so this page never signs an iPad out and the session ends when the tab closes.
-const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { storageKey: 'fc-forms-auth', storage: window.sessionStorage, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false } });
+// One office login for the time clock, purchase orders and these forms: this page uses the time clock's own sign-in.
+// Because these forms hold SSNs and bank details, it still asks for the authenticator code each time the page is opened.
+// It never signs a job site iPad out: a device that is not on an office login only gets a message.
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { storageKey: 'fc-device-auth', persistSession: true, autoRefreshToken: true, detectSessionInUrl: false } });
+const kioskDevice = () => { try { return !!JSON.parse(localStorage.getItem('fc.adminKioskSite') || 'null'); } catch (e) { return false; } };
+const codeOk = uid => { try { return sessionStorage.getItem('fc.forms.code') === uid; } catch (e) { return false; } };
+const setCodeOk = uid => { try { uid ? sessionStorage.setItem('fc.forms.code', uid) : sessionStorage.removeItem('fc.forms.code'); } catch (e) { } };
 const KIND = { w4: 'W-4 (federal tax)', g4: 'G-4 (Georgia tax)', i9: 'I-9 Section 1', documents: 'Base access documents', direct_deposit: 'Direct deposit', info_change: 'Address & contact', handbook: 'Handbook acknowledgment' };
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -111,10 +119,17 @@ async function busy(btn, errEl, fn) { errEl.textContent = ''; btn.disabled = tru
 // ---------- sign-in with required two-step ----------
 async function route() {
   const { data: { session } } = await sb.auth.getSession();
-  $('out').hidden = !session;
+  $('out').hidden = !session; $('nav').hidden = !session;
+  $('lf').hidden = false; $('gerr').textContent = '';
   if (!session) return show('login');
+  const who = await sb.from('app_users').select('role').eq('user_id', session.user.id).maybeSingle();
+  if (who.error || !who.data || who.data.role !== 'admin' || kioskDevice()) {
+    $('out').hidden = true; $('nav').hidden = true; $('lf').hidden = true; show('login');
+    $('gerr').textContent = who.error ? 'Could not check this login. Try again.' : 'This device is signed in as a job site time clock, not as the office. Open this page on the office computer.';
+    return;
+  }
   const { data: aal } = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
-  if (aal.currentLevel === 'aal2') return openApp();
+  if (aal.currentLevel === 'aal2' && codeOk(session.user.id)) return openApp();
   const { data: f } = await sb.auth.mfa.listFactors();
   const totp = (f.totp || []).find(x => x.status === 'verified');
   if (totp) { show('mfa'); $('mcode').focus(); return; }
@@ -126,24 +141,29 @@ async function route() {
   show('enroll');
 }
 $('lf').addEventListener('submit', ev => { ev.preventDefault(); busy($('lgo'), $('lerr'), async () => {
-  const { error } = await sb.auth.signInWithPassword({ email: $('email').value.trim(), password: $('pw').value });
+  const { data, error } = await sb.auth.signInWithPassword({ email: $('email').value.trim(), password: $('pw').value });
   if (error) throw new Error('Email or password is wrong.');
-  $('pw').value = ''; await route();
+  $('pw').value = '';
+  const who = await sb.from('app_users').select('role').eq('user_id', data.user.id).maybeSingle();
+  if (who.error || !who.data || who.data.role !== 'admin') { await sb.auth.signOut({ scope: 'local' }); throw new Error('This login is not an office (admin) login.'); }
+  await route();
 }); });
 $('ego').onclick = () => busy($('ego'), $('eerr'), async () => {
   const { error } = await sb.auth.mfa.challengeAndVerify({ factorId: enrollId, code: $('ecode').value.trim() });
   if (error) throw new Error('That code didn\'t work. Check the app and try again.');
-  await route();
+  setCodeOk((await sb.auth.getSession()).data.session.user.id); await route();
 });
 $('mgo').onclick = () => busy($('mgo'), $('merr'), async () => {
   const { data: f } = await sb.auth.mfa.listFactors();
   const totp = (f.totp || []).find(x => x.status === 'verified');
   const { error } = await sb.auth.mfa.challengeAndVerify({ factorId: totp.id, code: $('mcode').value.trim() });
   if (error) throw new Error('That code didn\'t work. Check the app and try again.');
-  $('mcode').value = ''; await route();
+  $('mcode').value = ''; setCodeOk((await sb.auth.getSession()).data.session.user.id); await route();
 });
 $('mcode').addEventListener('keydown', e => { if (e.key === 'Enter') $('mgo').click(); });
-$('out').onclick = async () => { await sb.auth.signOut(); location.reload(); };
+// Signing out here signs the time clock and the PO program out on this computer too (and only on this computer)
+$('out').onclick = async () => { setCodeOk(null); await sb.auth.signOut({ scope: 'local' }); location.reload(); };
+sb.auth.onAuthStateChange(ev => { if (ev === 'SIGNED_OUT' && !$('app').hidden) setTimeout(() => location.reload(), 0); });
 
 // ---------- list ----------
 async function openApp() {

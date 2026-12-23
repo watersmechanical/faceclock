@@ -11,6 +11,7 @@
   * { box-sizing: border-box; }
   body { margin:0; font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--soft); }
   header { background:#0f172a; color:#fff; padding:12px 20px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  #nav a { color:#e2e8f0; text-decoration:none; border:1px solid #475569; border-radius:8px; padding:4px 10px; font-size:13px; font-weight:600; margin-left:6px; } #nav a:hover { background:#1e293b; }
   header b { font-size:18px; } header .grow { flex:1; }
   header button { background:#334155; }
   main { max-width:1200px; margin:18px auto; padding:0 14px 60px; }
@@ -50,7 +51,7 @@
 </style>
 </head>
 <body>
-<header><b>Waters Mechanical</b><span class="muted">Purchase orders and change orders</span><span class="grow"></span><span class="small muted" id="who"></span><button id="out" class="sm" hidden>Sign out</button></header>
+<header><b>Waters Mechanical</b><span class="muted">Purchase orders and change orders</span><span class="grow"></span><span id="nav" hidden><a href="./">Time clock</a><a href="forms-admin.html">Employee forms</a></span><span class="small muted" id="who"></span><button id="out" class="sm" hidden>Sign out</button></header>
 <main>
   <div class="card narrow" id="signin">
     <h1>Office sign-in</h1><p class="muted small">Use your time clock admin email and password.</p>
@@ -69,7 +70,10 @@
 const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
 const NEED_DB = 25;
-const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { storageKey: 'fc-po-auth', storage: window.sessionStorage, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false } });
+// One office login for the time clock, purchase orders and employee forms: this page uses the time clock's own sign-in.
+// It never signs a job site iPad out: a device that is not on an office login only gets a message.
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { storageKey: 'fc-device-auth', persistSession: true, autoRefreshToken: true, detectSessionInUrl: false } });
+const kioskDevice = () => { try { return !!JSON.parse(localStorage.getItem('fc.adminKioskSite') || 'null'); } catch (e) { return false; } };
 
 /* ---------- small helpers ---------- */
 const $ = (s, r) => (r || document).querySelector(s);
@@ -102,7 +106,7 @@ function must(r) { if (r.error) throw r.error; return r.data; }
 const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [] };
 const A = { tab: 'pos', f: { q: '', status: '', job: '' } };
 const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 9, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
-  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
+  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glAccounts: '', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
 const S = () => ({ ...DEF, ...(D.set || {}) });
 async function loadAll() {
   const [v, j, p, c, l, s, fl] = await Promise.all([
@@ -189,7 +193,8 @@ const blankLine = (prev, v) => ({ item_no: '', description: '', qty: 1, um: prev
   gl_account: prev ? prev.gl_account || '' : (v && v.gl_account) || '', cost_code: prev ? prev.cost_code || '' : (v && v.cost_code) || '', cost_class: prev ? prev.cost_class || '' : (v && v.cost_class) || '' });
 // Fill empty G/L account, cost code and cost class on every line from the vendor's defaults (never overwrites what was typed)
 function vendorDefaults(lines, v) { if (!v) return; for (const l of lines) for (const k of ['gl_account', 'cost_code', 'cost_class']) if (!String(l[k] || '').trim() && v[k]) l[k] = v[k]; }
-const CAP = { cost_code: new Map(), cost_class: new Map() };
+const CAP = { cost_code: new Map(), cost_class: new Map(), gl_account: new Map() };
+const glList = () => S().glAccounts.split('\n').map(x => x.trim()).filter(Boolean).map(x => { const m = x.match(/^(\S+)\s*(?:[-–:]\s*)?(.*)$/); return [m[1], m[2] || '']; });
 const capText = (f, val) => { const k = String(val || '').trim().split(/\s/)[0]; return k && CAP[f].get(k) || ''; };
 function newPo(kind) {
   if (!D.vendors.some(v => v.active)) return toast('Add a vendor first (Vendors tab)', 'bad', 4000);
@@ -211,7 +216,7 @@ function codeLists(jobId) {
   for (const c of (job(jobId).cost_codes || [])) if (c && c.code && !codes.get(String(c.code))) codes.set(String(c.code), c.name || '');
   for (const l of D.lines) if (l.cost_code && !codes.has(l.cost_code)) codes.set(l.cost_code, '');
   const classes = S().costClasses.split('\n').map(x => x.trim()).filter(Boolean).map(x => { const m = x.match(/^(\S+)\s*(?:[-–:]\s*)?(.*)$/); return [m[1], m[2] || '']; });
-  CAP.cost_code = codes; CAP.cost_class = new Map(classes);
+  CAP.cost_code = codes; CAP.cost_class = new Map(classes); CAP.gl_account = new Map(glList());
   return { codes: [...codes], classes };
 }
 function linesTable(lines, locked, allowNeg) {
@@ -223,7 +228,7 @@ function linesTable(lines, locked, allowNeg) {
       <td><input data-f="um" value="${esc(l.um || '')}" ${locked ? 'disabled' : ''}></td>
       <td><input data-f="unit_cost" class="num" inputmode="decimal" value="${esc(l.unit_cost)}" ${locked ? 'disabled' : ''}></td>
       <td class="num" data-amt style="padding-top:9px">${money(Number(l.amount || 0))}</td>
-      <td><input data-f="gl_account" value="${esc(l.gl_account || '')}" ${locked ? 'disabled' : ''}></td>
+      <td><input data-f="gl_account" list="dl-gl" value="${esc(l.gl_account || '')}" ${locked ? 'disabled' : ''}><div class="small muted" data-cap="gl_account">${esc(capText('gl_account', l.gl_account))}</div></td>
       <td><input data-f="cost_code" list="dl-codes" value="${esc(l.cost_code || '')}" ${locked ? 'disabled' : ''}><div class="small muted" data-cap="cost_code">${esc(capText('cost_code', l.cost_code))}</div></td>
       <td><input data-f="cost_class" list="dl-classes" value="${esc(l.cost_class || '')}" ${locked ? 'disabled' : ''}><div class="small muted" data-cap="cost_class">${esc(capText('cost_class', l.cost_class))}</div></td>
       <td style="text-align:center;padding-top:9px"><input type="checkbox" data-f="taxable" ${l.taxable ? 'checked' : ''} ${locked ? 'disabled' : ''}></td>
@@ -241,7 +246,7 @@ function wireLines(lines, onChange, redraw, getVendor) {
   $$('[data-del]').forEach(b => b.onclick = () => { lines.splice(Number(b.dataset.del), 1); if (!lines.length) lines.push(blankLine(null, getVendor && getVendor())); redraw(); });
   if ($('#add-line')) $('#add-line').onclick = () => { lines.push(blankLine(lines[lines.length - 1], getVendor && getVendor())); redraw(); const ins = $$('.lines [data-f=description]'); ins[ins.length - 1].focus(); };
 }
-const cleanLines = lines => lines.filter(l => String(l.description || '').trim()).map(l => ({ item_no: l.item_no || '', description: String(l.description).trim(), qty: num(l.qty), um: l.um || '', unit_cost: num(l.unit_cost), amount: r2(num(l.qty) * num(l.unit_cost)), phase: l.phase || '', cost_code: String(l.cost_code || '').trim().split(/\s/)[0] || '', cost_class: String(l.cost_class || '').trim().split(/\s/)[0] || '', gl_account: String(l.gl_account || '').trim(), taxable: !!l.taxable }));
+const cleanLines = lines => lines.filter(l => String(l.description || '').trim()).map(l => ({ item_no: l.item_no || '', description: String(l.description).trim(), qty: num(l.qty), um: l.um || '', unit_cost: num(l.unit_cost), amount: r2(num(l.qty) * num(l.unit_cost)), phase: l.phase || '', cost_code: String(l.cost_code || '').trim().split(/\s/)[0] || '', cost_class: String(l.cost_class || '').trim().split(/\s/)[0] || '', gl_account: String(l.gl_account || '').trim().split(/\s/)[0] || '', taxable: !!l.taxable }));
 
 function viewEdit() {
   if (A.edit.co) return viewCo();
@@ -257,7 +262,7 @@ function viewEdit() {
     ${po.exported_at ? '<p class="small muted" style="margin:8px 0 0">This PO has been sent to Foundation, so it can\'t be edited here. Use a change order to change it.</p>' : locked ? `<p class="small muted" style="margin:8px 0 0">This PO is ${STATUS[po.status][0].toLowerCase()}. Reopen it as a draft to edit it.</p>` : ''}
     <div class="grid">
       <div><label>Vendor</label><select id="e-vendor" ${locked ? 'disabled' : ''}><option value="">— Choose vendor —</option>${D.vendors.filter(v => v.active || v.id === po.vendor_id).map(v => `<option value="${v.id}" ${po.vendor_id === v.id ? 'selected' : ''}>${esc(v.name)} (${esc(v.vendor_no)})</option>`).join('')}</select></div>
-      <div><label>Job</label><select id="e-job" ${locked ? 'disabled' : ''}><option value="">— No job —</option>${D.jobs.filter(j => j.active || j.id === po.job_id).map(j => `<option value="${j.id}" ${po.job_id === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select></div>
+      <div><label>Job</label><select id="e-job" ${locked ? 'disabled' : ''}><option value="">— No job (uses G/L account) —</option>${D.jobs.filter(j => j.active || j.id === po.job_id).map(j => `<option value="${j.id}" ${po.job_id === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select></div>
       <div><label>Date</label><input type="date" id="e-date" value="${esc(po.po_date || '')}" ${locked ? 'disabled' : ''}></div>
       <div><label>Needed by</label><input type="date" id="e-del" value="${esc(po.delivery_date || '')}" ${locked ? 'disabled' : ''}></div>
       <div><label>Terms</label><input id="e-terms" value="${esc(po.terms || '')}" ${locked ? 'disabled' : ''}></div>
@@ -269,7 +274,7 @@ function viewEdit() {
       <textarea id="e-ship" rows="4" ${locked ? 'disabled' : ''}>${esc(po.ship_to || '')}</textarea>${!locked && E.ship === 'job' && po.job_id && !jobAddress(po.job_id) ? '<div class="small" style="color:var(--warn)">This job has no site address yet, so the office address is shown. Add the address under Sites in the time clock, and set the job\'s Job site.</div>' : !locked && E.ship === 'job' && !po.job_id ? '<div class="small muted">Changes to the job site address when you choose the job.</div>' : ''}</div>
       <div><label>Instructions to the vendor</label><textarea id="e-ins" rows="3" ${locked ? 'disabled' : ''}>${esc(po.instructions || '')}</textarea></div></div>
     <h3>Items</h3>
-    <datalist id="dl-codes">${lists.codes.map(([c, n]) => `<option value="${esc(c)}">${esc(n)}</option>`).join('')}</datalist>
+    <datalist id="dl-codes">${lists.codes.map(([c, n]) => `<option value="${esc(c)}">${esc(n)}</option>`).join('')}</datalist><datalist id="dl-gl">${glList().map(([c, n]) => `<option value="${esc(c)}">${esc(n)}</option>`).join('')}</datalist>
     <datalist id="dl-classes">${lists.classes.map(([c, n]) => `<option value="${esc(c)}">${esc(n)}</option>`).join('')}</datalist>
     <div id="lines"></div>
     <table class="totals"><tr><td>Subtotal</td><td class="num" id="t-sub"></td></tr><tr><td>Sales tax</td><td class="num" id="t-tax"></td></tr><tr><td><b>PO total</b></td><td class="num"><b id="t-tot"></b></td></tr>
@@ -331,9 +336,9 @@ function viewEdit() {
     const lines = cleanLines(E.lines);
     if (!lines.length) return err('Add at least one item with a description.');
     if (issue) {
-      if (!po.job_id) return err('Choose the job before issuing, so Foundation can put the cost on it.');
-      const miss = lines.findIndex(l => !l.cost_code || !l.cost_class);
-      if (miss >= 0) return err(`Line ${miss + 1} needs a cost code and a cost class before issuing.`);
+      // With a job, Foundation puts the cost on the job. With no job (shop, office, overhead) it needs the G/L account instead.
+      const miss = lines.findIndex(l => po.job_id ? !l.cost_code || !l.cost_class : !l.gl_account);
+      if (miss >= 0) return err(po.job_id ? `Line ${miss + 1} needs a cost code and a cost class before issuing.` : `This PO has no job, so line ${miss + 1} needs a G/L account before issuing. Or choose the job.`);
       if (lines.some(l => !l.amount)) return err('Every line needs an amount before issuing.');
     }
     const row = { kind: po.kind, vendor_id: po.vendor_id, job_id: po.job_id || null, po_date: po.po_date, delivery_date: po.delivery_date || null, description: po.description.trim() || null, ship_to: po.ship_to.trim() || null,
@@ -378,7 +383,7 @@ function viewCo() {
     <div class="grid"><div><label>Date</label><input type="date" id="c-date" value="${esc(co.co_date || '')}" ${locked ? 'disabled' : ''}></div>
       <div style="grid-column:span 2"><label>What is changing and why</label><input id="c-desc" maxlength="60" value="${esc(co.description || '')}" ${locked ? 'disabled' : ''} placeholder="e.g. Added 4 fire dampers per RFI 12"></div></div>
     <h3>Items added or taken off</h3>
-    <datalist id="dl-codes">${lists.codes.map(([c, n]) => `<option value="${esc(c)}">${esc(n)}</option>`).join('')}</datalist>
+    <datalist id="dl-codes">${lists.codes.map(([c, n]) => `<option value="${esc(c)}">${esc(n)}</option>`).join('')}</datalist><datalist id="dl-gl">${glList().map(([c, n]) => `<option value="${esc(c)}">${esc(n)}</option>`).join('')}</datalist>
     <datalist id="dl-classes">${lists.classes.map(([c, n]) => `<option value="${esc(c)}">${esc(n)}</option>`).join('')}</datalist>
     <div id="lines"></div>
     <table class="totals"><tr><td>PO total before this change</td><td class="num">${money(before)}</td></tr><tr><td>This change order</td><td class="num" id="t-co"></td></tr><tr><td><b>New PO total</b></td><td class="num"><b id="t-new"></b></td></tr></table>
@@ -623,12 +628,16 @@ async function printDoc(poId, coNo) {
 
 /* ---------- vendors ---------- */
 function viewVendors() {
-  $('#view').innerHTML = `<div class="card"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Vendors</h2><input id="v-q" placeholder="Search" style="width:200px"><button type="button" class="sec" id="v-imp">Import a list…</button><button type="button" id="v-add">+ Add vendor</button></div>
-    <p class="small muted">The vendor number has to match the vendor number in Foundation, or the PO won't import.</p><div class="tablewrap" id="v-list"></div></div>`;
-  const draw = () => { const q = $('#v-q').value.trim().toLowerCase(); const rows = D.vendors.filter(v => !q || (v.name + ' ' + v.vendor_no).toLowerCase().includes(q));
-    $('#v-list').innerHTML = rows.length ? `<table><tr><th>Vendor no</th><th>Name</th><th>City</th><th>Phone</th><th>Defaults</th><th></th></tr>${rows.map(v => `<tr class="click" data-v="${v.id}"><td><b>${esc(v.vendor_no)}</b></td><td>${esc(v.name)}</td><td>${esc([v.city, v.state].filter(Boolean).join(', '))}</td><td>${esc(v.phone || '')}</td><td class="small muted">${esc([v.gl_account && 'G/L ' + v.gl_account, v.cost_code && 'code ' + v.cost_code, v.cost_class && 'class ' + v.cost_class].filter(Boolean).join(' · '))}</td><td>${v.active ? '' : '<span class="pill">Inactive</span>'}</td></tr>`).join('')}</table>` : '<p class="muted">No vendors yet. Add them one at a time, or import your Foundation vendor list.</p>';
-    $$('[data-v]').forEach(tr => tr.onclick = () => vendorForm(D.vendors.find(v => v.id === tr.dataset.v))); };
-  $('#v-q').oninput = draw; $('#v-add').onclick = () => vendorForm(null); $('#v-imp').onclick = vendorImport; draw();
+  $('#view').innerHTML = `<div class="card"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Vendors</h2><select id="v-f" style="width:auto"><option value="active">Active (${D.vendors.filter(v => v.active).length})</option><option value="inactive" ${A.vf === 'inactive' ? 'selected' : ''}>Inactive (${D.vendors.filter(v => !v.active).length})</option><option value="all" ${A.vf === 'all' ? 'selected' : ''}>All (${D.vendors.length})</option></select><input id="v-q" placeholder="Search" style="width:200px" value="${esc(A.vq || '')}"><button type="button" class="sec" id="v-imp">Import a list…</button><button type="button" id="v-add">+ Add vendor</button></div>
+    <p class="small muted">The vendor number has to match the vendor number in Foundation, or the PO won't import. Vendors you no longer use can be made inactive: they drop off this list and off the vendor list on new POs, and their old POs are kept.</p><div class="tablewrap" id="v-list"></div></div>`;
+  const draw = () => { const q = $('#v-q').value.trim().toLowerCase(); const f = $('#v-f').value; A.vf = f; A.vq = $('#v-q').value;
+    const rows = D.vendors.filter(v => (f === 'all' || (f === 'active') === !!v.active) && (!q || (v.name + ' ' + v.vendor_no).toLowerCase().includes(q)));
+    $('#v-list').innerHTML = rows.length ? `<table><tr><th>Vendor no</th><th>Name</th><th>City</th><th>Phone</th><th>Defaults</th><th></th></tr>${rows.map(v => `<tr class="click" data-v="${v.id}"><td><b>${esc(v.vendor_no)}</b></td><td>${esc(v.name)}</td><td>${esc([v.city, v.state].filter(Boolean).join(', '))}</td><td>${esc(v.phone || '')}</td><td class="small muted">${esc([v.gl_account && 'G/L ' + v.gl_account, v.cost_code && 'code ' + v.cost_code, v.cost_class && 'class ' + v.cost_class].filter(Boolean).join(' · '))}</td><td class="num">${v.active ? '' : '<span class="pill">Inactive</span> '}<button type="button" class="ghost sm" data-act="${v.id}">${v.active ? 'Make inactive' : 'Make active'}</button></td></tr>`).join('')}</table>` : `<p class="muted">${D.vendors.length ? 'No vendors match.' : 'No vendors yet. Add them one at a time, or import your Foundation vendor list.'}</p>`;
+    $$('[data-v]').forEach(tr => tr.onclick = () => vendorForm(D.vendors.find(v => v.id === tr.dataset.v)));
+    $$('[data-act]').forEach(b => b.onclick = async ev => { ev.stopPropagation(); const v = D.vendors.find(x => x.id === b.dataset.act); b.disabled = true;
+      const r = await sb.from('po_vendors').update({ active: !v.active }).eq('id', v.id); if (r.error) { b.disabled = false; return toast(errMsg(r.error), 'bad'); }
+      await refresh(); toast(v.active ? `${v.name} is now inactive` : `${v.name} is active again`, 'ok'); }); };
+  $('#v-f').onchange = draw; $('#v-q').oninput = draw; $('#v-add').onclick = () => vendorForm(null); $('#v-imp').onclick = vendorImport; draw();
 }
 function vendorForm(v, pre, onSaved) {
   const p0 = v || pre || null;
@@ -712,6 +721,7 @@ function exportReady() {
   const cos = D.changes.filter(c => c.status === 'approved' && !c.exported_at).filter(c => { const p = D.pos.find(x => x.id === c.po_id); return p && p.status !== 'void' && p.status !== 'draft' && (p.exported_at || inBatch.has(p.id)); });
   return { pos, cos };
 }
+const needGl = (pos, cos) => pos.some(p => !p.job_id) || cos.some(c => !(D.pos.find(p => p.id === c.po_id) || {}).job_id);
 function foundationFiles(pos, cos) {
   const s = S(), head = [], items = [];
   const hrow = (p, coNo, date, desc, amt) => [p.po_no, coNo, mdy(date), vendor(p.vendor_id).vendor_no || '', p.kind === 'sub' ? s.typeSub : s.typePo, job(p.job_id).code || '', (desc || '').slice(0, 60), r2(amt).toFixed(2), coNo ? '' : mdy(p.delivery_date), p.kind === 'sub' ? Number(p.retainage_pct || 0) : ''].concat(S().glExport ? [(linesOf(p.id, coNo).find(l => l.gl_account) || {}).gl_account || vendor(p.vendor_id).gl_account || ''] : []);
@@ -723,19 +733,30 @@ function foundationFiles(pos, cos) {
 }
 function viewExport() {
   const { pos, cos } = exportReady();
+  // A PO with no job goes to Foundation by G/L account. It can be set or changed here, right before sending.
+  const glOf = (p, co) => { const g = [...new Set(linesOf(p.id, co).map(l => l.gl_account || ''))]; return g.length === 1 ? g[0] : g.every(x => x) ? 'mixed' : ''; };
+  const glCell = (p, co) => p.job_id ? `<span class="small muted">${esc(glOf(p, co) === 'mixed' ? 'by line' : glOf(p, co))}</span>`
+    : `<input data-gl="${p.id}|${co}" list="dl-gl" style="width:120px" value="${esc(glOf(p, co) === 'mixed' ? '' : glOf(p, co))}" placeholder="${glOf(p, co) === 'mixed' ? 'by line' : 'G/L account'}"><div class="small muted">${esc(CAP.gl_account.get(glOf(p, co)) || new Map(glList()).get(glOf(p, co)) || '')}</div>`;
   const sent = [...D.pos.filter(p => p.exported_at).map(p => ({ t: p.exported_at, label: `PO ${p.po_no}`, id: p.id, table: 'pos', who: p.exported_by })), ...D.changes.filter(c => c.exported_at).map(c => ({ t: c.exported_at, label: `PO ${(D.pos.find(p => p.id === c.po_id) || {}).po_no} change order ${c.co_no}`, id: c.id, table: 'po_changes', who: c.exported_by }))].sort((a, b) => b.t.localeCompare(a.t)).slice(0, 60);
   $('#view').innerHTML = `<div class="card"><h2>Ready to send to Foundation</h2>
-    ${pos.length + cos.length ? `<div class="tablewrap"><table><tr><th>What</th><th>Date</th><th>Vendor</th><th>Job</th><th class="num">Amount</th></tr>
-      ${pos.map(p => `<tr><td><b>${p.kind === 'sub' ? 'Subcontract' : 'PO'} ${esc(p.po_no)}</b></td><td>${mdy(p.po_date)}</td><td>${esc(vendor(p.vendor_id).name || '')}</td><td>${esc(jobLabel(p.job_id))}</td><td class="num">${money(sum(linesOf(p.id, 0)))}</td></tr>`).join('')}
-      ${cos.map(c => { const p = D.pos.find(x => x.id === c.po_id); return `<tr><td><b>PO ${esc(p.po_no)} change order ${c.co_no}</b></td><td>${mdy(c.co_date)}</td><td>${esc(vendor(p.vendor_id).name || '')}</td><td>${esc(jobLabel(p.job_id))}</td><td class="num">${money(sum(linesOf(p.id, c.co_no)))}</td></tr>`; }).join('')}</table></div>
+    ${pos.length + cos.length ? `<div class="tablewrap"><table><tr><th>What</th><th>Date</th><th>Vendor</th><th>Job</th><th>G/L account</th><th class="num">Amount</th></tr>
+      ${pos.map(p => `<tr><td><b>${p.kind === 'sub' ? 'Subcontract' : 'PO'} ${esc(p.po_no)}</b></td><td>${mdy(p.po_date)}</td><td>${esc(vendor(p.vendor_id).name || '')}</td><td>${esc(jobLabel(p.job_id)) || '<span class="muted">No job</span>'}</td><td>${glCell(p, 0)}</td><td class="num">${money(sum(linesOf(p.id, 0)))}</td></tr>`).join('')}
+      ${cos.map(c => { const p = D.pos.find(x => x.id === c.po_id); return `<tr><td><b>PO ${esc(p.po_no)} change order ${c.co_no}</b></td><td>${mdy(c.co_date)}</td><td>${esc(vendor(p.vendor_id).name || '')}</td><td>${esc(jobLabel(p.job_id)) || '<span class="muted">No job</span>'}</td><td>${glCell(p, c.co_no)}</td><td class="num">${money(sum(linesOf(p.id, c.co_no)))}</td></tr>`; }).join('')}</table></div><datalist id="dl-gl">${glList().map(([c, n]) => `<option value="${esc(c)}">${esc(n)}</option>`).join('')}</datalist>
       <div class="row" style="margin-top:12px"><button type="button" id="x-go">1. Download the two files</button><button type="button" class="ok" id="x-mark" disabled>2. Mark these as sent</button></div>
       <p class="small muted">Download the header file and the item file, import them in Foundation (PO/Subcontract → Import PO/Subs), check they came in, then click <b>Mark these as sent</b>. After that they lock here and changes go through change orders.</p>`
       : '<p class="muted">Nothing waiting. Issued POs and approved change orders show up here until they are sent.</p>'}
     <div class="err" id="x-err"></div></div>
     <div class="card"><h2>Sent before</h2>${sent.length ? `<div class="tablewrap"><table><tr><th>What</th><th>Sent</th><th>By</th><th></th></tr>${sent.map(x => `<tr><td>${esc(x.label)}</td><td>${mdy(x.t)}</td><td>${esc(String(x.who || '').split('@')[0])}</td><td><button type="button" class="ghost sm" data-unsend="${x.table}|${x.id}">Send again</button></td></tr>`).join('')}</table></div>` : '<p class="muted">Nothing sent yet.</p>'}</div>`;
   const warn = [];
-  for (const p of pos) { if (!vendor(p.vendor_id).vendor_no) warn.push(`PO ${p.po_no} has no vendor number.`); if (!p.job_id) warn.push(`PO ${p.po_no} has no job.`); }
-  if (warn.length) $('#x-err').textContent = warn.join(' ');
+  for (const p of pos) if (!vendor(p.vendor_id).vendor_no) warn.push(`PO ${p.po_no} has no vendor number.`);
+  const noGl = [...pos.map(p => [p, 0]), ...cos.map(c => [D.pos.find(x => x.id === c.po_id), c.co_no])].filter(([p, co]) => p && !p.job_id && linesOf(p.id, co).some(l => !l.gl_account));
+  const stop = noGl.length ? `PO ${[...new Set(noGl.map(([p]) => p.po_no))].join(', ')} has no job and no G/L account. Type the G/L account in the list above first.`
+    : needGl(pos, cos) && !S().glExport ? 'A PO in this list has no job, so Foundation needs its G/L account. In Settings, tick "Add the G/L account as a last column in both files", and add that column to the end of both import layouts in Foundation.' : '';
+  if (warn.length || stop) $('#x-err').textContent = [stop].concat(warn).filter(Boolean).join(' ');
+  if (stop && $('#x-go')) $('#x-go').disabled = true;
+  $$('[data-gl]').forEach(inp => inp.onchange = async () => { const [id, co] = inp.dataset.gl.split('|'), val = inp.value.trim().split(/\s/)[0] || null; inp.disabled = true;
+    const r = await sb.from('po_lines').update({ gl_account: val }).eq('po_id', id).eq('co_no', Number(co)); if (r.error) { inp.disabled = false; return $('#x-err').textContent = errMsg(r.error); }
+    await refresh(); toast(val ? 'G/L account set' : 'G/L account cleared', 'ok'); });
   if ($('#x-go')) $('#x-go').onclick = () => { const f = foundationFiles(pos, cos); const tag = today();
     download(`foundation-po-header-${tag}.csv`, csvText(f.head)); setTimeout(() => download(`foundation-po-items-${tag}.csv`, csvText(f.items)), 600);
     $('#x-mark').disabled = false; toast('Two files saved to your Downloads', 'ok', 4000); };
@@ -762,7 +783,8 @@ function viewSettings() {
     <div class="grid"><div><label>Company name and address (top of the printed PO)</label><textarea id="s-co" rows="5">${esc(s.company)}</textarea></div>
       <div><label>Office ship-to address</label><textarea id="s-ship" rows="5">${esc(officeShip())}</textarea><div class="small muted">POs ship to the job's site address unless you click Office on the PO.</div></div>
       <div><label>Cost classes (one per line: number - name)</label><textarea id="s-cc" rows="5">${esc(s.costClasses)}</textarea></div>
-      <div><label>Cost codes (one per line: number - description)</label><textarea id="s-codes" rows="5">${esc(s.costCodes)}</textarea></div></div>
+      <div><label>Cost codes (one per line: number - description)</label><textarea id="s-codes" rows="5">${esc(s.costCodes)}</textarea></div>
+      <div><label>G/L accounts to pick from (one per line: number - name)</label><textarea id="s-gls" rows="5" placeholder="e.g. 6500 - Shop supplies">${esc(s.glAccounts)}</textarea><div class="small muted">Used on POs with no job. You can still type any account on a PO.</div></div></div>
     <label>Note printed at the bottom of every PO</label><textarea id="s-notes" rows="2">${esc(s.notes)}</textarea>
     <h3>Foundation files</h3>
     <div class="grid"><div><label>Type value for a purchase order</label><input id="s-tp" value="${esc(s.typePo)}"></div><div><label>Type value for a subcontract</label><input id="s-ts" value="${esc(s.typeSub)}"></div>
@@ -799,7 +821,7 @@ function viewSettings() {
     const r = await sb.rpc('po_ai_set_key', { p_key: '' }); if (r.error) return aiErr(errMsg(r.error)); await refresh(); toast('Key removed', 'ok'); };
   $('#s-save').onclick = async () => {
     const next = Math.floor(num($('#s-next').value)); if (!(next > 0)) return $('#s-err').textContent = 'Check the next PO number.';
-    const data = { company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), costCodes: $('#s-codes').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked, glExport: $('#s-gl').checked, printPrefix: $('#s-pre').value.trim(), printLogo: $('#s-logo').checked, aiModel: S().aiModel };
+    const data = { company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), costCodes: $('#s-codes').value.trim(), glAccounts: $('#s-gls').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked, glExport: $('#s-gl').checked, printPrefix: $('#s-pre').value.trim(), printLogo: $('#s-logo').checked, aiModel: S().aiModel };
     const r = await sb.from('po_settings').update({ data, next_no: next }).eq('id', 1); if (r.error) return $('#s-err').textContent = errMsg(r.error);
     await refresh(); toast('Settings saved', 'ok');
   };
@@ -900,25 +922,32 @@ function viewTickets() {
 /* ---------- sign-in ---------- */
 async function start() {
   const { data: { session } } = await sb.auth.getSession();
-  if (!session) { $('#signin').hidden = false; $('#app').hidden = true; $('#out').hidden = true; $('#who').textContent = ''; return; }
-  const err = t => { $('#signin').hidden = false; $('#app').hidden = true; $('#si-err').textContent = t; };
+  const gate = (msg, noForm) => { $('#signin').hidden = false; $('#app').hidden = true; $('#out').hidden = true; $('#nav').hidden = true; $('#who').textContent = ''; $('#si').hidden = !!noForm; $('#si-err').textContent = msg || ''; };
+  if (!session) return gate('');
+  const err = t => { $('#signin').hidden = false; $('#app').hidden = true; $('#si').hidden = true; $('#si-err').textContent = t; };
   try {
     const role = must(await sb.from('app_users').select('role').eq('user_id', session.user.id).maybeSingle());
-    if (!role || role.role !== 'admin') { await sb.auth.signOut(); return err('This login is not an office (admin) login.'); }
+    if (!role || role.role !== 'admin' || kioskDevice()) return gate('This device is signed in as a job site time clock, not as the office. Open this page on the office computer.', true);
+    try { if (!localStorage.getItem('fc.cfg')) localStorage.setItem('fc.cfg', JSON.stringify({ url: SUPABASE_URL, key: SUPABASE_KEY })); } catch (e) { }
     const v = await sb.rpc('fc_schema_version');
     if (v.error || v.data < NEED_DB) { $('#out').hidden = false; return err('One more step: open the time clock admin, click "Copy database script" on the yellow bar, and run it in Supabase. Then reload this page.'); }
     await loadAll();
-  } catch (e) { return err(errMsg(e)); }
-  $('#signin').hidden = true; $('#app').hidden = false; $('#out').hidden = false; $('#who').textContent = session.user.email; render();
+  } catch (e) { $('#out').hidden = false; return err(errMsg(e)); }
+  $('#signin').hidden = true; $('#app').hidden = false; $('#out').hidden = false; $('#nav').hidden = false; $('#who').textContent = session.user.email; render();
 }
 $('#si').onsubmit = async e => {
   e.preventDefault(); $('#si-err').textContent = ''; $('#si-go').disabled = true;
-  const { error } = await sb.auth.signInWithPassword({ email: $('#email').value.trim(), password: $('#pw').value });
+  const { data, error } = await sb.auth.signInWithPassword({ email: $('#email').value.trim(), password: $('#pw').value });
   $('#si-go').disabled = false; $('#pw').value = '';
   if (error) return $('#si-err').textContent = /invalid/i.test(error.message) ? 'Wrong email or password.' : errMsg(error);
+  // Only office logins may sign in here. Anything else is signed straight back out.
+  const role = await sb.from('app_users').select('role').eq('user_id', data.user.id).maybeSingle();
+  if (role.error || !role.data || role.data.role !== 'admin') { await sb.auth.signOut({ scope: 'local' }); return $('#si-err').textContent = 'This login is not an office (admin) login.'; }
   start();
 };
-$('#out').onclick = async () => { await sb.auth.signOut(); A.edit = null; start(); };
+// Signing out here signs the time clock and the forms page out on this computer too (and only on this computer)
+$('#out').onclick = async () => { await sb.auth.signOut({ scope: 'local' }); A.edit = null; start(); };
+sb.auth.onAuthStateChange(ev => { if (ev === 'SIGNED_OUT' && !$('#app').hidden) setTimeout(() => { A.edit = null; start(); }, 0); });
 start();
 </script>
 </body>

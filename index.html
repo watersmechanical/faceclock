@@ -42,6 +42,7 @@ code,.mono{font-family:ui-monospace,Menlo,monospace;font-size:13px}
 .narrow{width:100%;max-width:520px}
 h1{font-size:24px;margin:0 0 6px}h2{font-size:20px;margin:0 0 12px}h3{font-size:16px;margin:16px 0 8px}
 .pill{display:inline-block;padding:3px 9px;border-radius:99px;font-size:12px;font-weight:600;background:#e2e8f0;color:#334155}
+.toplink{color:#e2e8f0;text-decoration:none;border:1px solid #475569;border-radius:8px;padding:5px 10px;font-size:13px;font-weight:600;white-space:nowrap}.toplink:hover{background:#1e293b}
 .pill.ok{background:#dcfce7;color:#166534}.pill.warn{background:#fef3c7;color:#92400e}.pill.bad{background:#fee2e2;color:#991b1b}.pill.blue{background:#dbeafe;color:#1e40af}
 .steps{padding-left:20px;line-height:1.5}.steps li{margin-bottom:8px}
 .err{color:var(--bad);font-size:14px;margin-top:8px;white-space:pre-wrap}
@@ -2306,7 +2307,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.36';
+const APP_VERSION = '2.37';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -3910,7 +3911,7 @@ function renderAdmin(tab) {
   const st = settings(); const temp = S.admin.temp;
   $('#app').innerHTML = `<div class="topbar"><span class="brand">FaceClock</span><span style="color:#94a3b8">${esc(st.company || '')}</span><span class="grow"></span>
     <span class="small hide-sm" style="color:#94a3b8">${esc(S.admin.email || '')}</span>
-    ${temp ? `<button type="button" class="sm" id="ad-back">Back to clock</button>` : `<button type="button" class="sec sm" id="ad-kiosk">Use as time clock</button><button type="button" class="sec sm" id="ad-out">Sign out</button>`}
+    ${temp ? `<button type="button" class="sm" id="ad-back">Back to clock</button>` : `<a class="toplink" href="po.html">Purchase orders</a><a class="toplink" href="forms-admin.html">Employee forms</a><button type="button" class="sec sm" id="ad-kiosk">Use as time clock</button><button type="button" class="sec sm" id="ad-out">Sign out</button>`}
   </div>
   <div class="tabs">${TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${k === A.tab ? 'on' : ''}">${l}</button>`).join('')}</div>
   <div class="page" id="page"></div>`;
