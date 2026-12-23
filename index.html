@@ -2706,7 +2706,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.48';
+const APP_VERSION = '2.49';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -4416,7 +4416,7 @@ async function tabLeave() {
   $('#lv-list').classList.remove('muted');
   $('#lv-list').innerHTML = `<h3>Waiting for you (${pending.length})</h3>${pending.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th>Type</th><th>Dates</th><th class="num">Hours</th><th>Reason</th><th>Sent</th><th></th></tr>${pending.map(x => row(x, true)).join('')}</table></div>` : '<p class="muted">Nothing waiting.</p>'}
     <h3>Decided (last 4 months)</h3>${done.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th>Type</th><th>Dates</th><th class="num">Hours</th><th>Reason</th><th>Sent</th><th></th></tr>${done.map(x => row(x, false)).join('')}</table></div>` : '<p class="muted">None yet.</p>'}
-    <p class="small muted">Approved time off shows on Timesheets and in the exports as Sick hours and Other time off. Entered one by mistake? Click <b>Delete</b> to remove it completely; nothing shows to the employee. <b>Deny</b> is for a real request you are turning down.</p>`;
+    <p class="small muted">Approved time off shows on Timesheets and in the exports as Sick, Vacation, Holiday and Other time off, and is added into Total with time off. Entered one by mistake? Click <b>Delete</b> to remove it completely; nothing shows to the employee. <b>Deny</b> is for a real request you are turning down.</p>`;
   const decide = async (id, status) => {
     const note = status === 'denied' ? await askNote('Deny request', 'Reason (optional, the employee sees it)') : '';
     if (note === null) return;
@@ -4463,8 +4463,8 @@ async function leaveHours(fromYmd, toYmd) {
   for (const x of r.data) {
     const s = x.start_date > fromYmd ? x.start_date : fromYmd, e = x.end_date < toYmd ? x.end_date : toYmd;
     const days = Math.round((parseYmd(e) - parseYmd(s)) / 864e5) + 1;
-    const o = out[x.employee_id] = out[x.employee_id] || { sick: 0, other: 0 };
-    o[x.kind === 'sick' ? 'sick' : 'other'] += days * Number(x.hours_per_day);
+    const o = out[x.employee_id] = out[x.employee_id] || { sick: 0, vacation: 0, holiday: 0, other: 0, all: 0 };   // other = personal and other
+    const hrsOff = days * Number(x.hours_per_day); o[['sick', 'vacation', 'holiday'].includes(x.kind) ? x.kind : 'other'] += hrsOff; o.all += hrsOff;
   }
   return out;
 }
@@ -4710,12 +4710,12 @@ async function tabTime() {
   if (ts.some(t => t.sites.none)) siteCols.push({ id: 'none', name: 'Phone / no site' });
   $('#t-out').classList.remove('muted');
   $('#t-out').innerHTML = !ts.length ? '<p class="muted">No employees yet. Add them in the Employees tab.</p>' : `<table>
-    <tr><th>Employee</th><th class="num">Regular</th><th class="num">Overtime</th><th class="num">Total</th><th class="num">Sick</th><th class="num">Other time off</th>${siteCols.map(s => `<th class="num hide-sm">${esc(s.name)}</th>`).join('')}<th>Employee OK'd</th><th>Flags</th></tr>
+    <tr><th>Employee</th><th class="num">Regular</th><th class="num">Overtime</th><th class="num">Worked</th><th class="num">Sick</th><th class="num">Vacation</th><th class="num">Holiday</th><th class="num">Other time off</th><th class="num" title="Hours worked plus sick, vacation, holiday and other time off">Total with time off</th>${siteCols.map(s => `<th class="num hide-sm">${esc(s.name)}</th>`).join('')}<th>Employee OK'd</th><th>Flags</th></tr>
     ${ts.map(t => `<tr class="click" data-emp="${t.emp.id}"><td><b>${esc(t.emp.name)}</b>${t.emp.active ? '' : ' <span class="pill">inactive</span>'}</td>
-      <td class="num">${hrs(t.regMin)}</td><td class="num">${t.otMin ? '<b>' + hrs(t.otMin) + '</b>' : '0.00'}</td><td class="num">${hrs(t.workMin)}</td><td class="num">${lv(t, 'sick')}</td><td class="num">${lv(t, 'other')}</td>
+      <td class="num">${hrs(t.regMin)}</td><td class="num">${t.otMin ? '<b>' + hrs(t.otMin) + '</b>' : '0.00'}</td><td class="num">${hrs(t.workMin)}</td><td class="num">${lv(t, 'sick')}</td><td class="num">${lv(t, 'vacation')}</td><td class="num">${lv(t, 'holiday')}</td><td class="num">${lv(t, 'other')}</td><td class="num"><b>${paidTotal(t)}</b></td>
       ${siteCols.map(s => `<td class="num hide-sm">${t.sites[s.id] ? hrs(t.sites[s.id]) : ''}</td>`).join('')}
       <td>${apprCell(t)}</td><td>${t.issues ? `<span class="pill warn">${t.issues} to fix</span>` : ''}${(n => n ? ` <span class="pill" title="Punches made with a PIN, not a face. Each has a photo.">${n} PIN punch${n > 1 ? 'es' : ''}</span>` : '')(t.shifts.reduce((a, s) => a + s.punches.filter(p => p.method === 'pin').length, 0))}${t.shifts.some(s => s.open) ? ' <span class="pill ok">on the clock</span>' : ''}</td></tr>`).join('')}
-    <tr><td><b>Total</b></td><td class="num"><b>${hrs(sum(ts, 'regMin'))}</b></td><td class="num"><b>${hrs(sum(ts, 'otMin'))}</b></td><td class="num"><b>${hrs(sum(ts, 'workMin'))}</b></td><td class="num"><b>${ts.reduce((a, t) => a + ((A.leave[t.emp.id] || {}).sick || 0), 0).toFixed(2)}</b></td><td class="num"><b>${ts.reduce((a, t) => a + ((A.leave[t.emp.id] || {}).other || 0), 0).toFixed(2)}</b></td>${siteCols.map(s => `<td class="num hide-sm"><b>${hrs(ts.reduce((a, t) => a + (t.sites[s.id] || 0), 0))}</b></td>`).join('')}<td></td></tr>
+    <tr><td><b>Total</b></td><td class="num"><b>${hrs(sum(ts, 'regMin'))}</b></td><td class="num"><b>${hrs(sum(ts, 'otMin'))}</b></td><td class="num"><b>${hrs(sum(ts, 'workMin'))}</b></td>${['sick', 'vacation', 'holiday', 'other'].map(k => `<td class="num"><b>${ts.reduce((a, t) => a + ((A.leave[t.emp.id] || {})[k] || 0), 0).toFixed(2)}</b></td>`).join('')}<td class="num"><b>${(sum(ts, 'workMin') / 60 + ts.reduce((a, t) => a + ((A.leave[t.emp.id] || {}).all || 0), 0)).toFixed(2)}</b></td>${siteCols.map(s => `<td class="num hide-sm"><b>${hrs(ts.reduce((a, t) => a + (t.sites[s.id] || 0), 0))}</b></td>`).join('')}<td></td></tr>
   </table><p class="small muted">Click a person to see their days and punches, fix mistakes, or add missed punches. Overtime is weekly, over ${st.otWeekly} hours.${st.autoLunch ? ` A ${st.autoLunchMinutes}-minute lunch is taken out on days over ${st.autoLunchAfterHours} hours.` : ''} Shifts count on the day they started.${A.site ? ' Showing only shifts that started at ' + esc(siteName(A.site)) + '.' : ''}</p>`;
   $$('[data-emp]').forEach(r => r.onclick = () => openEmpSheet(r.dataset.emp));
   $('#t-csv1').onclick = () => exportSummary(ts, siteCols);
@@ -5245,6 +5245,7 @@ function apprCell(t) {
   return weeks.some(w => addDays(w, 6) <= startOfDay(new Date())) ? '<span class="muted small">not yet</span>' : '';
 }
 function lv(t, k) { const v = ((A.leave || {})[t.emp.id] || {})[k] || 0; return v ? v.toFixed(2) : ''; }
+function paidTotal(t) { return ((t.workMin || 0) / 60 + (((A.leave || {})[t.emp.id] || {}).all || 0)).toFixed(2); }   // worked plus all approved time off
 function sum(a, k) { return a.reduce((x, t) => x + t[k], 0); }
 async function loadPunches(fromYmd, toYmd) {
   const st = settings();
@@ -5266,8 +5267,8 @@ function sheet() {
   return ts;
 }
 function exportSummary(ts, siteCols) {
-  const rows = [['Employee', 'Employee code', 'Regular hours', 'Overtime hours', 'Total hours', 'Sick hours', 'Other time off hours', ...S.data.sites.map(s => 'Hours at ' + s.name), 'Hours by phone / no site', 'Issues', 'Employee approved', 'From', 'To']];
-  for (const t of ts) rows.push([t.emp.name, t.emp.emp_code || '', hrs(t.regMin), hrs(t.otMin), hrs(t.workMin), lv(t, 'sick') || '0.00', lv(t, 'other') || '0.00', ...S.data.sites.map(s => hrs(t.sites[s.id] || 0)), hrs(t.sites.none || 0), t.issues, apprCell(t).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), A.from, A.to]);
+  const rows = [['Employee', 'Employee code', 'Regular hours', 'Overtime hours', 'Worked hours', 'Sick hours', 'Vacation hours', 'Holiday hours', 'Other time off hours', 'Total with time off', ...S.data.sites.map(s => 'Hours at ' + s.name), 'Hours by phone / no site', 'Issues', 'Employee approved', 'From', 'To']];
+  for (const t of ts) rows.push([t.emp.name, t.emp.emp_code || '', hrs(t.regMin), hrs(t.otMin), hrs(t.workMin), lv(t, 'sick') || '0.00', lv(t, 'vacation') || '0.00', lv(t, 'holiday') || '0.00', lv(t, 'other') || '0.00', paidTotal(t), ...S.data.sites.map(s => hrs(t.sites[s.id] || 0)), hrs(t.sites.none || 0), t.issues, apprCell(t).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim(), A.from, A.to]);
   download(`faceclock-summary-${A.from}-to-${A.to}.csv`, csv(rows));
 }
 function exportShifts(ts) {
