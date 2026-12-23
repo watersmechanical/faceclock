@@ -561,7 +561,7 @@ declare c record; v_name text; v_id uuid;
 begin
   select * into c from public.web_check_employee(p_emp_code, p_pin);
   if c.err is not null then return jsonb_build_object('error', c.err); end if;
-  if p_kind is null or p_kind not in ('sick','vacation','personal','other') then return jsonb_build_object('error', 'Pick a type of time off.'); end if;
+  if p_kind is distinct from 'sick' then return jsonb_build_object('error', 'Only sick time can be requested here. See the office for vacation or other time off.'); end if;
   if p_start is null or p_end is null or p_end < p_start then return jsonb_build_object('error', 'Check the dates.'); end if;
   if p_start < current_date - 30 then return jsonb_build_object('error', 'The first day is too far in the past. Ask the office.'); end if;
   if p_end > p_start + 31 then return jsonb_build_object('error', 'Requests can cover up to 31 days.'); end if;

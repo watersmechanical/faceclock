@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Request time off · Waters Mechanical</title>
+<title>Request sick time · Waters Mechanical</title>
 <style>
   :root { --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --soft:#f1f5f9; --brand:#1d4ed8; --ok:#15803d; --bad:#b91c1c; --warn:#b45309; }
   * { box-sizing: border-box; }
@@ -33,7 +33,7 @@
 <header><b>Waters Mechanical</b><span class="muted">Time off</span><a href="faq.html">Questions? See the FAQ</a></header>
 <main>
   <div class="card">
-    <h1>Request time off</h1>
+    <h1>Request sick time</h1>
     <p class="muted small" style="margin:0">Enter the last 4 digits of your Social Security number and the PIN you use on the time clock. Your request goes to the office to approve. Check back here to see if it was approved.</p>
     <form id="f" autocomplete="off">
       <div class="row">
@@ -41,7 +41,8 @@
         <div><label for="pin">PIN</label><input id="pin" type="password" inputmode="numeric" maxlength="6" required></div>
       </div>
       <label for="kind">Type</label>
-      <select id="kind" required><option value="sick">Sick</option><option value="vacation">Vacation</option><option value="personal">Personal</option><option value="other">Other</option></select>
+      <select id="kind" required><option value="sick">Sick</option></select>
+      <p class="small muted" style="margin:4px 0 0">For vacation or other time off, see the office.</p>
       <div class="row">
         <div><label for="start">First day off</label><input id="start" type="date" required></div>
         <div><label for="end">Last day off</label><input id="end" type="date" required></div>

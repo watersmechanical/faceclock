@@ -669,7 +669,7 @@ declare c record; v_name text; v_id uuid;
 begin
   select * into c from public.web_check_employee(p_emp_code, p_pin);
   if c.err is not null then return jsonb_build_object('error', c.err); end if;
-  if p_kind is null or p_kind not in ('sick','vacation','personal','other') then return jsonb_build_object('error', 'Pick a type of time off.'); end if;
+  if p_kind is distinct from 'sick' then return jsonb_build_object('error', 'Only sick time can be requested here. See the office for vacation or other time off.'); end if;
   if p_start is null or p_end is null or p_end < p_start then return jsonb_build_object('error', 'Check the dates.'); end if;
   if p_start < current_date - 30 then return jsonb_build_object('error', 'The first day is too far in the past. Ask the office.'); end if;
   if p_end > p_start + 31 then return jsonb_build_object('error', 'Requests can cover up to 31 days.'); end if;
@@ -2706,7 +2706,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.47';
+const APP_VERSION = '2.48';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -2920,7 +2920,7 @@ function employeeLinksHTML() {
     <div style="display:grid;gap:10px">
       <a class="btn-link" href="mytime.html">Check &amp; approve my hours</a>
       <a class="btn-link sec" href="newhire.html">New hire? Sign up here</a>
-      <a class="btn-link" href="timeoff.html">Request sick leave or time off</a>
+      <a class="btn-link" href="timeoff.html">Request sick time</a>
       <a class="btn-link sec" href="https://eaccess.foundationsoft.com/" target="_blank" rel="noopener">View my paystubs (eAccess)</a>
       <a class="btn-link sec" href="https://watersmechanical.net/employees/onboarding/" target="_blank" rel="noopener">New hire onboarding</a>
       <a class="btn-link sec" href="forms.html" id="el-forms" hidden>Tax forms, direct deposit &amp; address</a>
@@ -3481,7 +3481,7 @@ function openActionPanel(emp, method, photo) {
     ${photo && st.savePhotos ? `<img src="${photo}" style="width:96px;border-radius:12px;transform:scaleX(-1)">` : ''}</div>
     ${emp.clocks_in === false ? '' : warnStale + recentWarn + jobSel + (jobSel ? ccField('ap-cc', lj0, (LS.get('fc.lastCC', {})[emp.id]) || '', mustPick) : '')}
     <div id="ap-wk"></div><div id="ap-leave"></div>
-    <div class="act-btns">${btns}<button type="button" class="sec" id="ap-to">Request time off</button><button type="button" class="sec" data-close>Not me · Cancel <span id="ap-cd"></span></button></div>`,
+    <div class="act-btns">${btns}<button type="button" class="sec" id="ap-to">Request sick time</button><button type="button" class="sec" data-close>Not me · Cancel <span id="ap-cd"></span></button></div>`,
     { sticky: true, onClose: () => { clearInterval(K.panelT); K.panel = null; K.cand = null; } });
   const panelRef = K.panel;
   $('#ap-to', K.panel.el).onclick = () => kioskLeave(emp);
@@ -4216,7 +4216,7 @@ function renderMobile() {
       </div>
       <div class="card" style="margin-top:12px"><h3 style="margin-top:0">Today</h3>${todayList(emp.id)}</div>
       <div class="card" style="margin-top:12px" id="mb-wk" hidden><div class="row"><div class="grow"><b>Check your hours</b><div class="muted small">Please approve last week's hours, or tell the office what's missing. ${esc(dueText(reviewWeekStart(settings().weekStart)))}.</div></div><button type="button" class="sm" id="mb-wkgo">Review</button></div></div>
-      <div class="card" style="margin-top:12px"><div class="row"><h3 class="grow" style="margin:0">Time off</h3><button type="button" class="sec sm" id="mb-leave">Request time off</button></div><div id="mb-leave-list"></div></div>
+      <div class="card" style="margin-top:12px"><div class="row"><h3 class="grow" style="margin:0">Time off</h3><button type="button" class="sec sm" id="mb-leave">Request sick time</button></div><div id="mb-leave-list"></div></div>
     </div></div>`;
   $('#mb-out').onclick = signOutDevice;
   $('#mb-leave').onclick = () => mobileLeave(emp);
@@ -4336,7 +4336,7 @@ async function mobilePunch(emp, kind) {
 }
 
 /* ===================== time-off requests ===================== */
-const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday' };   // holiday is added by the office only
+const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday' };   // employees can only ask for Sick; the office adds the others
 const SCHEMA_VERSION = 32;
 
 async function recentRequests(empId) {
@@ -4350,8 +4350,8 @@ function leaveStatusHTML(list) {
 }
 function leaveFormHTML(emp) {
   const today = ymd(new Date());
-  return `${modalHead('Request time off · ' + emp.name)}
-    <label>Type</label><select id="lv-k">${Object.entries(LEAVE_KIND).filter(([k]) => k !== 'holiday').map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select>
+  return `${modalHead('Request sick time · ' + emp.name)}
+    <label>Type</label><select id="lv-k"><option value="sick">Sick</option></select>
     <div class="row"><div class="grow"><label>First day</label><input type="date" id="lv-s" value="${today}"></div><div class="grow"><label>Last day</label><input type="date" id="lv-e" value="${today}"></div>
       <div><label>Hours per day</label><input type="number" id="lv-h" min="1" max="24" step="0.5" value="8" style="width:100px"></div></div>
     <label>Reason (optional)</label><input id="lv-n" maxlength="300">
@@ -4401,7 +4401,7 @@ async function tabLeave() {
       const emp = empById($('#lv-emp', m.el).value);
       $('#lv-f', m.el).innerHTML = leaveFormHTML(emp).replace(/^[\s\S]*?<\/div>/, '').replace('Send request', 'Add as approved');
       $$('[data-close]', m.el).forEach(b => b.onclick = () => m.close());
-      if (S.dbv >= 32) $('#lv-k', m.el).insertAdjacentHTML('beforeend', '<option value="holiday">Holiday</option>');   // office only
+      $('#lv-k', m.el).innerHTML = Object.entries(LEAVE_KIND).filter(([k]) => k !== 'holiday' || S.dbv >= 32).map(([k, l]) => `<option value="${k}">${l}</option>`).join('');   // the office can add every kind; employees only see Sick
       wireLeaveForm(m, emp, db(), { status: 'approved', decided_at: new Date().toISOString(), decision_note: 'Added by office' }).then(tabLeave);
     };
     $('#lv-emp', m.el).onchange = draw; draw();
