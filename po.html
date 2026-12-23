@@ -112,7 +112,7 @@ const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher 
 const S = () => ({ ...DEF, ...(D.set || {}) });
 async function loadAll() {
   const [v, j, p, c, l, s, fl] = await Promise.all([
-    sb.from('po_vendors').select('*').order('name'), sb.from('jobs').select('id,code,name,active,cost_codes,site_id' + (D.dbv >= 29 ? ',contract_date' : '')).order('code'),
+    sb.from('po_vendors').select('*').order('name'), sb.from('jobs').select('id,code,name,active,cost_codes,site_id' + (D.dbv >= 29 ? ',contract_date' : '') + (D.dbv >= 30 ? ',contract_end_date' : '')).order('code'),
     sb.from('pos').select('*').order('created_at', { ascending: false }), sb.from('po_changes').select('*').order('co_no'),
     sb.from('po_lines').select('*').order('line_no'), sb.from('po_settings').select('*').eq('id', 1).maybeSingle(), sb.from('po_files').select('*').order('uploaded_at')]);
   D.files = must(fl); D.vendors = must(v); D.jobs = must(j); D.pos = must(p); D.changes = must(c); D.lines = must(l);
@@ -1026,18 +1026,18 @@ const longDate = d => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(d || ''); if (
   return `${['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'][Number(m[2]) - 1]} ${n}${th}, ${m[1]}`; };
 const gcJobSet = id => (S().gcJobs || {})[id] || {};
 const gcRate = id => num(gcJobSet(id).rate) || num(S().gcRate);
-const gcDate = id => String(job(id).contract_date || '').slice(0, 10);   // kept on the job, in the time clock's Jobs list
+const gcDate = id => String(job(id).contract_end_date || '').slice(0, 10);   // kept on the job, in the time clock's Jobs list
 function gcClause(c) { const d = gcDate(c.job_id); if (!d || !gcRate(c.job_id)) return ''; return String(S().gcClause || DEF.gcClause).replace(/\{date\}/g, longDate(d)).replace(/\{rate\}/g, money(gcRate(c.job_id))); }
 const gcEqOn = c => c.eq_clause !== false;   // on unless the box was unticked (older databases have no box, so it is on)
 const gcOwnClause = c => /equitable\s+adjustment/i.test((c.description || '') + ' ' + (c.sched_notes || ''));   // older ones already have it typed in
 function gcDates(after) {
-  const s = S(), withCo = new Set(D.gc.map(c => c.job_id)), jobs = D.jobs.filter(j => j.active || withCo.has(j.id)), old = D.dbv < 29;
-  const m = modal(`<h2>Contract end dates</h2><p class="small muted" style="margin-top:0">The line below can print on every change order request, with the job's own contract end date. That is the date the contract says our work must be finished, not the date it was signed. It is kept on the job, so you can also set it in the time clock under Jobs.</p>
+  const s = S(), withCo = new Set(D.gc.map(c => c.job_id)), jobs = D.jobs.filter(j => j.active || withCo.has(j.id)), old = D.dbv < 30;
+  const m = modal(`<h2>Contract end dates</h2><p class="small muted" style="margin-top:0">The line below can print on every change order request, with the job's own contract end date. That is the date the contract says our work must be finished. Both dates are kept on the job, so you can also set them in the time clock under Jobs.</p>
     <label>Wording ({date} and {rate} are filled in for each job)</label><textarea id="gk-text" rows="3">${esc(s.gcClause)}</textarea>
     <label>Usual rate per calendar day</label><input id="gk-rate" class="num" inputmode="decimal" style="max-width:140px" value="${esc(num(s.gcRate) ? num(s.gcRate).toFixed(2) : '')}">
     ${old ? '<p class="err">To set contract end dates, run the database update first (yellow bar in the time clock admin), then reload this page.</p>' : ''}
-    <div class="tablewrap" style="margin-top:10px;max-height:46vh;overflow:auto"><table><tr><th>Job</th><th style="width:160px">Contract end date</th><th style="width:150px">Rate, if different</th></tr>
-      ${jobs.map(j => `<tr data-j="${j.id}"><td>${esc(jobLabel(j.id))}</td><td><input type="date" data-d value="${esc(gcDate(j.id))}" ${old ? 'disabled' : ''}></td><td><input data-r class="num" inputmode="decimal" placeholder="usual" value="${esc(num(gcJobSet(j.id).rate) ? num(gcJobSet(j.id).rate).toFixed(2) : '')}"></td></tr>`).join('')}</table></div>
+    <div class="tablewrap" style="margin-top:10px;max-height:46vh;overflow:auto"><table><tr><th>Job</th><th style="width:110px">Contract date</th><th style="width:160px">Contract end date</th><th style="width:150px">Rate, if different</th></tr>
+      ${jobs.map(j => `<tr data-j="${j.id}"><td>${esc(jobLabel(j.id))}</td><td class="small">${j.contract_date ? mdy(j.contract_date) : '<span class="muted">—</span>'}</td><td><input type="date" data-d value="${esc(gcDate(j.id))}" ${old ? 'disabled' : ''}></td><td><input data-r class="num" inputmode="decimal" placeholder="usual" value="${esc(num(gcJobSet(j.id).rate) ? num(gcJobSet(j.id).rate).toFixed(2) : '')}"></td></tr>`).join('')}</table></div>
     <div class="err" id="gk-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="gk-save">Save</button></div>`);
   $('#gk-save', m.el).onclick = async () => {
     const text = $('#gk-text', m.el).value.trim(), rate = num($('#gk-rate', m.el).value), e = t => { $('#gk-err', m.el).textContent = t; };
@@ -1047,7 +1047,7 @@ function gcDates(after) {
     $$('[data-j]', m.el).forEach(tr => { const d = $('[data-d]', tr).value, r = num($('[data-r]', tr).value); if (r > 0) map[tr.dataset.j] = { rate: r }; else delete map[tr.dataset.j]; if (!old && d !== gcDate(tr.dataset.j)) dates.push([tr.dataset.j, d || null]); });
     const data = { ...D.set, gcClause: text, gcRate: rate, gcJobs: map }, r = await sb.from('po_settings').update({ data }).eq('id', 1); if (r.error) return e(errMsg(r.error));
     D.set = data;
-    for (const [id, d] of dates) { const u = await sb.from('jobs').update({ contract_date: d }).eq('id', id); if (u.error) return e(errMsg(u.error)); job(id).contract_date = d; }
+    for (const [id, d] of dates) { const u = await sb.from('jobs').update({ contract_end_date: d }).eq('id', id); if (u.error) return e(errMsg(u.error)); job(id).contract_end_date = d; }
     m.close(); toast('Saved', 'ok'); if (after) after(); else render();
   };
 }

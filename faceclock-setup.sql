@@ -2479,8 +2479,10 @@ revoke all on function public.gc_save_lines(uuid, jsonb) from public, anon;
 grant execute on function public.gc_new(uuid, text) to authenticated;
 grant execute on function public.gc_save_lines(uuid, jsonb) to authenticated;
 
--- Each job's contract end date, set on the time clock's Jobs list. Change order requests print it in the equitable adjustment line.
+-- Each job's contract date and contract end date, set on the time clock's Jobs list.
+-- Change order requests print the contract end date in the equitable adjustment line.
 alter table public.jobs add column if not exists contract_date date;
+alter table public.jobs add column if not exists contract_end_date date;
 
 -- Whether the equitable adjustment line prints on a change order request. New ones start with it on.
 -- The first time this runs, ones already approved, rejected or void are set to off, so a reprint matches what was signed.
@@ -2492,7 +2494,7 @@ do $$ begin
 end $$;
 
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 29 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 30 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
