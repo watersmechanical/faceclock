@@ -3573,22 +3573,26 @@ async function trucksWeek(out, force) {
         const segs = vzSegments(r.data.data).filter(s => s.start < next && (s.end || s.start) >= day);
         const ps = all.filter(p => p.employee_id === e.id && new Date(p.ts) >= day && new Date(p.ts) < next).sort((a, b) => new Date(a.ts) - new Date(b.ts));
         const x = vzSiteStops(segs, sites, day, next, ps, carry); carry = x.last;
-        days.push({ day, stops: x.stops, hours: x.stops.reduce((a, s) => a + s.hours, 0), trips: segs.length, punched: ps.length > 0 });
+        const shifts = buildShifts(ps, Date.now()); applyAutoLunch(shifts, st);
+        days.push({ day, stops: x.stops, hours: x.stops.reduce((a, s) => a + s.hours, 0), trips: segs.length, punched: ps.length > 0, clock: shifts.reduce((a, s) => a + s.workMin, 0) / 60, sheet: shifts.filter(s => s.in).map(s => ({ a: new Date(s.in), b: s.out ? new Date(s.out) : null })) });
       }
-      rows.push({ e, days, bad, total: days.reduce((a, d) => a + (d ? d.hours : 0), 0) });
+      rows.push({ e, days, bad, total: days.reduce((a, d) => a + (d ? d.hours : 0), 0), clock: days.reduce((a, d) => a + (d ? d.clock : 0), 0) });
       if (bad && /not accept|not set up|http extension/i.test(bad)) break;
     }
     const h = n => (Math.round(n * 10) / 10).toFixed(1), under = rows.filter(r => !r.bad && r.total < need);
     out.className = ''; out.innerHTML = `<p>${!done ? `<b>Week in progress.</b> <span class="muted">Hours so far. The alert shows once the week is over.</span>` : under.length ? `<span class="pill bad">Alert</span> <b>${under.length} foreman${under.length === 1 ? '' : 'en'} under ${need} hours at the job:</b> ${under.map(r => esc(r.e.name) + ' (' + h(r.total) + ')').join(', ')}` : `<b>Every foreman's truck was at the job ${need} hours or more.</b>`}
         <span class="muted"> Week of ${esc(ws.toLocaleDateString([], { month: 'short', day: 'numeric' }))} to ${esc(addDays(ws, 6).toLocaleDateString([], { month: 'short', day: 'numeric' }))}</span></p>
-      <div class="tablewrap"><table><tr><th>Foreman</th><th>Truck</th>${[0, 1, 2, 3, 4, 5, 6].map(d => `<th class="num">${addDays(ws, d).toLocaleDateString([], { weekday: 'short' })}<div class="muted small" style="font-weight:400">${addDays(ws, d).getMonth() + 1}/${addDays(ws, d).getDate()}</div></th>`).join('')}<th class="num">Week at the job</th><th></th></tr>
-      ${rows.map((r, i) => r.bad ? `<tr><td><b>${esc(r.e.name)}</b></td><td>${esc(vzName(r.e.vz_vehicle))}</td><td colspan="9" class="err">${esc(r.bad)}</td></tr>` : `<tr class="${done && r.total < need ? 'vzflag' : ''}"><td><b>${esc(r.e.name)}</b></td><td>${esc(vzName(r.e.vz_vehicle))}</td>
-        ${r.days.map((d, k) => `<td class="num">${!d ? '' : d.hours ? `<a href="#" data-wk="${i}|${k}">${h(d.hours)}</a>` : `<span class="muted" title="${d.trips ? 'The truck moved but was not at a job site' : 'No trips this day'}">${d.trips ? '0' : '—'}</span>`}</td>`).join('')}
-        <td class="num"><b>${h(r.total)}</b></td><td>${done && r.total < need ? `<span class="pill bad">Under ${need}</span> <span class="small">${h(need - r.total)} short</span>` : ''}</td></tr>`).join('')}</table></div>
-      <p class="muted small">Time at the job is from when the truck parked inside a site's area until it drove off. If it was already there in the morning, or stayed past the end of the day, the foreman's clock-in and clock-out are used. Click a day's hours to see the stops.</p>`;
+      <div class="tablewrap"><table><tr><th>Foreman</th><th>Truck</th>${[0, 1, 2, 3, 4, 5, 6].map(d => `<th class="num">${addDays(ws, d).toLocaleDateString([], { weekday: 'short' })}<div class="muted small" style="font-weight:400">${addDays(ws, d).getMonth() + 1}/${addDays(ws, d).getDate()}</div></th>`).join('')}<th class="num">Week on the clock</th><th class="num">Week truck at the job</th><th class="num">Difference</th><th></th></tr>
+      ${rows.map((r, i) => r.bad ? `<tr><td><b>${esc(r.e.name)}</b></td><td>${esc(vzName(r.e.vz_vehicle))}</td><td colspan="11" class="err">${esc(r.bad)}</td></tr>` : `<tr class="${done && r.total < need ? 'vzflag' : ''}"><td><b>${esc(r.e.name)}</b></td><td>${esc(vzName(r.e.vz_vehicle))}</td>
+        ${r.days.map((d, k) => `<td class="num">${!d ? '' : `<div class="small muted" title="Hours on the clock">${d.punched ? h(d.clock) : '—'}</div>` + (d.hours || d.punched ? `<a href="#" data-wk="${i}|${k}" title="Hours the truck was at the job">${d.hours ? h(d.hours) : '0'}</a>` : `<span class="muted" title="${d.trips ? 'The truck moved but was not at a job site' : 'No trips this day'}">${d.trips ? '0' : '—'}</span>`)}</td>`).join('')}
+        <td class="num">${h(r.clock)}</td><td class="num"><b>${h(r.total)}</b></td><td class="num">${Math.abs(r.clock - r.total) < 0.05 ? '<span class="muted">0.0</span>' : `<span class="${r.clock - r.total >= 1 ? 'err' : ''}" title="${r.clock > r.total ? 'More hours on the clock than the truck was at the job' : 'The truck was at the job longer than the hours on the clock'}">${r.clock > r.total ? '+' : '−'}${h(Math.abs(r.clock - r.total))}</span>`}</td><td>${done && r.total < need ? `<span class="pill bad">Under ${need}</span> <span class="small">${h(need - r.total)} short</span>` : ''}</td></tr>`).join('')}</table></div>
+      <p class="muted small">In each day the small top number is the hours on the clock (what the timesheet pays) and the number under it is the hours the truck was at the job. Difference is clock hours minus truck hours for the week, and shows red when the clock is ahead by an hour or more. Time at the job is from when the truck parked inside a site's area until it drove off. If it was already there in the morning, or stayed past the end of the day, the foreman's clock-in and clock-out are used. Click a day to see the punches and the stops.</p>`;
     $$('[data-wk]', out).forEach(a => a.onclick = ev => { ev.preventDefault(); const [i, k] = a.dataset.wk.split('|').map(Number), r = rows[i], d = r.days[k];
-      openModal(`${modalHead(r.e.name + ' · ' + d.day.toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' }))}<table><tr><th>Site</th><th>Arrived</th><th>Left</th><th class="num">Hours</th><th></th></tr>
-        ${d.stops.map(s => `<tr><td>${esc(s.site.name)}</td><td>${fmtTime(s.start)}</td><td>${fmtTime(s.end)}</td><td class="num">${h(s.hours)}</td><td class="muted small">${esc(s.note || '')}</td></tr>`).join('')}</table>`); });
+      openModal(`${modalHead(r.e.name + ' · ' + d.day.toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' }))}
+        <p><b>On the clock:</b> ${d.sheet.length ? d.sheet.map(s => fmtTime(s.a) + ' to ' + (s.b ? fmtTime(s.b) : 'still in')).join(', ') + ` <span class="muted">(${h(d.clock)} hours paid)</span>` : '<span class="muted">no punches</span>'}</p>
+        <p style="margin-bottom:4px"><b>Truck at the job:</b> ${d.stops.length ? `<span class="muted">(${h(d.hours)} hours)</span>` : '<span class="muted">not at a job site this day</span>'}</p>
+        ${d.stops.length ? `<table><tr><th>Site</th><th>Arrived</th><th>Left</th><th class="num">Hours</th><th></th></tr>
+        ${d.stops.map(s => `<tr><td>${esc(s.site.name)}</td><td>${fmtTime(s.start)}</td><td>${fmtTime(s.end)}</td><td class="num">${h(s.hours)}</td><td class="muted small">${esc(s.note || '')}</td></tr>`).join('')}</table>` : ''}`); });
   } catch (x) { out.innerHTML = `<span class="err">${esc(errMsg(x))}</span>`; }
   $('#tw-go').disabled = $('#tw-again').disabled = false;
 }
@@ -3693,7 +3697,7 @@ async function tabTrucks() {
         <button type="button" class="sec sm" id="tw-day-last">Last week</button><button type="button" class="sec sm" id="tw-day-this">This week</button>
         <div><label>Alert when under (hours)</label><input id="tw-need" inputmode="decimal" style="width:90px" value="${Math.max(1, Number(LS.get('fc.vzNeed', 40)) || 40)}"></div>
         <button type="button" id="tw-go">Check the week</button><button type="button" class="sec" id="tw-again">Read from Verizon again</button><span class="grow"></span></div>
-      <p class="muted small">For each foreman with a truck: how many hours the truck was parked at a job site each day, from Verizon Connect, and an alert when the week comes to less than the hours you set.</p>
+      <p class="muted small">For each foreman with a truck: the hours on the clock next to the hours the truck was parked at a job site, day by day and for the week, from Verizon Connect, and an alert when the truck's week comes to less than the hours you set.</p>
       <div id="tw-out" class="muted"></div></div>`;
     wire(); $('#tw-go').onclick = () => trucksWeek($('#tw-out'), false); $('#tw-again').onclick = () => trucksWeek($('#tw-out'), true); vzWeekPick('tw-day', 'twDay', () => trucksWeek($('#tw-out'), false));
     return trucksWeek($('#tw-out'), false);
@@ -3703,7 +3707,7 @@ async function tabTrucks() {
       <div><label>Day</label><input type="date" id="tk-day" value="${A.tkDay}" max="${ymd(new Date())}"></div>
       <div><label>Flag differences over (minutes)</label><input id="tk-lim" inputmode="numeric" style="width:90px" value="${limit}"></div>
       <button type="button" id="tk-go">Check trucks</button><button type="button" class="sec" id="tk-again">Read from Verizon again</button><span class="grow"></span></div>
-    <p class="muted small">For each employee with a truck: when they clocked in and out, next to when the truck reached the job site and left it, from Verizon Connect. Set each person's truck under Employees.</p>
+    <p class="muted small">For each employee with a truck: when they clocked in and out, next to when the truck reached the job site and left it, from Verizon Connect. Foremen are left off here and are on the Foremen page. Set each person's truck under Employees.</p>
     <div id="tk-out" class="muted"></div></div>`;
   const out = $('#tk-out'); wire();
   const run = async force => {
@@ -3712,8 +3716,8 @@ async function tabTrucks() {
     const st = await db().rpc('vz_status'); if (st.error) { out.innerHTML = `<span class="err">${esc(errMsg(st.error))}</span>`; return; }
     if (!st.data.has_keys) { out.innerHTML = 'Verizon Connect is not set up yet. Add the Client ID and secret under Settings.'; return; }
     await vzVehicles();
-    const emps = S.data.employees.filter(e => e.active && e.vz_vehicle);
-    if (!emps.length) { out.innerHTML = 'No employee has a truck set yet. Open Employees, edit the person, and choose their truck.'; return; }
+    const emps = S.data.employees.filter(e => e.active && e.vz_vehicle && !e.foreman);   // foremen are checked on the foremen page, by the week
+    if (!emps.length) { out.innerHTML = S.data.employees.some(e => e.active && e.vz_vehicle) ? 'Everyone with a truck is a foreman, and foremen are on the Foremen page.' : 'No employee has a truck set yet. Open Employees, edit the person, and choose their truck.'; return; }
     $('#tk-go').disabled = $('#tk-again').disabled = true;
     try {
       out.innerHTML = 'Loading punches…';
