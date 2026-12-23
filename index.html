@@ -2587,8 +2587,20 @@ revoke all on function public.gc_save_lines(uuid, jsonb) from public, anon;
 grant execute on function public.gc_new(uuid, text) to authenticated;
 grant execute on function public.gc_save_lines(uuid, jsonb) to authenticated;
 
+-- Each job's contract date, set on the time clock's Jobs list. Change order requests print it in the equitable adjustment line.
+alter table public.jobs add column if not exists contract_date date;
+
+-- Whether the equitable adjustment line prints on a change order request. New ones start with it on.
+-- The first time this runs, ones already approved, rejected or void are set to off, so a reprint matches what was signed.
+do $$ begin
+  if not exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'gc_changes' and column_name = 'eq_clause') then
+    alter table public.gc_changes add column eq_clause boolean not null default true;
+    update public.gc_changes set eq_clause = false where status in ('approved', 'rejected', 'void');
+  end if;
+end $$;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 28 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 29 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -2597,7 +2609,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.41';
+const APP_VERSION = '2.42';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -4228,7 +4240,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other' };
-const SCHEMA_VERSION = 28;
+const SCHEMA_VERSION = 29;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -5742,15 +5754,16 @@ function simpleList(table, title, fields, help) {
   const all = S.data[table];
   const show = table === 'jobs' ? (A.jobShow || 'active') : 'all';
   const rows = all.filter(r => show === 'all' || (show === 'active' ? r.active : !r.active));
-  const nA = all.filter(r => r.active).length;
+  const nA = all.filter(r => r.active).length, cdCol = table === 'jobs' && S.dbv >= 29;   // contract date, used on change order requests
   $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">${title}</h2><button type="button" id="sl-add">+ Add</button></div>
     <p class="muted small">${help}</p>${table === 'jobs' ? `<div style="margin:0 0 10px"><label for="sl-show">Show</label><select id="sl-show" style="width:auto">
-      <option value="active" ${show === 'active' ? 'selected' : ''}>Active only (${nA})</option><option value="inactive" ${show === 'inactive' ? 'selected' : ''}>Inactive only (${all.length - nA})</option><option value="all" ${show === 'all' ? 'selected' : ''}>All jobs (${all.length})</option></select></div>` : ''}<table><tr>${fields.map(f => `<th>${f[1]}</th>`).join('')}<th>Status</th><th></th></tr>
-    ${rows.map(r => `<tr>${fields.map(f => `<td>${esc(r[f[0]])}</td>`).join('')}<td>${r.active ? 'Active' : '<span class="muted">Inactive</span>'}${table === 'jobs' && Array.isArray(r.cost_codes) && r.cost_codes.length ? ` <span class="pill">${r.cost_codes.length} cost code${r.cost_codes.length > 1 ? 's' : ''}</span>` : ''}${table === 'jobs' ? (jobPlace(r) ? ` <span class="pill blue">${esc(siteName(r.site_id))}</span>` : ` <span class="pill warn">No location: phones can't clock in</span>`) : ''}${table === 'sites' && r.lat != null ? ` <span class="pill blue">Location locked · ${Math.round((r.radius_m || 300) * 3.28)} ft</span>` : ''}</td><td><button type="button" class="sm sec" data-id="${r.id}">Edit</button></td></tr>`).join('') || `<tr><td colspan="${fields.length + 2}" class="muted">None yet.</td></tr>`}</table></div>`;
+      <option value="active" ${show === 'active' ? 'selected' : ''}>Active only (${nA})</option><option value="inactive" ${show === 'inactive' ? 'selected' : ''}>Inactive only (${all.length - nA})</option><option value="all" ${show === 'all' ? 'selected' : ''}>All jobs (${all.length})</option></select></div>` : ''}<table><tr>${fields.map(f => `<th>${f[1]}</th>`).join('')}${cdCol ? '<th>Contract date</th>' : ''}<th>Status</th><th></th></tr>
+    ${rows.map(r => `<tr>${fields.map(f => `<td>${esc(r[f[0]])}</td>`).join('')}${cdCol ? `<td>${r.contract_date ? esc(parseYmd(r.contract_date).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })) : '<span class="muted">—</span>'}</td>` : ''}<td>${r.active ? 'Active' : '<span class="muted">Inactive</span>'}${table === 'jobs' && Array.isArray(r.cost_codes) && r.cost_codes.length ? ` <span class="pill">${r.cost_codes.length} cost code${r.cost_codes.length > 1 ? 's' : ''}</span>` : ''}${table === 'jobs' ? (jobPlace(r) ? ` <span class="pill blue">${esc(siteName(r.site_id))}</span>` : ` <span class="pill warn">No location: phones can't clock in</span>`) : ''}${table === 'sites' && r.lat != null ? ` <span class="pill blue">Location locked · ${Math.round((r.radius_m || 300) * 3.28)} ft</span>` : ''}</td><td><button type="button" class="sm sec" data-id="${r.id}">Edit</button></td></tr>`).join('') || `<tr><td colspan="${fields.length + 2 + (cdCol ? 1 : 0)}" class="muted">None yet.</td></tr>`}</table></div>`;
   if ($('#sl-show')) $('#sl-show').onchange = () => { A.jobShow = $('#sl-show').value; tabJobs(); };
   const form = r => {
     const m = openModal(`${modalHead((r ? 'Edit ' : 'Add ') + title.toLowerCase().replace(/s$/, ''))}${fields.map(f => `<label>${f[1]}</label><input data-f="${f[0]}" value="${esc(r ? r[f[0]] : '')}">`).join('')}
       ${table === 'jobs' ? `<label>Job site (sets where phones can clock in, and which iPad asks for this job)</label><select data-f="site_id"><option value="">No site: any iPad, no phone clock-in</option>${S.data.sites.filter(s => s.active).map(s => `<option value="${s.id}" ${r && r.site_id === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>` : ''}
+      ${cdCol ? `<label>Contract date (prints on change order requests: "For each day beyond …")</label><input type="date" id="sl-cd" style="max-width:200px" value="${esc(r && r.contract_date ? String(r.contract_date).slice(0, 10) : '')}">` : ''}
       ${table === 'jobs' ? `<label>Cost codes (optional). One per line, like <i>100 - Ductwork</i>. Crews pick one when they clock in to this job.</label><textarea id="sl-cc" rows="4" placeholder="100 - Ductwork&#10;200 - Piping&#10;300 - Startup">${esc((r && Array.isArray(r.cost_codes) ? r.cost_codes : []).map(c => c.code + (c.name ? ' - ' + c.name : '')).join('\n'))}</textarea>` : ''}
       ${table === 'sites' ? `<h3>Location lock (optional)</h3><p class="muted small">Stand at the job site with this device and tap the button, or type the coordinates from Google Maps. Leave empty to allow clock-ins anywhere.</p>
         <div class="row"><div class="grow"><label>Latitude</label><input id="sl-lat" inputmode="decimal" value="${r && r.lat != null ? r.lat : ''}"></div><div class="grow"><label>Longitude</label><input id="sl-lng" inputmode="decimal" value="${r && r.lng != null ? r.lng : ''}"></div>
@@ -5819,7 +5832,7 @@ function simpleList(table, title, fields, help) {
       if (!row[fields[0][0]]) return $('#sl-err', m.el).textContent = fields[0][1] + ' is required.';
       if (r) row.active = $('#sl-a', m.el).checked;
       if (table === 'jobs') {
-        row.site_id = row.site_id || null;
+        row.site_id = row.site_id || null; if ($('#sl-cd', m.el)) row.contract_date = $('#sl-cd', m.el).value || null;
         const codes = parseCodes($('#sl-cc', m.el).value);
         if (codes.length || (r && Array.isArray(r.cost_codes) && r.cost_codes.length)) row.cost_codes = codes;
       }

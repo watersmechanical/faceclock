@@ -112,7 +112,7 @@ const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher 
 const S = () => ({ ...DEF, ...(D.set || {}) });
 async function loadAll() {
   const [v, j, p, c, l, s, fl] = await Promise.all([
-    sb.from('po_vendors').select('*').order('name'), sb.from('jobs').select('id,code,name,active,cost_codes,site_id').order('code'),
+    sb.from('po_vendors').select('*').order('name'), sb.from('jobs').select('id,code,name,active,cost_codes,site_id' + (D.dbv >= 29 ? ',contract_date' : '')).order('code'),
     sb.from('pos').select('*').order('created_at', { ascending: false }), sb.from('po_changes').select('*').order('co_no'),
     sb.from('po_lines').select('*').order('line_no'), sb.from('po_settings').select('*').eq('id', 1).maybeSingle(), sb.from('po_files').select('*').order('uploaded_at')]);
   D.files = must(fl); D.vendors = must(v); D.jobs = must(j); D.pos = must(p); D.changes = must(c); D.lines = must(l);
@@ -1026,24 +1026,29 @@ const longDate = d => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(d || ''); if (
   return `${['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'][Number(m[2]) - 1]} ${n}${th}, ${m[1]}`; };
 const gcJobSet = id => (S().gcJobs || {})[id] || {};
 const gcRate = id => num(gcJobSet(id).rate) || num(S().gcRate);
-function gcClause(c) { const j = gcJobSet(c.job_id); if (!j.date || !gcRate(c.job_id)) return ''; return String(S().gcClause || DEF.gcClause).replace(/\{date\}/g, longDate(j.date)).replace(/\{rate\}/g, money(gcRate(c.job_id))); }
+const gcDate = id => String(job(id).contract_date || '').slice(0, 10);   // kept on the job, in the time clock's Jobs list
+function gcClause(c) { const d = gcDate(c.job_id); if (!d || !gcRate(c.job_id)) return ''; return String(S().gcClause || DEF.gcClause).replace(/\{date\}/g, longDate(d)).replace(/\{rate\}/g, money(gcRate(c.job_id))); }
+const gcEqOn = c => c.eq_clause !== false;   // on unless the box was unticked (older databases have no box, so it is on)
 const gcOwnClause = c => /equitable\s+adjustment/i.test((c.description || '') + ' ' + (c.sched_notes || ''));   // older ones already have it typed in
 function gcDates(after) {
-  const s = S(), withCo = new Set(D.gc.map(c => c.job_id)), jobs = D.jobs.filter(j => j.active || withCo.has(j.id));
-  const m = modal(`<h2>Contract dates</h2><p class="small muted" style="margin-top:0">This line prints on every change order request, with the job's own contract date. A job with no date here prints without the line.</p>
+  const s = S(), withCo = new Set(D.gc.map(c => c.job_id)), jobs = D.jobs.filter(j => j.active || withCo.has(j.id)), old = D.dbv < 29;
+  const m = modal(`<h2>Contract dates</h2><p class="small muted" style="margin-top:0">The line below can print on every change order request, with the job's own contract date. The contract date is kept on the job, so you can also set it in the time clock under Jobs.</p>
     <label>Wording ({date} and {rate} are filled in for each job)</label><textarea id="gk-text" rows="3">${esc(s.gcClause)}</textarea>
     <label>Usual rate per calendar day</label><input id="gk-rate" class="num" inputmode="decimal" style="max-width:140px" value="${esc(num(s.gcRate) ? num(s.gcRate).toFixed(2) : '')}">
+    ${old ? '<p class="err">To set contract dates, run the database update first (yellow bar in the time clock admin), then reload this page.</p>' : ''}
     <div class="tablewrap" style="margin-top:10px;max-height:46vh;overflow:auto"><table><tr><th>Job</th><th style="width:160px">Contract date</th><th style="width:150px">Rate, if different</th></tr>
-      ${jobs.map(j => { const x = gcJobSet(j.id); return `<tr data-j="${j.id}"><td>${esc(jobLabel(j.id))}</td><td><input type="date" data-d value="${esc(x.date || '')}"></td><td><input data-r class="num" inputmode="decimal" placeholder="usual" value="${esc(num(x.rate) ? num(x.rate).toFixed(2) : '')}"></td></tr>`; }).join('')}</table></div>
+      ${jobs.map(j => `<tr data-j="${j.id}"><td>${esc(jobLabel(j.id))}</td><td><input type="date" data-d value="${esc(gcDate(j.id))}" ${old ? 'disabled' : ''}></td><td><input data-r class="num" inputmode="decimal" placeholder="usual" value="${esc(num(gcJobSet(j.id).rate) ? num(gcJobSet(j.id).rate).toFixed(2) : '')}"></td></tr>`).join('')}</table></div>
     <div class="err" id="gk-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="gk-save">Save</button></div>`);
   $('#gk-save', m.el).onclick = async () => {
     const text = $('#gk-text', m.el).value.trim(), rate = num($('#gk-rate', m.el).value), e = t => { $('#gk-err', m.el).textContent = t; };
     if (!/\{date\}/.test(text)) return e('Keep {date} in the wording so each job\'s contract date is filled in.');
     if (!(rate > 0)) return e('Enter the usual rate per calendar day.');
-    const map = { ...(S().gcJobs || {}) };
-    $$('[data-j]', m.el).forEach(tr => { const d = $('[data-d]', tr).value, r = num($('[data-r]', tr).value); if (d || r > 0) map[tr.dataset.j] = { date: d || '', ...(r > 0 ? { rate: r } : {}) }; else delete map[tr.dataset.j]; });
+    const map = { ...(S().gcJobs || {}) }, dates = [];
+    $$('[data-j]', m.el).forEach(tr => { const d = $('[data-d]', tr).value, r = num($('[data-r]', tr).value); if (r > 0) map[tr.dataset.j] = { rate: r }; else delete map[tr.dataset.j]; if (!old && d !== gcDate(tr.dataset.j)) dates.push([tr.dataset.j, d || null]); });
     const data = { ...D.set, gcClause: text, gcRate: rate, gcJobs: map }, r = await sb.from('po_settings').update({ data }).eq('id', 1); if (r.error) return e(errMsg(r.error));
-    D.set = data; m.close(); toast('Contract dates saved', 'ok'); if (after) after(); else render();
+    D.set = data;
+    for (const [id, d] of dates) { const u = await sb.from('jobs').update({ contract_date: d }).eq('id', id); if (u.error) return e(errMsg(u.error)); job(id).contract_date = d; }
+    m.close(); toast('Saved', 'ok'); if (after) after(); else render();
   };
 }
 const gcBlank = () => ({ description: '', qty: 1, um: 'Each', unit_cost: 0, markup_pct: 0, hours: '', cost_code: '', cost_class: '' });
@@ -1094,7 +1099,8 @@ function gcImport(list) {
   $('#gi-go', m.el).onclick = async () => { const btn = $('#gi-go', m.el); btn.disabled = true; let done = 0; const str = (v, n) => { const t = String(v == null ? '' : v).trim(); return t ? t.slice(0, n) : null; }, dt = v => /^\d{4}-\d\d-\d\d$/.test(String(v || '')) ? v : null;
     try { for (const r of ok) { btn.textContent = `Importing ${done + 1} of ${ok.length}…`; const x = r.x;
         const id = must(await sb.from('gc_changes').insert({ job_id: r.j.id, co_no: r.no, title: str(x.title, 200), status: r.st, reason: str(x.reason, 100), co_date: dt(x.co_date) || today(), due_date: dt(x.due_date), gc_name: str(x.gc_name, 200), sent_to: str(x.sent_to, 200), gc_ref: str(x.gc_ref, 60),
-          description: str(x.description, 4000), note: str(x.note, 2000), sched_days: x.sched_days == null || x.sched_days === '' ? null : Math.round(num(x.sched_days)), sched_notes: str(x.sched_notes, 4000), overhead_pct: num(x.overhead_pct), decided_on: r.st === 'approved' || r.st === 'rejected' ? dt(x.decided_on) || dt(x.co_date) : null }).select('id').single()).id;
+          description: str(x.description, 4000), note: str(x.note, 2000), sched_days: x.sched_days == null || x.sched_days === '' ? null : Math.round(num(x.sched_days)), sched_notes: str(x.sched_notes, 4000), overhead_pct: num(x.overhead_pct), decided_on: r.st === 'approved' || r.st === 'rejected' ? dt(x.decided_on) || dt(x.co_date) : null,
+          ...(D.dbv >= 29 ? { eq_clause: !['approved', 'rejected', 'void'].includes(r.st) } : {}) }).select('id').single()).id;   // already decided: a reprint should match what was signed
         const lines = (Array.isArray(x.lines) ? x.lines : []).filter(l => String(l.description || '').trim()).map(l => ({ description: String(l.description).trim(), qty: l.qty == null ? 1 : num(l.qty), um: String(l.um || ''), unit_cost: num(l.unit_cost), markup_pct: num(l.markup_pct), hours: l.hours == null || l.hours === '' ? null : num(l.hours), cost_code: codeClean(l.cost_code), cost_class: codeClean(l.cost_class) }));
         if (lines.length) must(await sb.rpc('gc_save_lines', { p_change: id, p_lines: lines })); done++; }
       m.close(); await refresh(); toast(`${done} change order${done === 1 ? '' : 's'} imported`, 'ok', 5000);
@@ -1124,7 +1130,10 @@ function viewGcEdit() {
     <label>Description of the change (prints on the request)</label><textarea id="g-desc" rows="3" ${dis}>${v('description')}</textarea>
     <div class="grid"><div><label>Schedule impact (working days)</label><input id="g-days" class="num" inputmode="numeric" value="${v('sched_days')}" ${dis}></div>
       <div style="grid-column:span 2"><label>Schedule impact notes (prints on the request)</label><textarea id="g-snote" rows="2" ${dis}>${v('sched_notes')}</textarea></div></div>
-    <div class="small" id="g-clause" style="margin-top:6px">${gcOwnClause(c) ? '<span class="muted">This change order\'s own wording already has the equitable adjustment line, so it is not added a second time.</span>' : gcClause(c) ? `<span class="muted">Also prints on the request:</span> ${esc(gcClause(c))} <a href="#" id="g-cdates">Change</a>` : `<span class="pill warn">No contract date</span> Job ${esc(job(c.job_id).code || '')} has no contract date yet, so the equitable adjustment line will not print. <a href="#" id="g-cdates">Set the contract date</a>`}</div>
+    <div class="small" id="g-clause" style="margin-top:8px">${gcOwnClause(c) ? '<span class="muted">This change order\'s own wording already has the equitable adjustment line, so it is not added a second time.</span>'
+      : `<label style="font-weight:normal;margin:0"><input type="checkbox" id="g-eq" ${gcEqOn(c) ? 'checked' : ''} ${locked || D.dbv < 29 ? 'disabled' : ''}> <b>Print the equitable adjustment line on this request</b></label>
+        ${D.dbv < 29 ? '<div class="muted">To turn it off for one change order, run the database update first (yellow bar in the time clock admin).</div>' : ''}
+        <div style="margin:2px 0 0 24px">${gcClause(c) ? `<span class="muted">${esc(gcClause(c))}</span> <a href="#" id="g-cdates">Change</a>` : `<span class="pill warn">No contract date</span> Job ${esc(job(c.job_id).code || '')} has no contract date yet, so the line cannot print. Set it here or on the time clock's Jobs list. <a href="#" id="g-cdates">Set the contract date</a>`}</div>`}</div>
     <h3>Scope of work and pricing</h3>
     <datalist id="dl-codes">${lists.codes.map(([k, n]) => `<option value="${esc(k)}">${esc(n)}</option>`).join('')}</datalist><datalist id="dl-classes">${lists.classes.map(([k, n]) => `<option value="${esc(k)}">${esc(n)}</option>`).join('')}</datalist>
     <div id="g-lines"></div>
@@ -1141,7 +1150,7 @@ function viewGcEdit() {
       <div class="err" id="gd-err"></div></div>`;
   const err = t => { $('#g-err').textContent = t || ''; };
   const read = () => { Object.assign(c, { title: $('#g-title').value, co_date: $('#g-date').value, status: $('#g-status').value, reason: $('#g-reason').value, due_date: $('#g-due').value, gc_name: $('#g-gc').value, sent_to: $('#g-to').value, gc_ref: $('#g-ref').value,
-    description: $('#g-desc').value, sched_days: $('#g-days').value, sched_notes: $('#g-snote').value, overhead_pct: $('#g-oh').value, note: $('#g-note').value }); };
+    description: $('#g-desc').value, sched_days: $('#g-days').value, sched_notes: $('#g-snote').value, overhead_pct: $('#g-oh').value, note: $('#g-note').value }); if ($('#g-eq')) c.eq_clause = $('#g-eq').checked; };
   const tot = () => { const t = gcTotals(E.lines, $('#g-oh').value); $('#gt-price').textContent = money(t.price); $('#gt-ohl').textContent = `Overhead (${num($('#g-oh').value)}%)`; $('#gt-oh').textContent = money(t.oh); $('#gt-total').textContent = money(t.total);
     $('#gt-cost').textContent = money(t.cost); $('#gt-profit').textContent = `${money(t.profit)} (${t.pct}%)`; $('#gt-hours').textContent = t.hours || '—';
     $$('#g-lines [data-i]').forEach(tr => { const l = E.lines[Number(tr.dataset.i)]; $('[data-price]', tr).textContent = money(r2(num(l.qty) * num(l.unit_cost) * (1 + num(l.markup_pct) / 100))); }); };
@@ -1166,6 +1175,7 @@ function viewGcEdit() {
     const row = { title: c.title.trim().slice(0, 200), co_date: c.co_date, status, reason: c.reason.trim() || null, due_date: c.due_date || null, gc_name: c.gc_name.trim() || null, sent_to: c.sent_to.trim() || null, gc_ref: c.gc_ref.trim() || null, description: c.description.trim() || null,
       sched_days: String(c.sched_days).trim() === '' ? null : Math.round(num(c.sched_days)), sched_notes: c.sched_notes.trim() || null, overhead_pct: num(c.overhead_pct), note: c.note.trim() || null,
       decided_on: status === 'approved' || status === 'rejected' ? (was === status && c.decided_on ? c.decided_on : today()) : null };
+    if (D.dbv >= 29) row.eq_clause = gcEqOn(c);
     try { if (!c.exported_at) must(await sb.rpc('gc_save_lines', { p_change: c.id, p_lines: lines })); must(await sb.from('gc_changes').update(row).eq('id', c.id)); await loadAll(); toast(sent ? 'Saved and marked as sent' : 'Saved', 'ok'); gcOpen(c.id); } catch (e) { err(errMsg(e)); }
   };
   if ($('#g-save')) $('#g-save').onclick = () => save(false); if ($('#g-send')) $('#g-send').onclick = () => save(true);
@@ -1189,7 +1199,7 @@ function viewGcEdit() {
 }
 // The request that goes to the GC: prices only. Cost, markup, cost codes and the office note are left off.
 async function gcPrint(c, lines) {
-  const s = S(), t = gcTotals(lines, c.overhead_pct), nl = x => esc(x || '').replace(/\n/g, '<br>'), clause = gcOwnClause(c) ? '' : gcClause(c);
+  const s = S(), t = gcTotals(lines, c.overhead_pct), nl = x => esc(x || '').replace(/\n/g, '<br>'), clause = gcOwnClause(c) || !gcEqOn(c) ? '' : gcClause(c);
   const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000);
   const logo = s.printLogo ? await logoData() : '';
   w.document.write(`<!DOCTYPE html><html><head><title>Change order ${c.co_no} - Job ${esc(job(c.job_id).code || '')}</title><style>
