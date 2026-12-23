@@ -2706,7 +2706,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.49';
+const APP_VERSION = '2.50';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -4545,7 +4545,8 @@ function weekView(data, ws) {
   }
   const html = `<table style="width:100%;border-collapse:collapse" class="wk">${rows.join('')}
     <tr><td colspan="2" style="text-align:right"><b>Hours worked</b>${t.otMin ? ` <span style="font-size:13px">(${hrs(t.regMin)} regular + ${hrs(t.otMin)} overtime)</span>` : ''}</td><td style="text-align:right"><b>${hrs(t.workMin)}</b></td></tr>
-    ${leaveH ? `<tr><td colspan="2" style="text-align:right">Approved time off</td><td style="text-align:right">${leaveH.toFixed(2)}</td></tr>` : ''}</table>
+    ${leaveH ? `<tr><td colspan="2" style="text-align:right;color:#64748b">Time off entered by the office (not part of what you approve)</td><td style="text-align:right;color:#64748b">${leaveH.toFixed(2)}</td></tr>` : ''}</table>
+    <p style="font-size:14px;font-weight:600;margin:10px 0 4px">You are approving the hours you actually worked: ${hrs(t.workMin)}. Sick, vacation, holiday and other time off are not part of this.</p>
     ${st.autoLunch ? `<p style="font-size:13px;color:#64748b">A ${st.autoLunchMinutes}-minute lunch is taken out on days over ${st.autoLunchAfterHours} hours.</p>` : ''}
     ${issues ? `<p style="color:#b91c1c;font-weight:600">${issues} shift${issues > 1 ? 's have' : ' has'} a missing punch. Tap "Something's missing" and tell the office the right time.</p>` : ''}`;
   return { html, minutes: Math.round(t.workMin), t, empty: !t.shifts.length && !leaveH };
@@ -4554,7 +4555,7 @@ function weekView(data, ws) {
 function approvalText(a) {
   if (!a) return '';
   const when = new Date(a.at).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
-  return a.status === 'approved' ? `You approved these hours on ${when}.` : `You told the office something is missing (${when}): "${esc(a.note || '')}"`;
+  return a.status === 'approved' ? `You approved your hours worked on ${when}.` : `You told the office something is missing (${when}): "${esc(a.note || '')}"`;
 }
 
 /* app side: review modal on the site iPad or the phone. Calls back when closed. */
@@ -4570,7 +4571,7 @@ function openWeekReview(emp, onDone) {
     $('#wr-body', m.el).innerHTML = `${r.data.approval ? '' : `<p style="font-weight:600;color:var(--warn)">${dueText(ws)}</p>`}${v.html}<p class="small">${approvalText(r.data.approval)}</p>
       <div id="wr-miss" hidden><label>What's missing or wrong? (day, time and job)</label><textarea id="wr-note" maxlength="500" style="width:100%;min-height:70px"></textarea></div>
       <div class="err" id="wr-err"></div>
-      <div class="act-btns"><button type="button" class="ok" id="wr-ok">My hours are correct</button><button type="button" class="warn" id="wr-bad">Something's missing</button><button type="button" class="sec" data-close>Later</button></div>`;
+      <div class="act-btns"><button type="button" class="ok" id="wr-ok">My hours worked are correct</button><button type="button" class="warn" id="wr-bad">Something's missing</button><button type="button" class="sec" data-close>Later</button></div>`;
     $$('[data-close]', m.el).forEach(b => b.onclick = () => m.close());
     const send = async ok => {
       const note = ok ? '' : $('#wr-note', m.el).value.trim();
