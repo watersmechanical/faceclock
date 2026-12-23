@@ -2479,7 +2479,7 @@ revoke all on function public.gc_save_lines(uuid, jsonb) from public, anon;
 grant execute on function public.gc_new(uuid, text) to authenticated;
 grant execute on function public.gc_save_lines(uuid, jsonb) to authenticated;
 
--- Each job's contract date, set on the time clock's Jobs list. Change order requests print it in the equitable adjustment line.
+-- Each job's contract end date, set on the time clock's Jobs list. Change order requests print it in the equitable adjustment line.
 alter table public.jobs add column if not exists contract_date date;
 
 -- Whether the equitable adjustment line prints on a change order request. New ones start with it on.

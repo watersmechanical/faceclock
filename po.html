@@ -1021,7 +1021,7 @@ function gcTotals(lines, ohPct) {
   return { cost, price, oh, total, profit, pct: total ? Math.round(profit / total * 100) : 0, hours: r2(lines.reduce((a, l) => a + num(l.hours), 0)) };
 }
 const gcTotal = c => gcTotals(gcLines(c.id), c.overhead_pct).total;
-// The standing line on every request: each job has its own contract date, and its own daily rate when it differs from the usual one
+// The standing line on every request: each job has its own contract end date, and its own daily rate when it differs from the usual one
 const longDate = d => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(d || ''); if (!m) return ''; const n = Number(m[3]), th = n % 10 === 1 && n !== 11 ? 'st' : n % 10 === 2 && n !== 12 ? 'nd' : n % 10 === 3 && n !== 13 ? 'rd' : 'th';
   return `${['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'][Number(m[2]) - 1]} ${n}${th}, ${m[1]}`; };
 const gcJobSet = id => (S().gcJobs || {})[id] || {};
@@ -1032,16 +1032,16 @@ const gcEqOn = c => c.eq_clause !== false;   // on unless the box was unticked (
 const gcOwnClause = c => /equitable\s+adjustment/i.test((c.description || '') + ' ' + (c.sched_notes || ''));   // older ones already have it typed in
 function gcDates(after) {
   const s = S(), withCo = new Set(D.gc.map(c => c.job_id)), jobs = D.jobs.filter(j => j.active || withCo.has(j.id)), old = D.dbv < 29;
-  const m = modal(`<h2>Contract dates</h2><p class="small muted" style="margin-top:0">The line below can print on every change order request, with the job's own contract date. The contract date is kept on the job, so you can also set it in the time clock under Jobs.</p>
+  const m = modal(`<h2>Contract end dates</h2><p class="small muted" style="margin-top:0">The line below can print on every change order request, with the job's own contract end date. That is the date the contract says our work must be finished, not the date it was signed. It is kept on the job, so you can also set it in the time clock under Jobs.</p>
     <label>Wording ({date} and {rate} are filled in for each job)</label><textarea id="gk-text" rows="3">${esc(s.gcClause)}</textarea>
     <label>Usual rate per calendar day</label><input id="gk-rate" class="num" inputmode="decimal" style="max-width:140px" value="${esc(num(s.gcRate) ? num(s.gcRate).toFixed(2) : '')}">
-    ${old ? '<p class="err">To set contract dates, run the database update first (yellow bar in the time clock admin), then reload this page.</p>' : ''}
-    <div class="tablewrap" style="margin-top:10px;max-height:46vh;overflow:auto"><table><tr><th>Job</th><th style="width:160px">Contract date</th><th style="width:150px">Rate, if different</th></tr>
+    ${old ? '<p class="err">To set contract end dates, run the database update first (yellow bar in the time clock admin), then reload this page.</p>' : ''}
+    <div class="tablewrap" style="margin-top:10px;max-height:46vh;overflow:auto"><table><tr><th>Job</th><th style="width:160px">Contract end date</th><th style="width:150px">Rate, if different</th></tr>
       ${jobs.map(j => `<tr data-j="${j.id}"><td>${esc(jobLabel(j.id))}</td><td><input type="date" data-d value="${esc(gcDate(j.id))}" ${old ? 'disabled' : ''}></td><td><input data-r class="num" inputmode="decimal" placeholder="usual" value="${esc(num(gcJobSet(j.id).rate) ? num(gcJobSet(j.id).rate).toFixed(2) : '')}"></td></tr>`).join('')}</table></div>
     <div class="err" id="gk-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="gk-save">Save</button></div>`);
   $('#gk-save', m.el).onclick = async () => {
     const text = $('#gk-text', m.el).value.trim(), rate = num($('#gk-rate', m.el).value), e = t => { $('#gk-err', m.el).textContent = t; };
-    if (!/\{date\}/.test(text)) return e('Keep {date} in the wording so each job\'s contract date is filled in.');
+    if (!/\{date\}/.test(text)) return e('Keep {date} in the wording so each job\'s contract end date is filled in.');
     if (!(rate > 0)) return e('Enter the usual rate per calendar day.');
     const map = { ...(S().gcJobs || {}) }, dates = [];
     $$('[data-j]', m.el).forEach(tr => { const d = $('[data-d]', tr).value, r = num($('[data-r]', tr).value); if (r > 0) map[tr.dataset.j] = { rate: r }; else delete map[tr.dataset.j]; if (!old && d !== gcDate(tr.dataset.j)) dates.push([tr.dataset.j, d || null]); });
@@ -1061,7 +1061,7 @@ function viewGc() {
   $('#view').innerHTML = `<div class="card"><div class="row">
       <div><label>Job</label><select id="g-job"><option value="">All jobs</option>${D.jobs.filter(j => j.active || jobsWith.includes(j.id)).map(j => `<option value="${j.id}" ${f.job === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select></div>
       <div><label>Status</label><select id="g-st"><option value="">All</option>${Object.entries(GC_STATUS).map(([k, v]) => `<option value="${k}" ${f.status === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select></div>
-      <span class="grow"></span><input type="file" id="g-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="g-imp" title="Brings in change orders from a file, keeping their numbers">Import…</button><button type="button" class="sec" id="g-dates" title="The contract date for each job, printed on every change order request">Contract dates</button><button type="button" class="sec" id="g-csv">Download log (CSV)</button><button type="button" class="sec" id="g-print">Print log</button><button type="button" id="g-new">+ New change order</button></div></div>
+      <span class="grow"></span><input type="file" id="g-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="g-imp" title="Brings in change orders from a file, keeping their numbers">Import…</button><button type="button" class="sec" id="g-dates" title="The contract end date for each job, printed on every change order request">Contract end dates</button><button type="button" class="sec" id="g-csv">Download log (CSV)</button><button type="button" class="sec" id="g-print">Print log</button><button type="button" id="g-new">+ New change order</button></div></div>
     <div class="card"><div class="row" style="gap:24px;margin-bottom:8px"><div><div class="small muted">Approved</div><b>${money(sumBy('approved'))}</b></div><div><div class="small muted">Pending</div><b>${money(sumBy('pending'))}</b></div><div><div class="small muted">Estimates</div><b>${money(sumBy('estimate'))}</b></div><div><div class="small muted">Rejected</div><b>${money(sumBy('rejected'))}</b></div></div>
       ${rows.length ? `<div class="tablewrap"><table><tr><th>Job</th><th>CO no</th><th>Title</th><th>Date</th><th>GC's no</th><th class="num">Days</th><th class="num">Total price</th><th>Status</th></tr>
         ${rows.map(c => `<tr class="click" data-gc="${c.id}"><td>${esc(jobLabel(c.job_id))}</td><td><b>${c.co_no}</b></td><td>${esc(c.title)}${D.gcf.some(x => x.change_id === c.id) ? ' <span title="Has documents">📎</span>' : ''}</td><td>${mdy(c.co_date)}</td><td>${esc(c.gc_ref || '')}</td><td class="num">${c.sched_days || ''}</td><td class="num"><b>${money(gcTotal(c))}</b></td><td>${gcPill(c)}</td></tr>`).join('')}</table></div>`
@@ -1133,7 +1133,7 @@ function viewGcEdit() {
     <div class="small" id="g-clause" style="margin-top:8px">${gcOwnClause(c) ? '<span class="muted">This change order\'s own wording already has the equitable adjustment line, so it is not added a second time.</span>'
       : `<label style="font-weight:normal;margin:0"><input type="checkbox" id="g-eq" ${gcEqOn(c) ? 'checked' : ''} ${locked || D.dbv < 29 ? 'disabled' : ''}> <b>Print the equitable adjustment line on this request</b></label>
         ${D.dbv < 29 ? '<div class="muted">To turn it off for one change order, run the database update first (yellow bar in the time clock admin).</div>' : ''}
-        <div style="margin:2px 0 0 24px">${gcClause(c) ? `<span class="muted">${esc(gcClause(c))}</span> <a href="#" id="g-cdates">Change</a>` : `<span class="pill warn">No contract date</span> Job ${esc(job(c.job_id).code || '')} has no contract date yet, so the line cannot print. Set it here or on the time clock's Jobs list. <a href="#" id="g-cdates">Set the contract date</a>`}</div>`}</div>
+        <div style="margin:2px 0 0 24px">${gcClause(c) ? `<span class="muted">${esc(gcClause(c))}</span> <a href="#" id="g-cdates">Change</a>` : `<span class="pill warn">No contract end date</span> Job ${esc(job(c.job_id).code || '')} has no contract end date yet, so the line cannot print. Set it here or on the time clock's Jobs list. <a href="#" id="g-cdates">Set the contract end date</a>`}</div>`}</div>
     <h3>Scope of work and pricing</h3>
     <datalist id="dl-codes">${lists.codes.map(([k, n]) => `<option value="${esc(k)}">${esc(n)}</option>`).join('')}</datalist><datalist id="dl-classes">${lists.classes.map(([k, n]) => `<option value="${esc(k)}">${esc(n)}</option>`).join('')}</datalist>
     <div id="g-lines"></div>
