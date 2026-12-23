@@ -1840,8 +1840,42 @@ do $$ begin
 exception when others then raise notice 'Could not set up document storage: %', sqlerrm;
 end $$;
 
+-- ===== Version 2.36: vendor defaults (G/L account, cost code, cost class) and a G/L account on each PO line =====
+alter table public.po_vendors add column if not exists gl_account text;
+alter table public.po_vendors add column if not exists cost_code  text;
+alter table public.po_vendors add column if not exists cost_class text;
+alter table public.po_lines   add column if not exists gl_account text;
+
+-- Replaces all the lines of one PO (p_co = 0) or one change order in a single step
+create or replace function public.po_save_lines(p_po uuid, p_co int, p_lines jsonb) returns int
+language plpgsql security definer set search_path = public as $$
+declare n int;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if not exists (select 1 from public.pos where id = p_po) then raise exception 'That PO was not found.'; end if;
+  if p_co > 0 and not exists (select 1 from public.po_changes where po_id = p_po and co_no = p_co) then raise exception 'That change order was not found.'; end if;
+  if p_co = 0 and exists (select 1 from public.pos where id = p_po and exported_at is not null) then
+    raise exception 'This PO has already been sent to Foundation. Use a change order to change it.';
+  end if;
+  if p_co > 0 and exists (select 1 from public.po_changes where po_id = p_po and co_no = p_co and exported_at is not null) then
+    raise exception 'This change order has already been sent to Foundation. Add another change order instead.';
+  end if;
+  delete from public.po_lines where po_id = p_po and co_no = p_co;
+  insert into public.po_lines (po_id, co_no, line_no, item_no, description, qty, um, unit_cost, amount, job_id, phase, cost_code, cost_class, taxable, gl_account)
+  select p_po, p_co, row_number() over (order by a.ord), nullif(trim(x.item_no), ''), x.description, coalesce(x.qty, 1), nullif(trim(x.um), ''),
+         coalesce(x.unit_cost, 0), round(coalesce(x.amount, coalesce(x.qty, 1) * coalesce(x.unit_cost, 0)), 2),
+         x.job_id, nullif(trim(x.phase), ''), nullif(trim(x.cost_code), ''), nullif(trim(x.cost_class), ''), coalesce(x.taxable, false), nullif(trim(x.gl_account), '')
+  from jsonb_array_elements(coalesce(p_lines, '[]'::jsonb)) with ordinality as a(el, ord)
+       cross join lateral jsonb_to_record(a.el)
+         as x(item_no text, description text, qty numeric, um text, unit_cost numeric, amount numeric, job_id uuid, phase text, cost_code text, cost_class text, taxable boolean, gl_account text)
+  where coalesce(trim(x.description), '') <> ''
+  order by a.ord;
+  get diagnostics n = row_count;
+  return n;
+end $$;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 24 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 25 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

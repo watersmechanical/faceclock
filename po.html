@@ -67,7 +67,7 @@
 'use strict';
 const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
-const NEED_DB = 24;
+const NEED_DB = 25;
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { storageKey: 'fc-po-auth', storage: window.sessionStorage, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false } });
 
 /* ---------- small helpers ---------- */
@@ -101,7 +101,7 @@ function must(r) { if (r.error) throw r.error; return r.data; }
 const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001 };
 const A = { tab: 'pos', f: { q: '', status: '', job: '' } };
 const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 0, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
-  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
+  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glExport: false, notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
 const S = () => ({ ...DEF, ...(D.set || {}) });
 async function loadAll() {
   const [v, j, p, c, l, s, fl] = await Promise.all([
@@ -165,7 +165,12 @@ function viewList() {
 }
 
 /* ---------- PO editor ---------- */
-const blankLine = prev => ({ item_no: '', description: '', qty: 1, um: prev ? prev.um : 'EA', unit_cost: 0, amount: 0, cost_code: prev ? prev.cost_code : '', cost_class: prev ? prev.cost_class : '', taxable: false });
+const blankLine = (prev, v) => ({ item_no: '', description: '', qty: 1, um: prev ? prev.um : 'EA', unit_cost: 0, amount: 0, taxable: false,
+  gl_account: prev ? prev.gl_account || '' : (v && v.gl_account) || '', cost_code: prev ? prev.cost_code || '' : (v && v.cost_code) || '', cost_class: prev ? prev.cost_class || '' : (v && v.cost_class) || '' });
+// Fill empty G/L account, cost code and cost class on every line from the vendor's defaults (never overwrites what was typed)
+function vendorDefaults(lines, v) { if (!v) return; for (const l of lines) for (const k of ['gl_account', 'cost_code', 'cost_class']) if (!String(l[k] || '').trim() && v[k]) l[k] = v[k]; }
+const CAP = { cost_code: new Map(), cost_class: new Map() };
+const capText = (f, val) => { const k = String(val || '').trim().split(/\s/)[0]; return k && CAP[f].get(k) || ''; };
 function newPo(kind) {
   if (!D.vendors.some(v => v.active)) return toast('Add a vendor first (Vendors tab)', 'bad', 4000);
   const s = S();
@@ -176,18 +181,20 @@ function openPo(id, coNo) {
   const po = D.pos.find(p => p.id === id); if (!po) return;
   const co = coNo ? D.changes.find(c => c.po_id === id && c.co_no === coNo) : null;
   const lines = linesOf(id, co ? co.co_no : 0).map(l => ({ ...l }));
-  A.edit = { po: { ...po }, lines: lines.length ? lines : [blankLine()], co: co ? { ...co } : null };
+  A.edit = { po: { ...po }, lines: lines.length ? lines : [blankLine(null, vendor(po.vendor_id))], co: co ? { ...co } : null };
   render();
 }
 function codeLists(jobId) {
   const codes = new Map();
-  for (const c of (job(jobId).cost_codes || [])) if (c && c.code) codes.set(String(c.code), c.name || '');
+  for (const x of S().costCodes.split('\n').map(x => x.trim()).filter(Boolean)) { const m = x.match(/^(\S+)\s*(?:[-–:]\s*)?(.*)$/); codes.set(m[1], m[2] || ''); }
+  for (const c of (job(jobId).cost_codes || [])) if (c && c.code && !codes.get(String(c.code))) codes.set(String(c.code), c.name || '');
   for (const l of D.lines) if (l.cost_code && !codes.has(l.cost_code)) codes.set(l.cost_code, '');
   const classes = S().costClasses.split('\n').map(x => x.trim()).filter(Boolean).map(x => { const m = x.match(/^(\S+)\s*(?:[-–:]\s*)?(.*)$/); return [m[1], m[2] || '']; });
+  CAP.cost_code = codes; CAP.cost_class = new Map(classes);
   return { codes: [...codes], classes };
 }
 function linesTable(lines, locked, allowNeg) {
-  return `<div class="tablewrap"><table class="lines"><tr><th style="width:34px">#</th><th style="width:90px">Item no</th><th>Description</th><th style="width:80px">Qty</th><th style="width:70px">Unit</th><th style="width:110px">Unit cost</th><th style="width:120px" class="num">Amount</th><th style="width:100px">Cost code</th><th style="width:100px">Cost class</th><th style="width:46px" title="Sales tax applies">Tax</th><th style="width:34px"></th></tr>
+  return `<div class="tablewrap"><table class="lines"><tr><th style="width:34px">#</th><th style="width:90px">Item no</th><th>Description</th><th style="width:80px">Qty</th><th style="width:70px">Unit</th><th style="width:110px">Unit cost</th><th style="width:120px" class="num">Amount</th><th style="width:92px">G/L acct</th><th style="width:120px">Cost code</th><th style="width:120px">Cost class</th><th style="width:46px" title="Sales tax applies">Tax</th><th style="width:34px"></th></tr>
     ${lines.map((l, i) => `<tr data-i="${i}"><td class="muted">${i + 1}</td>
       <td><input data-f="item_no" value="${esc(l.item_no || '')}" ${locked ? 'disabled' : ''}></td>
       <td><input data-f="description" value="${esc(l.description || '')}" ${locked ? 'disabled' : ''} placeholder="${allowNeg ? 'What changed' : 'What you are buying'}"></td>
@@ -195,23 +202,25 @@ function linesTable(lines, locked, allowNeg) {
       <td><input data-f="um" value="${esc(l.um || '')}" ${locked ? 'disabled' : ''}></td>
       <td><input data-f="unit_cost" class="num" inputmode="decimal" value="${esc(l.unit_cost)}" ${locked ? 'disabled' : ''}></td>
       <td class="num" data-amt style="padding-top:9px">${money(Number(l.amount || 0))}</td>
-      <td><input data-f="cost_code" list="dl-codes" value="${esc(l.cost_code || '')}" ${locked ? 'disabled' : ''}></td>
-      <td><input data-f="cost_class" list="dl-classes" value="${esc(l.cost_class || '')}" ${locked ? 'disabled' : ''}></td>
+      <td><input data-f="gl_account" value="${esc(l.gl_account || '')}" ${locked ? 'disabled' : ''}></td>
+      <td><input data-f="cost_code" list="dl-codes" value="${esc(l.cost_code || '')}" ${locked ? 'disabled' : ''}><div class="small muted" data-cap="cost_code">${esc(capText('cost_code', l.cost_code))}</div></td>
+      <td><input data-f="cost_class" list="dl-classes" value="${esc(l.cost_class || '')}" ${locked ? 'disabled' : ''}><div class="small muted" data-cap="cost_class">${esc(capText('cost_class', l.cost_class))}</div></td>
       <td style="text-align:center;padding-top:9px"><input type="checkbox" data-f="taxable" ${l.taxable ? 'checked' : ''} ${locked ? 'disabled' : ''}></td>
       <td>${locked ? '' : `<button type="button" class="ghost sm" data-del="${i}" title="Remove line">✕</button>`}</td></tr>`).join('')}</table></div>
     ${locked ? '' : `<button type="button" class="sec sm" id="add-line" style="margin-top:6px">+ Add line</button>${allowNeg ? ' <span class="small muted">Use a minus amount (like -250) to take money off the PO.</span>' : ''}`}`;
 }
-function wireLines(lines, onChange, redraw) {
+function wireLines(lines, onChange, redraw, getVendor) {
   $$('.lines [data-f]').forEach(inp => inp.oninput = inp.onchange = () => {
     const tr = inp.closest('tr'), l = lines[tr.dataset.i], f = inp.dataset.f;
     l[f] = f === 'taxable' ? inp.checked : inp.value;
     l.amount = r2(num(l.qty) * num(l.unit_cost));
+    const cap = $(`[data-cap="${f}"]`, tr); if (cap) cap.textContent = capText(f, inp.value);
     $('[data-amt]', tr).textContent = money(l.amount); onChange();
   });
-  $$('[data-del]').forEach(b => b.onclick = () => { lines.splice(Number(b.dataset.del), 1); if (!lines.length) lines.push(blankLine()); redraw(); });
-  if ($('#add-line')) $('#add-line').onclick = () => { lines.push(blankLine(lines[lines.length - 1])); redraw(); const ins = $$('.lines [data-f=description]'); ins[ins.length - 1].focus(); };
+  $$('[data-del]').forEach(b => b.onclick = () => { lines.splice(Number(b.dataset.del), 1); if (!lines.length) lines.push(blankLine(null, getVendor && getVendor())); redraw(); });
+  if ($('#add-line')) $('#add-line').onclick = () => { lines.push(blankLine(lines[lines.length - 1], getVendor && getVendor())); redraw(); const ins = $$('.lines [data-f=description]'); ins[ins.length - 1].focus(); };
 }
-const cleanLines = lines => lines.filter(l => String(l.description || '').trim()).map(l => ({ item_no: l.item_no || '', description: String(l.description).trim(), qty: num(l.qty), um: l.um || '', unit_cost: num(l.unit_cost), amount: r2(num(l.qty) * num(l.unit_cost)), phase: l.phase || '', cost_code: String(l.cost_code || '').trim().split(/\s/)[0] || '', cost_class: String(l.cost_class || '').trim().split(/\s/)[0] || '', taxable: !!l.taxable }));
+const cleanLines = lines => lines.filter(l => String(l.description || '').trim()).map(l => ({ item_no: l.item_no || '', description: String(l.description).trim(), qty: num(l.qty), um: l.um || '', unit_cost: num(l.unit_cost), amount: r2(num(l.qty) * num(l.unit_cost)), phase: l.phase || '', cost_code: String(l.cost_code || '').trim().split(/\s/)[0] || '', cost_class: String(l.cost_class || '').trim().split(/\s/)[0] || '', gl_account: String(l.gl_account || '').trim(), taxable: !!l.taxable }));
 
 function viewEdit() {
   if (A.edit.co) return viewCo();
@@ -260,9 +269,10 @@ function viewEdit() {
     retainage_pct: $('#e-ret') ? num($('#e-ret').value) : 0, description: $('#e-desc').value, ship_to: $('#e-ship').value, instructions: $('#e-ins').value }); };
   const tot = () => { const sub = r2(E.lines.reduce((a, l) => a + r2(num(l.qty) * num(l.unit_cost)), 0)); const tax = r2(E.lines.filter(l => l.taxable).reduce((a, l) => a + r2(num(l.qty) * num(l.unit_cost)), 0) * num($('#e-tax').value) / 100);
     $('#t-sub').textContent = money(sub); $('#t-tax').textContent = money(tax); $('#t-tot').textContent = money(sub + tax); };
-  const drawLines = () => { $('#lines').innerHTML = linesTable(E.lines, locked, false); wireLines(E.lines, tot, drawLines); tot(); };
+  const drawLines = () => { $('#lines').innerHTML = linesTable(E.lines, locked, false); wireLines(E.lines, tot, drawLines, () => vendor($('#e-vendor').value)); tot(); };
   drawLines(); $('#e-tax').oninput = tot;
   $('#e-job').onchange = () => { read(); render(); };
+  $('#e-vendor').onchange = () => { read(); const v = vendor(po.vendor_id); vendorDefaults(E.lines, v); if (v.terms && (!po.terms || po.terms === S().terms)) po.terms = v.terms; render(); };
   $('#back').onclick = () => { A.edit = null; render(); };
   const err = t => { $('#e-err').textContent = t || ''; };
   const save = async issue => {
@@ -329,7 +339,7 @@ function viewCo() {
       ${co.status === 'pending' ? '<button type="button" class="bad" id="delete">Delete</button>' : ''}</div>
   </div>${docsCard(po, co.co_no)}`;
   const tot = () => { const c = r2(E.lines.reduce((a, l) => a + r2(num(l.qty) * num(l.unit_cost)), 0)); $('#t-co').textContent = money(c); $('#t-new').textContent = money(before + c); };
-  const drawLines = () => { $('#lines').innerHTML = linesTable(E.lines, locked, true); wireLines(E.lines, tot, drawLines); tot(); };
+  const drawLines = () => { $('#lines').innerHTML = linesTable(E.lines, locked, true); wireLines(E.lines, tot, drawLines, () => vendor(po.vendor_id)); tot(); };
   drawLines();
   const err = t => { $('#e-err').textContent = t || ''; };
   $('#back').onclick = () => openPo(po.id);
@@ -434,7 +444,7 @@ function viewVendors() {
   $('#view').innerHTML = `<div class="card"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Vendors</h2><input id="v-q" placeholder="Search" style="width:200px"><button type="button" class="sec" id="v-imp">Import a list…</button><button type="button" id="v-add">+ Add vendor</button></div>
     <p class="small muted">The vendor number has to match the vendor number in Foundation, or the PO won't import.</p><div class="tablewrap" id="v-list"></div></div>`;
   const draw = () => { const q = $('#v-q').value.trim().toLowerCase(); const rows = D.vendors.filter(v => !q || (v.name + ' ' + v.vendor_no).toLowerCase().includes(q));
-    $('#v-list').innerHTML = rows.length ? `<table><tr><th>Vendor no</th><th>Name</th><th>City</th><th>Phone</th><th>Email</th><th></th></tr>${rows.map(v => `<tr class="click" data-v="${v.id}"><td><b>${esc(v.vendor_no)}</b></td><td>${esc(v.name)}</td><td>${esc([v.city, v.state].filter(Boolean).join(', '))}</td><td>${esc(v.phone || '')}</td><td>${esc(v.email || '')}</td><td>${v.active ? '' : '<span class="pill">Inactive</span>'}</td></tr>`).join('')}</table>` : '<p class="muted">No vendors yet. Add them one at a time, or import your Foundation vendor list.</p>';
+    $('#v-list').innerHTML = rows.length ? `<table><tr><th>Vendor no</th><th>Name</th><th>City</th><th>Phone</th><th>Defaults</th><th></th></tr>${rows.map(v => `<tr class="click" data-v="${v.id}"><td><b>${esc(v.vendor_no)}</b></td><td>${esc(v.name)}</td><td>${esc([v.city, v.state].filter(Boolean).join(', '))}</td><td>${esc(v.phone || '')}</td><td class="small muted">${esc([v.gl_account && 'G/L ' + v.gl_account, v.cost_code && 'code ' + v.cost_code, v.cost_class && 'class ' + v.cost_class].filter(Boolean).join(' · '))}</td><td>${v.active ? '' : '<span class="pill">Inactive</span>'}</td></tr>`).join('')}</table>` : '<p class="muted">No vendors yet. Add them one at a time, or import your Foundation vendor list.</p>';
     $$('[data-v]').forEach(tr => tr.onclick = () => vendorForm(D.vendors.find(v => v.id === tr.dataset.v))); };
   $('#v-q').oninput = draw; $('#v-add').onclick = () => vendorForm(null); $('#v-imp').onclick = vendorImport; draw();
 }
@@ -445,11 +455,12 @@ function vendorForm(v) {
     <div class="grid">${f('vf-city', 'City', v && v.city)}${f('vf-st', 'State', v && v.state, 'maxlength="2"')}${f('vf-zip', 'Zip', v && v.zip)}</div>
     <div class="grid">${f('vf-con', 'Contact', v && v.contact)}${f('vf-ph', 'Phone', v && v.phone)}${f('vf-em', 'Email', v && v.email, 'type="email"')}</div>
     ${f('vf-terms', 'Usual terms', v && v.terms)}
+    <h3>Filled in on this vendor's POs</h3><div class="grid">${f('vf-gl', 'Default G/L account', v && v.gl_account)}${f('vf-cc', 'Default cost code', v && v.cost_code)}${f('vf-cl', 'Default cost class', v && v.cost_class)}</div>
     <label style="font-weight:normal"><input type="checkbox" id="vf-act" ${!v || v.active ? 'checked' : ''}> Active</label>
     <div class="err" id="vf-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="vf-go">Save</button></div>`);
   $('#vf-go', m.el).onclick = async () => {
     const g = id => $('#' + id, m.el).value.trim();
-    const row = { vendor_no: g('vf-no'), name: g('vf-name'), address1: g('vf-a1') || null, address2: g('vf-a2') || null, city: g('vf-city') || null, state: g('vf-st').toUpperCase() || null, zip: g('vf-zip') || null, contact: g('vf-con') || null, phone: g('vf-ph') || null, email: g('vf-em') || null, terms: g('vf-terms') || null, active: $('#vf-act', m.el).checked };
+    const row = { vendor_no: g('vf-no'), name: g('vf-name'), address1: g('vf-a1') || null, address2: g('vf-a2') || null, city: g('vf-city') || null, state: g('vf-st').toUpperCase() || null, zip: g('vf-zip') || null, contact: g('vf-con') || null, phone: g('vf-ph') || null, email: g('vf-em') || null, terms: g('vf-terms') || null, gl_account: g('vf-gl') || null, cost_code: g('vf-cc').split(/\s/)[0] || null, cost_class: g('vf-cl').split(/\s/)[0] || null, active: $('#vf-act', m.el).checked };
     if (!row.vendor_no || !row.name) return $('#vf-err', m.el).textContent = 'Vendor number and name are required.';
     if (D.vendors.some(x => x.id !== (v && v.id) && x.vendor_no.toLowerCase() === row.vendor_no.toLowerCase())) return $('#vf-err', m.el).textContent = 'Another vendor already has that number.';
     const r = v ? await sb.from('po_vendors').update(row).eq('id', v.id) : await sb.from('po_vendors').insert(row);
@@ -467,7 +478,7 @@ function parseCsv(text) {
 }
 function vendorImport() {
   const m = modal(`<h2>Import a vendor list</h2><p class="small">In Foundation, print your vendor list to a spreadsheet and save it as a CSV file. Then choose it here, or paste the rows.</p>
-    <p class="small muted">Columns in this order: <b>Vendor no, Name, Address, City, State, Zip, Phone, Email</b>. Only the first two are needed. A heading row is skipped. Vendors already here are updated by vendor number.</p>
+    <p class="small muted">Columns in this order: <b>Vendor no, Name, Address, City, State, Zip, Phone, Email, G/L account, Cost code, Cost class</b>. Only the first two are needed. A heading row is skipped. Vendors already here are updated by vendor number.</p>
     <input type="file" id="vi-file" accept=".csv,.txt"><label>Or paste here</label><textarea id="vi-text" rows="6" placeholder="1040,Ferguson Enterprises,123 Main St,Savannah,GA,31401"></textarea>
     <div class="err" id="vi-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="vi-go">Import</button></div>`);
   $('#vi-file', m.el).onchange = async e => { const f = e.target.files[0]; if (f) $('#vi-text', m.el).value = await f.text(); };
@@ -479,6 +490,7 @@ function vendorImport() {
     const add = [], upd = []; const seen = new Set();
     for (const r of rows) { const k = r[0].toLowerCase(); if (seen.has(k)) continue; seen.add(k);
       const row = { vendor_no: r[0].slice(0, 30), name: r[1], address1: r[2] || null, city: r[3] || null, state: (r[4] || '').toUpperCase().slice(0, 2) || null, zip: r[5] || null, phone: r[6] || null, email: r[7] || null };
+      if (r[8]) row.gl_account = r[8]; if (r[9]) row.cost_code = r[9].split(/\s/)[0]; if (r[10]) row.cost_class = r[10].split(/\s/)[0];
       const ex = D.vendors.find(v => v.vendor_no.toLowerCase() === k); if (ex) upd.push([ex.id, row]); else add.push(row); }
     try { if (add.length) must(await sb.from('po_vendors').insert(add)); for (const [id, row] of upd) must(await sb.from('po_vendors').update(row).eq('id', id)); }
     catch (e) { return $('#vi-err', m.el).textContent = errMsg(e); }
@@ -519,11 +531,11 @@ function exportReady() {
 }
 function foundationFiles(pos, cos) {
   const s = S(), head = [], items = [];
-  const hrow = (p, coNo, date, desc, amt) => [p.po_no, coNo, mdy(date), vendor(p.vendor_id).vendor_no || '', p.kind === 'sub' ? s.typeSub : s.typePo, job(p.job_id).code || '', (desc || '').slice(0, 60), r2(amt).toFixed(2), coNo ? '' : mdy(p.delivery_date), p.kind === 'sub' ? Number(p.retainage_pct || 0) : ''];
-  const irows = (p, coNo) => linesOf(p.id, coNo).map((l, i) => [p.po_no, coNo, l.item_no || String(i + 1), l.description, Number(l.qty), l.um || '', Number(l.unit_cost), r2(Number(l.amount)).toFixed(2), job(l.job_id || p.job_id).code || '', l.phase || '', l.cost_code || '', l.cost_class || '']);
+  const hrow = (p, coNo, date, desc, amt) => [p.po_no, coNo, mdy(date), vendor(p.vendor_id).vendor_no || '', p.kind === 'sub' ? s.typeSub : s.typePo, job(p.job_id).code || '', (desc || '').slice(0, 60), r2(amt).toFixed(2), coNo ? '' : mdy(p.delivery_date), p.kind === 'sub' ? Number(p.retainage_pct || 0) : ''].concat(S().glExport ? [(linesOf(p.id, coNo).find(l => l.gl_account) || {}).gl_account || vendor(p.vendor_id).gl_account || ''] : []);
+  const irows = (p, coNo) => linesOf(p.id, coNo).map((l, i) => [p.po_no, coNo, l.item_no || String(i + 1), l.description, Number(l.qty), l.um || '', Number(l.unit_cost), r2(Number(l.amount)).toFixed(2), job(l.job_id || p.job_id).code || '', l.phase || '', l.cost_code || '', l.cost_class || ''].concat(S().glExport ? [l.gl_account || ''] : []));
   for (const p of pos) { head.push(hrow(p, 0, p.po_date, p.description, sum(linesOf(p.id, 0)))); items.push(...irows(p, 0)); }
   for (const c of cos) { const p = D.pos.find(x => x.id === c.po_id); head.push(hrow(p, c.co_no, c.co_date, c.description, sum(linesOf(p.id, c.co_no)))); items.push(...irows(p, c.co_no)); }
-  if (s.headerRow) { head.unshift(['PO/Sub No', 'CO No', 'Transaction Date', 'Vendor', 'Type - P/O or Sub', 'Job', 'Description', 'Amount', 'Delivery Date', 'Retainage Percent']); items.unshift(['P/O Sub No', 'CO No', 'Item No', 'Description', 'Quantity', 'UM', 'Unit Cost', 'Extended Cost', 'Job No', 'Phase No', 'Cost Code No', 'Cost Class No']); }
+  if (s.headerRow) { head.unshift(['PO/Sub No', 'CO No', 'Transaction Date', 'Vendor', 'Type - P/O or Sub', 'Job', 'Description', 'Amount', 'Delivery Date', 'Retainage Percent'].concat(S().glExport ? ['G/L Account'] : [])); items.unshift(['P/O Sub No', 'CO No', 'Item No', 'Description', 'Quantity', 'UM', 'Unit Cost', 'Extended Cost', 'Job No', 'Phase No', 'Cost Code No', 'Cost Class No'].concat(S().glExport ? ['G/L Account'] : [])); }
   return { head, items };
 }
 function viewExport() {
@@ -564,19 +576,21 @@ function viewSettings() {
       <div><label>Usual terms</label><input id="s-terms" value="${esc(s.terms)}"></div><div><label>Usual sales tax %</label><input id="s-tax" class="num" inputmode="decimal" value="${esc(s.taxPct)}"></div></div>
     <div class="grid"><div><label>Company name and address (top of the printed PO)</label><textarea id="s-co" rows="5">${esc(s.company)}</textarea></div>
       <div><label>Usual ship-to address</label><textarea id="s-ship" rows="5">${esc(s.shipTo)}</textarea></div>
-      <div><label>Cost classes (one per line: number - name)</label><textarea id="s-cc" rows="5">${esc(s.costClasses)}</textarea></div></div>
+      <div><label>Cost classes (one per line: number - name)</label><textarea id="s-cc" rows="5">${esc(s.costClasses)}</textarea></div>
+      <div><label>Cost codes (one per line: number - description)</label><textarea id="s-codes" rows="5">${esc(s.costCodes)}</textarea></div></div>
     <label>Note printed at the bottom of every PO</label><textarea id="s-notes" rows="2">${esc(s.notes)}</textarea>
     <h3>Foundation files</h3>
     <div class="grid"><div><label>Type value for a purchase order</label><input id="s-tp" value="${esc(s.typePo)}"></div><div><label>Type value for a subcontract</label><input id="s-ts" value="${esc(s.typeSub)}"></div>
-      <div><label>&nbsp;</label><label style="font-weight:normal;margin:0"><input type="checkbox" id="s-hdr" ${s.headerRow ? 'checked' : ''}> Put a heading row at the top of each file</label></div></div>
-    <p class="small muted">Leave the heading row off unless Foundation's import is set to skip the first line. The two Type values are what Foundation expects in its "Type - P/O or Sub" column.</p>
+      <div><label>&nbsp;</label><label style="font-weight:normal;margin:0"><input type="checkbox" id="s-hdr" ${s.headerRow ? 'checked' : ''}> Put a heading row at the top of each file</label>
+        <label style="font-weight:normal;margin:6px 0 0"><input type="checkbox" id="s-gl" ${s.glExport ? 'checked' : ''}> Add the G/L account as a last column in both files</label></div></div>
+    <p class="small muted">Leave the heading row off unless Foundation's import is set to skip the first line. Leave the G/L column off unless you add a G/L account column to the end of both import layouts; without it Foundation uses its own default account. The two Type values are what Foundation expects in its "Type - P/O or Sub" column.</p>
     <div class="err" id="s-err"></div><button type="button" id="s-save">Save settings</button></div>
     <div class="card"><h2>Foundation import layout</h2><p class="small">Set this up once in Foundation under <b>Genies → Import → P/S ImportGenie → PO/Sub With Item Detail</b>. Choose file type <b>Double Quotes - Comma Delimited</b> and add the columns in exactly this order.</p>
-      <div class="grid"><div><b>Header Information</b><ol class="small"><li>PO/Sub No</li><li>CO No</li><li>Transaction Date</li><li>Vendor</li><li>Type - P/O or Sub</li><li>Job</li><li>Description</li><li>Amount</li><li>Delivery Date</li><li>Retainage Percent</li></ol></div>
-      <div><b>Item Detail Information</b><ol class="small"><li>P/O Sub No</li><li>CO No</li><li>Item No</li><li>Description</li><li>Quantity</li><li>UM</li><li>Unit Cost</li><li>Extended Cost</li><li>Job No</li><li>Phase No</li><li>Cost Code No</li><li>Cost Class No</li></ol></div></div></div>`;
+      <div class="grid"><div><b>Header Information</b><ol class="small"><li>PO/Sub No</li><li>CO No</li><li>Transaction Date</li><li>Vendor</li><li>Type - P/O or Sub</li><li>Job</li><li>Description</li><li>Amount</li><li>Delivery Date</li><li>Retainage Percent</li>${s.glExport ? '<li>G/L account</li>' : ''}</ol></div>
+      <div><b>Item Detail Information</b><ol class="small"><li>P/O Sub No</li><li>CO No</li><li>Item No</li><li>Description</li><li>Quantity</li><li>UM</li><li>Unit Cost</li><li>Extended Cost</li><li>Job No</li><li>Phase No</li><li>Cost Code No</li><li>Cost Class No</li>${s.glExport ? '<li>G/L account</li>' : ''}</ol></div></div></div>`;
   $('#s-save').onclick = async () => {
     const next = Math.floor(num($('#s-next').value)); if (!(next > 0)) return $('#s-err').textContent = 'Check the next PO number.';
-    const data = { company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked };
+    const data = { company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), costCodes: $('#s-codes').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked, glExport: $('#s-gl').checked };
     const r = await sb.from('po_settings').update({ data, next_no: next }).eq('id', 1); if (r.error) return $('#s-err').textContent = errMsg(r.error);
     await refresh(); toast('Settings saved', 'ok');
   };
