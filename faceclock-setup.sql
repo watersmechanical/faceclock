@@ -2588,8 +2588,56 @@ grant execute on function public.rfi_new(uuid, text) to authenticated;
 alter table public.leave_requests drop constraint if exists leave_requests_kind_check;
 alter table public.leave_requests add constraint leave_requests_kind_check check (kind in ('sick','vacation','personal','other','holiday'));
 
+-- ===== Version 2.56: how fast each truck was driven =====
+-- Verizon's GPS history gives a speed (km/h) with every GPS point. Only points of 88 km/h (55 mph) or more are kept, one row per truck per day.
+create table if not exists public.vz_speed (
+  vehicle    text not null,
+  day        date not null,
+  points     int not null default 0,       -- GPS points Verizon sent for the day
+  has_speed  boolean not null default false, -- false when Verizon left the speed out
+  fast       jsonb not null default '[]',
+  fetched_at timestamptz not null default now(),
+  primary key (vehicle, day)
+);
+alter table public.vz_speed enable row level security;
+revoke all on public.vz_speed from anon, authenticated;
+
+create or replace function public.vz_speed_day(p_vehicle text, p_day date, p_start timestamptz, p_end timestamptz, p_force boolean default false) returns jsonb
+language plpgsql security definer set search_path = public, extensions as $$
+declare c public.vz_speed; r record; j jsonb; v_end timestamptz := least(p_end, now() - interval '1 minute'); v_n int; v_has boolean; v_fast jsonb;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if not exists (select 1 from public.vz_vehicles where number = p_vehicle) then raise exception 'That truck is not on the Verizon list. Load the trucks again in Settings.'; end if;
+  if p_day is null or p_start is null or p_end is null or p_end <= p_start or p_end > p_start + interval '26 hours' or p_day > current_date + 1 or p_day < current_date - 365 then raise exception 'Pick a day in the last year.'; end if;
+  select * into c from public.vz_speed where vehicle = p_vehicle and day = p_day;
+  if c.vehicle is null or coalesce(p_force, false) or not (c.fetched_at > p_start + interval '30 hours' or c.fetched_at > now() - interval '10 minutes') then
+    if v_end <= p_start then return jsonb_build_object('points', 0, 'has_speed', false, 'fast', '[]'::jsonb); end if;
+    select * into r from public.vz_get('/rad/v1/vehicles/' || extensions.urlencode(p_vehicle) || '/status/history?startdatetimeutc=' || to_char(p_start at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"')
+      || '&enddatetimeutc=' || to_char(v_end at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'));
+    if r.status in (204, 404) or (r.status = 200 and coalesce(trim(r.content), '') = '') then j := '[]'::jsonb;
+    else
+      begin j := r.content::jsonb; exception when others then j := null; end;
+      if r.status is distinct from 200 or jsonb_typeof(j) is distinct from 'array' then
+        raise exception 'Verizon would not give that truck''s speeds (%).', case when r.status = 403 then 'this integration is not allowed to read GPS history' when r.status = 429 then 'too many requests, wait a minute' else 'status ' || coalesce(r.status::text, 'none') end;
+      end if;
+    end if;
+    select count(*), coalesce(bool_or(jsonb_typeof(x -> 'Speed') = 'number'), false),
+      coalesce(jsonb_agg(jsonb_build_object('t', x ->> 'UpdateUtc', 's', x -> 'Speed', 'lat', x -> 'Latitude', 'lng', x -> 'Longitude',
+        'a', nullif(concat_ws(', ', nullif(x #>> '{Address,AddressLine1}', ''), nullif(x #>> '{Address,Locality}', '')), '')) order by x ->> 'UpdateUtc')
+        filter (where jsonb_typeof(x -> 'Speed') = 'number' and (x ->> 'Speed')::numeric >= 88), '[]'::jsonb)
+      into v_n, v_has, v_fast from jsonb_array_elements(j) x;
+    insert into public.vz_speed (vehicle, day, points, has_speed, fast, fetched_at) values (p_vehicle, p_day, v_n, v_has, v_fast, now())
+      on conflict (vehicle, day) do update set points = excluded.points, has_speed = excluded.has_speed, fast = excluded.fast, fetched_at = excluded.fetched_at
+      returning * into c;
+    delete from public.vz_speed where day < current_date - 400;
+  end if;
+  return jsonb_build_object('points', c.points, 'has_speed', c.has_speed, 'fast', c.fast);
+end $$;
+revoke all on function public.vz_speed_day(text, date, timestamptz, timestamptz, boolean) from public, anon;
+grant execute on function public.vz_speed_day(text, date, timestamptz, timestamptz, boolean) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 32 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 33 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
