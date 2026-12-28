@@ -2794,7 +2794,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.61';
+const APP_VERSION = '2.62';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -6008,13 +6008,25 @@ function punchForm(p, emp, done) {
 }
 
 /* ---------- employees ---------- */
+// PINs stay hidden until an admin taps "Show PINs", and hide again after 5 minutes.
+function pinsOn() { return (A.pinsUntil || 0) > Date.now(); }
+async function fillPins(list) {
+  clearTimeout(A.pinsT);
+  A.pinsT = setTimeout(() => { $$('[data-pin]').forEach(c => { c.textContent = 'Set'; c.style.cssText = ''; }); const b = $('#e-showpins'); if (b) b.textContent = 'Show PINs'; }, A.pinsUntil - Date.now());
+  if (!list.length) return;
+  const r = await db().rpc('get_pins', { p_ids: list.map(e => e.id) });
+  if (r.error) { A.pinsUntil = 0; const b = $('#e-showpins'); if (b) b.textContent = 'Show PINs'; return toast(errMsg(r.error), 'bad'); }
+  if (!pinsOn()) return;
+  const got = new Map((r.data || []).map(x => [x.employee_id, x.pin]));
+  $$('[data-pin]').forEach(c => { const p = got.get(c.dataset.pin); if (p) { c.textContent = p; c.style.cssText = 'font-size:16px;font-weight:700;letter-spacing:2px'; } else c.textContent = 'Set, too old to show'; });
+}
 function tabEmployees() {
   if (S.dbv >= 26 && !VZ.vehicles) vzVehicles().then(() => { if (S.view === 'admin' && A.tab === 'emp' && $('#page') && !$('.modal-bg')) tabEmployees(); });
   const list = S.data.employees;
   if (!A.empShow) A.empShow = 'active';   // Active is the default every time the admin screen opens
   const nAct = list.filter(e => e.active).length, nIn = list.length - nAct;
   const shown = list.filter(e => A.empShow === 'all' || (A.empShow === 'active' ? e.active : !e.active));
-  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Employees</h2><button type="button" class="sec" id="e-pins">PIN slips…</button><button type="button" class="sec" id="e-imp">Import from file</button><button type="button" id="e-add">+ Add employee</button></div>
+  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Employees</h2><button type="button" class="sec" id="e-showpins">${pinsOn() ? 'Hide PINs' : 'Show PINs'}</button><button type="button" class="sec" id="e-pins">PIN slips…</button><button type="button" class="sec" id="e-imp">Import from file</button><button type="button" id="e-add">+ Add employee</button></div>
     ${(p => p.length ? `<div class="card" style="border-left:4px solid var(--warn);margin:10px 0"><h3 style="margin-top:0">New hire sign-ups waiting for you (${p.length})</h3>
       <p class="small muted">They signed themselves up online and can fill out onboarding forms. They can't clock in until you approve them. Add their Foundation employee # when you approve.</p>
       <div class="tablewrap"><table><tr><th>Name</th><th>Phone</th><th>Email</th><th>Signed up</th><th>Face</th><th></th></tr>${p.map(e => `<tr><td><b>${esc(e.name)}</b></td><td data-ph="${e.id}"></td><td data-em="${e.id}"></td><td>${fmtDT(e.created_at)}</td><td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Scanned</span>' : '<span class="pill">Not yet</span>'}</td>
@@ -6032,7 +6044,7 @@ function tabEmployees() {
     ${shown.length ? '' : `<tr><td colspan="6" class="muted">${A.empShow === 'inactive' ? 'No inactive employees.' : 'No employees to show.'}</td></tr>`}
     ${shown.map(e => `<tr><td><b>${esc(e.name)}</b>${e.trade ? `<div class="muted small">${esc(e.trade)}</div>` : ''}${e.any_location ? ' <span class="pill warn">Clocks in anywhere</span>' : ''}${e.foreman ? ' <span class="pill blue">Foreman</span>' : ''}${e.vz_vehicle ? ` <span class="pill">Truck ${esc(vzName(e.vz_vehicle))}</span>` : ''}</td><td class="hide-sm">${esc(e.emp_code || '')}</td>
       <td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Enrolled</span>' : '<span class="pill">Not enrolled</span>'}${e.face_consent_at ? ` <button type="button" class="ghost sm" data-consent="${e.id}">Consent</button>` : ''}</td>
-      <td>${e.has_pin ? '<span class="pill blue">Set</span>' : '<span class="muted small">none</span>'}${e.face_exempt ? ' <span class="pill warn" title="May clock in with PIN instead of face">PIN OK</span>' : ''}${e.has_ssn4 ? '' : ' <span class="muted small" title="No SSN digits, so they can\'t use the time-off website">· no SSN</span>'}</td>
+      <td>${e.has_pin ? `<span class="pill blue" data-pin="${e.id}">Set</span>` : '<span class="muted small">none</span>'}${e.face_exempt ? ' <span class="pill warn" title="May clock in with PIN instead of face">PIN OK</span>' : ''}${e.has_ssn4 ? '' : ' <span class="muted small" title="No SSN digits, so they can\'t use the time-off website">· no SSN</span>'}</td>
       <td>${e.pending ? '<span class="pill warn">New sign-up</span>' : e.active ? (e.clocks_in === false ? '<span class="pill">Doesn\'t clock in</span>' : 'Active') : '<span class="muted">Inactive</span>'}</td>
       <td style="white-space:nowrap"><button type="button" class="sm" data-enroll="${e.id}">${e.face_descriptors && e.face_descriptors.length ? 'Re-enroll' : 'Enroll face'}</button> <button type="button" class="sm sec" data-edit="${e.id}">Edit</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted">No employees yet.</td></tr>'}
     </table></div></div>`;
@@ -6050,6 +6062,8 @@ function tabEmployees() {
     await refreshData(); tabEmployees(); toast(e.name + ' can now clock in', 'ok');
   });
   $('#e-pins').onclick = randomPins;
+  $('#e-showpins').onclick = () => { A.pinsUntil = pinsOn() ? 0 : Date.now() + 5 * 60000; tabEmployees(); };
+  if (pinsOn()) fillPins(shown.filter(e => e.has_pin));
   $$('[data-consent]').forEach(b => b.onclick = () => showConsents(empById(b.dataset.consent)));
   $$('[data-edit]').forEach(b => b.onclick = () => empForm(empById(b.dataset.edit)));
   $$('[data-enroll]').forEach(b => b.onclick = () => enrollFace(empById(b.dataset.enroll)));
