@@ -3188,7 +3188,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.72';
+const APP_VERSION = '2.73';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5522,7 +5522,7 @@ async function weekReviewNeed(emp) {
 const soon = (p, ms) => Promise.race([p, new Promise(r => setTimeout(() => r({ ask: false, must: false }), ms))]);   // a slow connection doesn't hold anyone up either
 
 /* ===================== admin ===================== */
-const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['review', 'Review'], ['trucks', 'Trucks'], ['issues', 'Problems'], ['perdiem', 'Per diem'], ['jobhrs', 'Job hours'], ['attend', 'Attendance'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['writeups', 'Write-ups'], ['access', 'Access'], ['settings', 'Settings']];
+const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['trucks', 'Trucks'], ['issues', 'Problems'], ['perdiem', 'Per diem'], ['attend', 'Attendance'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['writeups', 'Write-ups'], ['access', 'Access'], ['settings', 'Settings']];
 const A = { tab: 'time', idleT: null };
 function db() { return S.admin.db; }
 
@@ -5540,7 +5540,7 @@ function renderAdmin(tab) {
   else { $('#ad-out').onclick = signOutDevice; $('#ad-kiosk').onclick = chooseKioskSite; }
   armIdle();
   refreshLeaveBadge(); writeupBadge(); reviewBadge(); issueBadge(); checkSchema(); tryReload();
-  ({ time: tabTime, now: tabNow, review: tabReview, trucks: tabTrucks, issues: tabIssues, attend: tabAttendance, perdiem: tabPerDiem, jobhrs: tabJobHours, leave: tabLeave, writeups: tabWriteups, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
+  ({ time: tabTime, now: tabNow, trucks: tabTrucks, issues: tabProblems, attend: tabAttendance, perdiem: tabPerDiem, leave: tabLeave, writeups: tabWriteups, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
 }
 function armIdle() {
   clearTimeout(A.idleT);
@@ -5605,7 +5605,7 @@ async function tabTime() {
       <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="t-csv1">Export summary</button><button type="button" class="sec" id="t-csv2">Export shifts</button><button type="button" class="sec" id="t-fdn">Export for Foundation</button><button type="button" class="ghost" id="t-del">Deleted punches</button></div>
     </div><div id="t-lock"></div></div>
     <div id="t-ot"></div>
-    <div class="card" style="margin-top:14px"><div id="t-out" class="tablewrap muted">Loading…</div></div>`;
+    <div class="card" style="margin-top:14px"><div id="t-out" class="tablewrap muted">Loading…</div></div><div id="jh-box"></div>`;
   $('#t-del').onclick = deletedPunches;
   const reload = () => { A.from = $('#t-from').value; A.to = $('#t-to').value; A.site = $('#t-site').value; tabTime(); };
   $('#t-from').onchange = reload; $('#t-to').onchange = reload; $('#t-site').onchange = reload;
@@ -5649,6 +5649,7 @@ async function tabTime() {
   $('#t-fdn').onclick = async () => { $('#t-fdn').disabled = true; try { await payrollCheck(ts); } catch (e) { toast(errMsg(e), 'bad', 8000); } finally { if ($('#t-fdn')) $('#t-fdn').disabled = false; } };
   renderLock(); renderOtWarn(ts);
   $('#t-csv2').onclick = () => exportShifts(ts);
+  tabJobHours();
 }
 /* ---------- week lock, overtime warning, deleted punches, Foundation export ---------- */
 function renderLock() {
@@ -5874,15 +5875,27 @@ function issueBadge(fresh) {
       const r = await db().from('clock_issues').select('id', { count: 'exact', head: true }).gte('at', startOfDay(new Date()).toISOString());
       if (r.error) return; A.isBadge = { n: r.count || 0, at: Date.now() };
     }
-    const b = $('[data-tab=issues]'); if (b) b.innerHTML = 'Problems' + (A.isBadge.n ? ` <span class="pill warn">${A.isBadge.n}</span>` : '');
+    problemsBadge();
   };
   run().catch(() => { });
 }
 const WEB_PAGE = { timeoff: 'Sick leave', ticket: 'Delivery ticket', writeup: 'Write-up', sign: 'Signing a write-up', mytime: 'Approve my hours', newhire: 'New hire sign-up', forms: 'Onboarding / update my info' };
 const WEB_FORM = { w4: 'W-4', g4: 'G-4', i9: 'I-9', documents: 'ID documents', direct_deposit: 'Direct deposit', info_change: 'Address and contact', handbook: 'Handbook' };
+// The Problems tab: what went wrong, then the punches worth a second look.
+function tabProblems() {
+  $('#page').innerHTML = '<div class="row" style="margin-bottom:10px"><button type="button" class="sec" id="pb-rv">Go to punches to review</button></div><div id="is-box"></div><div id="rv-box"></div>';
+  $('#pb-rv').onclick = () => $('#rv-box').scrollIntoView({ behavior: 'smooth' });
+  problemsBadge(); tabIssues(); tabReview();
+}
+function problemsBadge() {   // problems today plus punches to review, in one number
+  const n = ((A.isBadge && A.isBadge.n) || 0), r = ((A.revBadge && A.revBadge.n) || 0), b = $('[data-tab=issues]'), g = $('#pb-rv');
+  if (b) b.innerHTML = 'Problems' + (n + r ? ` <span class="pill warn" title="${n} today, ${r} to review">${n + r}</span>` : '');
+  if (g) g.innerHTML = 'Go to punches to review' + (r ? ` <span class="pill warn">${r}</span>` : '');
+}
 async function tabIssues() {
   if (!A.isFrom) { A.isFrom = ymd(addDays(new Date(), -1)); A.isTo = ymd(new Date()); A.isSite = ''; A.isEmp = ''; }
-  $('#page').innerHTML = `<div class="card"><div class="row">
+  const box = $('#is-box') || $('#page');
+  box.innerHTML = `<div class="card"><h2 style="margin:0 0 8px">Problems</h2><div class="row">
       <div><label>From</label><input type="date" id="is-from" value="${A.isFrom}"></div>
       <div><label>To</label><input type="date" id="is-to" value="${A.isTo}"></div>
       <div><label>Where</label><select id="is-site"><option value="">Everywhere</option>${S.data.sites.map(x => `<option value="${x.id}" ${A.isSite === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}<option value="phone" ${A.isSite === 'phone' ? 'selected' : ''}>Phone clock</option><option value="web" ${A.isSite === 'web' ? 'selected' : ''}>All employee pages</option>${Object.entries(WEB_PAGE).map(([k, l]) => `<option value="web:${k}" ${A.isSite === 'web:' + k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
@@ -5956,19 +5969,20 @@ async function reviewItems(fromYmd, toYmd) {
   return items.reverse();   // newest first
 }
 async function reviewBadge(fresh) {
-  const b = $('[data-tab=review]'); if (!b) return;
+  if (!$('[data-tab=issues]')) return;
   try {
     if ((await dbVersion()) < 21) return;
     if (fresh || !A.revBadge || Date.now() - A.revBadge.at > 120000) {
       const items = await reviewItems(ymd(addDays(new Date(), -6)), ymd(new Date()));
       A.revBadge = { n: items.filter(x => !x.p.reviewed_at && x.why.some(w => REVIEW_DEFAULT.includes(w.k))).length, at: Date.now() };
     }
-    const b2 = $('[data-tab=review]'); if (b2) b2.innerHTML = 'Review' + (A.revBadge.n ? ` <span class="pill warn">${A.revBadge.n}</span>` : '');
+    problemsBadge();
   } catch (e) { }
 }
 async function tabReview() {
   if (!A.rvFrom) { A.rvFrom = ymd(addDays(new Date(), -6)); A.rvTo = ymd(new Date()); A.rvShow = 'default'; A.rvDone = false; }
-  $('#page').innerHTML = `<div class="card"><div class="row">
+  const box = $('#rv-box') || $('#page');
+  box.innerHTML = `<div class="card" style="margin-top:22px"><h2 style="margin:0 0 8px">Punches to review</h2><div class="row">
       <div><label>From</label><input type="date" id="rv-from" value="${A.rvFrom}"></div>
       <div><label>To</label><input type="date" id="rv-to" value="${A.rvTo}"></div>
       <div><label>Show</label><select id="rv-show"><option value="default" ${A.rvShow === 'default' ? 'selected' : ''}>Needs a look</option>${Object.entries(REVIEW_KINDS).map(([k, l]) => `<option value="${k}" ${A.rvShow === k ? 'selected' : ''}>${l}</option>`).join('')}<option value="all" ${A.rvShow === 'all' ? 'selected' : ''}>Everything</option></select></div>
@@ -6232,24 +6246,27 @@ async function tabAttendance() {
 /* ---------- hours by job report ---------- */
 async function tabJobHours() {
   const st = settings();
-  if (!A.jhFrom) { const ws = weekStartOf(new Date(), st.weekStart); A.jhFrom = ymd(ws); A.jhTo = ymd(addDays(ws, 6)); A.jhJob = ''; A.jhBy = 'trade'; }
-  $('#page').innerHTML = `<div class="card"><div class="row">
+  A.jhBy = A.jhBy || 'trade'; A.jhJob = A.jhJob || '';
+  if (A.jhSync !== A.from + A.to || !A.jhFrom) { A.jhSync = A.from + A.to; A.jhFrom = A.from; A.jhTo = A.to; }   // follows the Timesheets dates until you pick others here
+  const box = $('#jh-box'), same = A.jhFrom === A.from && A.jhTo === A.to; if (!box) return;
+  box.innerHTML = `<div class="card" style="margin-top:22px"><h2 style="margin:0 0 8px">Hours by job</h2><div class="row">
       <div><label>From</label><input type="date" id="jh-from" value="${A.jhFrom}"></div>
       <div><label>To</label><input type="date" id="jh-to" value="${A.jhTo}"></div>
       <div><label>Job</label><select id="jh-job"><option value="">All jobs</option>${S.data.jobs.map(j => `<option value="${j.id}" ${A.jhJob === j.id ? 'selected' : ''}>${esc(j.code)}${j.name ? ' · ' + esc(j.name) : ''}${j.active ? '' : ' (inactive)'}</option>`).join('')}</select></div>
       <div><label>Break down by</label><select id="jh-by"><option value="trade" ${A.jhBy === 'trade' ? 'selected' : ''}>Trade</option><option value="cc" ${A.jhBy === 'cc' ? 'selected' : ''}>Cost code</option><option value="emp" ${A.jhBy === 'emp' ? 'selected' : ''}>Person</option></select></div>
-      <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="jh-prev">◀ Week</button><button type="button" class="sec" id="jh-next">Week ▶</button><button type="button" class="sec" id="jh-all">Since Jan 1</button></div>
+      <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="jh-all">Since Jan 1</button>${same ? '' : '<button type="button" class="sec" id="jh-same">Same dates as Timesheets</button>'}</div>
       <span class="grow"></span>
       <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="jh-csv">Export</button><button type="button" id="jh-print">Print</button></div>
-    </div><p class="muted small" style="margin:6px 0 0">Labor hours worked on each job, from the time clock. Overtime is counted the same way as on Timesheets.</p></div>
-    <div class="card" style="margin-top:14px"><div id="jh-out" class="tablewrap muted">Loading…</div></div>`;
+    </div><p class="muted small" style="margin:6px 0 0">Labor hours worked on each job, at every site. It follows the Timesheets dates above unless you change them here.</p>
+    <div id="jh-out" class="tablewrap muted" style="margin-top:12px">Loading…</div></div>`;
   const reload = () => { A.jhFrom = $('#jh-from').value; A.jhTo = $('#jh-to').value; A.jhJob = $('#jh-job').value; A.jhBy = $('#jh-by').value; tabJobHours(); };
   ['#jh-from', '#jh-to', '#jh-job', '#jh-by'].forEach(id => $(id).onchange = reload);
-  const shift = n => { A.jhFrom = ymd(addDays(parseYmd(A.jhFrom), n)); A.jhTo = ymd(addDays(parseYmd(A.jhTo), n)); tabJobHours(); };
-  $('#jh-prev').onclick = () => shift(-7); $('#jh-next').onclick = () => shift(7);
+  if (!same) $('#jh-same').onclick = () => { A.jhSync = null; tabJobHours(); };
   $('#jh-all').onclick = () => { A.jhFrom = new Date().getFullYear() + '-01-01'; A.jhTo = ymd(new Date()); tabJobHours(); };
   let punches;
-  try { punches = await loadPunches(A.jhFrom, A.jhTo); } catch (e) { $('#jh-out').textContent = errMsg(e); return; }
+  const mine = $('#jh-out');
+  try { punches = same && A.punches ? A.punches : await loadPunches(A.jhFrom, A.jhTo); } catch (e) { mine.textContent = errMsg(e); return; }
+  if ($('#jh-out') !== mine) return;   // they moved on while it was loading
   const from = parseYmd(A.jhFrom), to = parseYmd(A.jhTo);
   const sheetRows = computeTimesheet(punches, S.data.employees, st, from, to);
   const jobs = {};
