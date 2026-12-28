@@ -2754,7 +2754,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.56';
+const APP_VERSION = '2.57';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -3192,6 +3192,7 @@ const Face = {
     }
     return this.loading;
   },
+  eyes(img) { return faceapi.detectSingleFace(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.4 })).withFaceLandmarks(); },   // no matching, so about twice as fast
   detect(video, inputSize = 320) {
     return faceapi.detectSingleFace(video, new faceapi.TinyFaceDetectorOptions({ inputSize, scoreThreshold: 0.5 })).withFaceLandmarks().withFaceDescriptor();
   }
@@ -3251,13 +3252,41 @@ function bestMatch(desc, exceptId) {
   }
   return best;
 }
-function eyeAR(pts) {
-  const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
-  return (d(pts[1], pts[5]) + d(pts[2], pts[4])) / (2 * d(pts[0], pts[3]) || 1);
+// Blink check. The face model's eye outline hardly moves when the eyes shut, so this compares the picture of each eye with how it looked a
+// moment ago: the eyes change while the nose stays the same, then go back. A photo being moved around keeps the same eyes.
+function eyePatch(src, a, b, W, H, scale) {   // the area around points a-b, turned level and shrunk to W x H grey
+  const c = eyePatch.c || (eyePatch.c = document.createElement('canvas')); c.width = W; c.height = H;
+  const x = c.getContext('2d', { willReadFrequently: true }), len = Math.hypot(b.x - a.x, b.y - a.y) || 1, s = W / (len * scale);
+  x.setTransform(1, 0, 0, 1, 0, 0); x.translate(W / 2, H / 2); x.scale(s, s); x.rotate(-Math.atan2(b.y - a.y, b.x - a.x)); x.translate(-(a.x + b.x) / 2, -(a.y + b.y) / 2);
+  x.drawImage(src, 0, 0); const d = x.getImageData(0, 0, W, H).data, out = new Float32Array(W * H);
+  for (let i = 0; i < out.length; i++) out[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+  out.W = W; out.H = H; return out;
+}
+function patchLike(a, b, m) {   // 1 = same picture; tries small shifts so a wobble is not taken for a change
+  let best = -1; const W = a.W, H = a.H;
+  for (let dy = -m; dy <= m; dy++) for (let dx = -m; dx <= m; dx++) {
+    let n = 0, sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
+    for (let y = Math.max(0, dy); y < H + Math.min(0, dy); y++) for (let x = Math.max(0, dx); x < W + Math.min(0, dx); x++) { const p = a[y * W + x], q = b[(y - dy) * W + x - dx]; n++; sa += p; sb += q; saa += p * p; sbb += q * q; sab += p * q; }
+    const v = (sab - sa * sb / n) / Math.sqrt((saa - sa * sa / n) * (sbb - sb * sb / n) + 1e-6); if (v > best) best = v;
+  }
+  return best;
+}
+function eyePatches(src, lm) {
+  const p = lm.positions; return { size: Math.hypot(p[45].x - p[36].x, p[45].y - p[36].y), l: eyePatch(src, p[36], p[39], 28, 16, 1.2), r: eyePatch(src, p[42], p[45], 28, 16, 1.2), n: eyePatch(src, p[31], p[35], 20, 20, 1.9) };
+}
+const newBlink = () => ({ done: false, ref: null, refAt: 0, shutAt: 0, low: 1, start: Date.now() });
+// One look at the eyes. b.done turns true once they have changed and come back.
+function blinkStep(b, q, now) {
+  b.small = q.size <= 85; if (b.done) return; if (!b.ref) { b.ref = q; b.refAt = now; return; }
+  const eyes = Math.max(patchLike(q.l, b.ref.l, 3), patchLike(q.r, b.ref.r, 3)), nose = patchLike(q.n, b.ref.n, 3), [shut, open] = q.size > 85 ? [0.86, 0.91] : [0.8, 0.87];   // a small, far-off face is grainier, so it needs a bigger change
+  if (nose < 0.75) { if (now - b.refAt > 1200) { b.ref = q; b.refAt = now; b.shutAt = 0; } return; }   // the head moved or the picture blurred: says nothing about the eyes
+  b.low = Math.min(b.low, eyes);
+  if (eyes < shut) { if (!b.shutAt) b.shutAt = now; else if (now - b.shutAt > 4000) { b.ref = q; b.refAt = now; b.shutAt = 0; } }
+  else if (eyes > open) { if (b.shutAt) b.done = true; else if (now - b.refAt > 1000) { b.ref = q; b.refAt = now; } }
 }
 async function startCamera(video) {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('This browser cannot use the camera. Open FaceClock from its https:// address in Safari or Chrome.');
-  const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false });
   video.srcObject = stream; video.muted = true; video.setAttribute('playsinline', ''); await video.play().catch(() => { });
   return stream;
 }
@@ -3437,11 +3466,37 @@ function renderOnClock() {
 async function kioskLoop() {
   if (!K.active) return;
   if (!K.paused && !K.panel && Face.ready && K.video && K.video.readyState >= 2) {
-    try { handleDetection(await Face.detect(K.video)); } catch (e) { console.warn(e); }
+    try {
+      const f = kioskFrame(K.video);
+      // Once we know who it is, watch only the eyes, with hardly a gap, so a blink is not missed. The face is matched again every 2 seconds and after the blink.
+      if (waitingBlink() && Date.now() - (K.fullAt || 0) < 2000) handleEyes(await Face.eyes(f), f);
+      else { const d = await Face.detect(f); K.fullAt = Date.now(); handleDetection(d, f); }
+    } catch (e) { console.warn(e); }
   }
-  if (K.active) K.loopT = setTimeout(kioskLoop, 300);
+  if (K.active) K.loopT = setTimeout(kioskLoop, waitingBlink() || (K.cand && K.blink && K.blink.done) ? 20 : 300);
 }
-function handleDetection(det) {
+const waitingBlink = () => !!(settings().blinkCheck && K.cand && K.blink && !K.blink.done && !K.panel);
+function kioskFrame(video) {   // a still copy, so the eyes are read from the same picture the face was found in
+  const c = K.frame || (K.frame = document.createElement('canvas')); if (c.width !== video.videoWidth || c.height !== video.videoHeight) { c.width = video.videoWidth; c.height = video.videoHeight; }
+  c.getContext('2d').drawImage(video, 0, 0); return c;
+}
+function sameSpot(box) {   // the face must stay put between looks, so one face cannot be swapped for another
+  const a = K.lastBox, ok = !a || (Math.hypot(a.x + a.width / 2 - box.x - box.width / 2, a.y + a.height / 2 - box.y - box.height / 2) < a.width * 0.6 && box.width / a.width < 1.6 && a.width / box.width < 1.6); K.lastBox = box; return ok;
+}
+function handleEyes(det, frame) {
+  if (!K.active || K.panel || K.paused || !waitingBlink()) return;
+  const now = Date.now(), guide = faceGuide(det, K.video); faceBox(K.video, det, guide.state);
+  if (!det) { if (now - K.cand.seen > 1500) { K.cand = null; K.blink = null; setRing(''); setMsg(guide.msg); } return; }
+  if (!sameSpot(det.detection.box) || now - K.cand.full > 6000) { K.cand = null; K.blink = null; return; }
+  K.cand.seen = now; blinkStep(K.blink, eyePatches(frame, det.landmarks), now);
+  if (K.blink.done) setMsg('Thank you'); else blinkMsg(guide);
+}
+function blinkMsg(guide) {
+  const emp = empById(K.cand.id), first = emp.name.split(' ')[0], b = K.blink, wait = Date.now() - b.start;
+  if (wait > 10000) Issues.log('no_blink', `Recognised ${emp.name}, but no blink was seen after 10 seconds.`, { emp: emp.id, detail: { guide: guide.state, light: guide.light, face_light: guide.faceLight, eye_change: Math.round((1 - b.low) * 100) / 100 } });
+  setMsg(b.shutAt ? 'Now open your eyes' : guide.state === 'far' || b.small ? `${first}, step closer, then close and open your eyes` : wait > 7000 ? `${first}, close your eyes for one second, then open. Or tap PIN` : `Hi ${first}, close your eyes, then open them`);
+}
+function handleDetection(det, frame) {
   if (!K.active || K.panel || K.paused) return;
   const st = settings();
   const graceMs = 1500;   // a brief miss (blinking, turning the head, dim light) keeps the match
@@ -3450,7 +3505,8 @@ function handleDetection(det) {
     if (K.cand && Date.now() - K.cand.seen < graceMs) return;
     K.cand = null; K.unknown = 0; K.blink = null; setRing(''); setMsg(guide.msg); return;
   }
-  const m = bestMatch(det.descriptor);
+  const m = bestMatch(det.descriptor), stay = sameSpot(det.detection.box);
+  if (st.blinkCheck && K.cand && K.blink && !K.blink.done && stay) blinkStep(K.blink, eyePatches(frame, det.landmarks), Date.now());   // shut eyes can spoil the match, so look at them first
   if (!m || m.dist >= st.matchThreshold) {
     if (K.cand && Date.now() - K.cand.seen < graceMs) return;
     K.cand = null; setRing('seen');
@@ -3470,25 +3526,11 @@ function handleDetection(det) {
     return;
   }
   K.unknown = 0; K.gbad = null;
-  if (!K.cand || K.cand.id !== m.emp.id) { K.cand = { id: m.emp.id, n: 0, seen: Date.now() }; K.blink = { open: false, closed: false, done: false, max: 0, start: Date.now() }; }
-  K.cand.n++; K.cand.seen = Date.now();
+  if (!K.cand || K.cand.id !== m.emp.id || !stay) { K.cand = { id: m.emp.id, n: 0, seen: Date.now() }; K.blink = newBlink(); }
+  K.cand.n++; K.cand.seen = K.cand.full = Date.now();
   setRing('match');
   const first = m.emp.name.split(' ')[0];
-  if (st.blinkCheck) {
-    const ear = (eyeAR(det.landmarks.getLeftEye()) + eyeAR(det.landmarks.getRightEye())) / 2;
-    const b = K.blink;
-    // Judge the blink against this person's own open-eye size, so glasses and dim light still work
-    b.max = Math.max(b.max * 0.995, ear);
-    const openNow = ear > 0.24 || (b.max > 0 && ear > b.max * 0.88);
-    const shut = ear < 0.21 || (b.max > 0.15 && ear < b.max * 0.75);
-    if (openNow) { if (b.closed) b.done = true; b.open = true; }
-    else if (shut && b.open) b.closed = true;
-    if (!b.done) {
-      if (Date.now() - b.start > 8000) Issues.log('no_blink', `Recognised ${m.emp.name}, but no blink was seen after 8 seconds.`, { emp: m.emp.id, detail: { guide: guide.state, light: guide.light, face_light: guide.faceLight, score: Math.round(m.dist * 100) / 100 } });
-      setMsg(guide.state === 'far' ? `${first}, step closer and blink` : Date.now() - b.start > 5000 ? `${first}, blink once slowly, or tap PIN` : `Hi ${first}, please blink`);
-      return;
-    }
-  }
+  if (st.blinkCheck && !K.blink.done) { if (!K.blink.ref) blinkStep(K.blink, eyePatches(frame, det.landmarks), Date.now()); blinkMsg(guide); return; }
   if (K.cand.n < 2) { setMsg(`Hi ${first}…`); return; }
   const cd = K.cooldown[m.emp.id];
   if (cd && Date.now() - cd < st.cooldownSec * 1000) {
@@ -4679,26 +4721,37 @@ async function leaveHours(fromYmd, toYmd) {
 }
 
 /* ===================== self-updating + database check ===================== */
+async function latestVersion() {   // also replaces the browser's saved copy, so the reload really gets the new one
+  const t = await (await fetch(location.pathname + '?v=' + Date.now(), { cache: 'no-store' })).text(), m = t.match(/APP_VERSION = '([^']+)'/); return m ? m[1] : null;
+}
 function watchForUpdates() {
   if (watchForUpdates.on) return; watchForUpdates.on = true;
-  const check = async () => {
-    try {
-      const t = await (await fetch(location.pathname + '?v=' + Date.now(), { cache: 'no-store' })).text();
-      const m = t.match(/APP_VERSION = '([^']+)'/);
-      if (m && m[1] !== APP_VERSION) { S.updateReady = m[1]; tryReload(); }
-    } catch (e) { }
-  };
+  const check = async () => { try { const v = await latestVersion(); if (v && v !== APP_VERSION) { if (!S.updateReady) S.updateSeen = Date.now(); S.updateReady = v; tryReload(); } } catch (e) { } };
   setInterval(check, 5 * 60000); setInterval(tryReload, 20000);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') check(); });   // a phone or iPad that was asleep
+}
+// Reloads only when the site can be reached, so a tablet with no signal keeps working on the version it has.
+async function reloadNow(btn) {
+  if (reloadNow.busy) return; reloadNow.busy = true; const was = btn && btn.textContent; if (btn) btn.textContent = 'Refreshing…';
+  try { await latestVersion(); await fetch(location.href.split('#')[0], { cache: 'reload' }); location.reload(); }
+  catch (e) { if (btn) { btn.textContent = 'No internet. Try again'; setTimeout(() => { btn.textContent = was; }, 4000); } }
+  reloadNow.busy = false;
 }
 function tryReload() {
   if (!S.updateReady) return;
-  const idle = (S.view === 'kiosk' && !K.panel && !K.cand) || (S.view === 'mobile' && !M.busy && !$('.modal')) || ['login', 'setup', 'message', 'noaccess'].includes(S.view);
-  if (idle) { location.reload(); return; }
+  const clock = S.view === 'kiosk' || S.view === 'mobile';
+  if (clock && !$('#upd-emp')) {   // employees see it on the time clock itself
+    const d = document.createElement('button'); d.type = 'button'; d.id = 'upd-emp'; d.textContent = 'The time clock was updated. Tap here to refresh.';
+    d.style.cssText = 'display:block;width:100%;border:0;border-radius:0;background:#f59e0b;color:#111827;padding:14px 18px;font-size:20px;font-weight:700;text-align:center;flex:none'; d.onclick = () => reloadNow(d);
+    const kb = $('.k-body'); if (S.view === 'kiosk' && kb) kb.before(d); else $('#app').prepend(d);
+  }
+  const idle = (S.view === 'kiosk' && !K.panel && !K.cand && !$('.modal')) || (S.view === 'mobile' && !M.busy && !$('.modal')) || ['login', 'setup', 'message', 'noaccess'].includes(S.view);
+  if (idle && (!clock || Date.now() - S.updateSeen > 60000)) { reloadNow(null); return; }   // and it still refreshes itself after a minute when nobody is using it
   if (S.view === 'admin' && !$('#upd-bar')) {
     const d = document.createElement('div'); d.id = 'upd-bar';
     d.style.cssText = 'background:#dbeafe;color:#1e40af;padding:8px 18px;font-weight:600';
     d.innerHTML = `A new version of FaceClock is ready. <button type="button" class="sm" style="margin-left:8px">Reload now</button>`;
-    d.querySelector('button').onclick = () => location.reload();
+    d.querySelector('button').onclick = ev => reloadNow(ev.target);
     const tb = $('.topbar'); if (tb) tb.after(d);
   }
 }
@@ -5081,7 +5134,7 @@ const ISSUE_HELP = {
   face_side: 'Their face was at the edge of the picture. Check the iPad is aimed at where people stand.',
   face_dark: 'It was too dark at the iPad. Add a light in front of where people stand.',
   face_backlit: 'There was bright light behind them (a window or door). Turn the iPad so the light is behind it instead.',
-  no_blink: 'They were recognised, but the blink check didn\'t see a blink. Common with safety glasses or dim light. If it keeps happening, turn off "Require a blink" in Settings.',
+  no_blink: 'They were recognised, but the blink check didn\'t see their eyes close and open. Common with dark safety glasses, dim light or standing too far back. If it keeps happening, turn off "Require a blink" in Settings.',
   camera: 'The iPad\'s camera didn\'t start. On the iPad: Settings → Apps → Safari → Camera → Allow, then reopen the time clock.',
   face_load: 'Face recognition couldn\'t load. Check the iPad\'s internet, then reopen the time clock.',
   pin_wrong: 'Someone typed a PIN that isn\'t on file. Reprint their slip from Employees → PIN slips.',
