@@ -1692,6 +1692,7 @@ create trigger fc_issue_stamp before insert on public.clock_issues for each row 
 
 alter table public.fc_alerts add column if not exists problems boolean not null default true;
 alter table public.fc_alerts add column if not exists leave_mail boolean not null default true;
+alter table public.fc_alerts add column if not exists writeup_mail boolean not null default true;
 
 create or replace function public.get_alerts() returns jsonb
 language plpgsql stable security definer set search_path = public, extensions as $$
@@ -1699,7 +1700,7 @@ begin
   if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
   return (select jsonb_build_object(
       'email', a.email, 'morning', a.morning, 'backup', a.backup, 'from_addr', a.from_addr,
-      'overtime', a.overtime, 'ot_near', a.ot_near, 'ot_over', a.ot_over, 'problems', a.problems, 'leave', a.leave_mail,
+      'overtime', a.overtime, 'ot_near', a.ot_near, 'ot_over', a.ot_over, 'problems', a.problems, 'leave', a.leave_mail, 'writeup', a.writeup_mail,
       'has_key', exists (select 1 from vault.decrypted_secrets where name = 'resend_api_key' and decrypted_secret not like 'PASTE_%'),
       'cron', exists (select 1 from pg_extension where extname = 'pg_cron'))
     from public.fc_alerts a where a.id = 1);
@@ -1710,6 +1711,7 @@ begin
   if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
   if p_name = 'problems' then update public.fc_alerts set problems = coalesce(p_on, true) where id = 1;
   elsif p_name = 'leave' then update public.fc_alerts set leave_mail = coalesce(p_on, true) where id = 1;
+  elsif p_name = 'writeup' then update public.fc_alerts set writeup_mail = coalesce(p_on, true) where id = 1;
   else raise exception 'Unknown setting.'; end if;
 end $$;
 revoke all on function public.set_alert_flag(text, boolean) from public, anon;
@@ -1730,7 +1732,7 @@ begin
   if v_total = 0 and not p_force then return 'nothing new'; end if;
   for r in
     select i.at, i.device, i.message, e.name as emp, s.name as site, i.detail ->> 'closest' as closest, i.detail ->> 'typed' as typed, i.detail ->> 'guess' as guess,
-      case i.detail ->> 'page' when 'timeoff' then 'Sick leave' when 'ticket' then 'Delivery ticket' when 'mytime' then 'Approve my hours' when 'newhire' then 'New hire sign-up' when 'forms' then 'Onboarding and update my info' end as page
+      case i.detail ->> 'page' when 'timeoff' then 'Sick leave' when 'ticket' then 'Delivery ticket' when 'writeup' then 'Write-up' when 'mytime' then 'Approve my hours' when 'newhire' then 'New hire sign-up' when 'forms' then 'Onboarding and update my info' end as page
     from public.clock_issues i
     left join public.employees e on e.id = i.employee_id
     left join public.sites s on s.id = i.site_id
@@ -1764,6 +1766,7 @@ begin
   if p_which = 'overtime' then return public.fc_overtime_alert(true); end if;
   if p_which = 'problems' then return public.fc_issue_alert(true); end if;
   if p_which = 'leave' then return public.fc_leave_alert(true); end if;
+  if p_which = 'writeup' then return public.fc_writeup_alert(true); end if;
   return public.fc_morning_alert(true);
 end $$;
 
@@ -2802,7 +2805,7 @@ declare v_msg text := left(trim(regexp_replace(coalesce(p_message, ''), '[[:spac
         v_name text := nullif(left(trim(regexp_replace(coalesce(p_name, ''), '[[:space:][:cntrl:]]+', ' ', 'g')), 80), '');
         v_emp uuid; v_try uuid; v_full text; n int; d jsonb;
 begin
-  if p_page is null or p_page not in ('timeoff', 'ticket', 'mytime', 'newhire', 'forms') then return; end if;
+  if p_page is null or p_page not in ('timeoff', 'ticket', 'mytime', 'newhire', 'forms', 'writeup') then return; end if;
   if p_code is null or p_code not in ('web_refused', 'web_server', 'web_offline', 'web_left', 'web_crash', 'web_form', 'web_pin') then return; end if;
   if v_msg = '' then return; end if;
   if (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 minute') >= 40
@@ -2842,7 +2845,7 @@ declare v_cut boolean := false; v_fn text := public.fc_web_fn(); v_page text; v_
 begin
   if (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 minute') >= 40
      or (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 day') >= 600 then return; end if;
-  v_page := case when v_fn in ('web_request_leave', 'web_my_requests', 'web_add_doc') then 'timeoff' when v_fn in ('web_ticket_open', 'web_add_ticket') then 'ticket'
+  v_page := case when v_fn in ('web_request_leave', 'web_my_requests', 'web_add_doc') then 'timeoff' when v_fn in ('web_ticket_open', 'web_add_ticket') then 'ticket' when v_fn in ('web_writeup_open', 'web_add_writeup') then 'writeup'
                  when v_fn in ('web_my_week', 'web_approve_week') then 'mytime' when v_fn = 'web_save_face' then 'newhire'
                  when v_fn in ('web_forms_login', 'web_submit_form') then 'forms' end;
   if p_locked then
@@ -2929,8 +2932,166 @@ do $$ begin
 exception when others then raise notice 'Could not schedule the time off email: %', sqlerrm;
 end $$;
 
+-- ===== Version 2.68: employee write-ups (the Employee Warning Notice) =====
+-- Written by the office, or by a foreman on his phone. Only office logins can read them. Once anyone has signed, the words can't be
+-- changed: a mistake is voided with a reason and written again.
+create table if not exists public.writeups (
+  id            uuid primary key default gen_random_uuid(),
+  client_id     uuid unique,
+  employee_id   uuid references public.employees(id) on delete set null,
+  employee_name text not null,
+  emp_code      text,
+  wdate         date not null,
+  job_title     text check (char_length(job_title) <= 80),
+  department    text check (char_length(department) <= 120),
+  manager       text not null check (char_length(manager) between 2 and 80),
+  level         text not null check (level in ('verbal', 'written', 'final')),
+  offenses      text[] not null default '{}' check (offenses <@ array['tardy', 'absent', 'policy', 'work', 'safety', 'rude', 'other']),
+  other         text check (char_length(other) <= 120),
+  description   text not null check (char_length(description) between 3 and 2000),
+  plan          text check (char_length(plan) <= 2000),
+  consequences  text check (char_length(consequences) <= 1000),
+  ack_text      text,
+  emp_sig       text check (emp_sig is null or (emp_sig like 'data:image/png;base64,%' and length(emp_sig) <= 300000)),
+  emp_signed_at timestamptz,
+  refused       boolean not null default false,
+  mgr_sig       text check (mgr_sig is null or (mgr_sig like 'data:image/png;base64,%' and length(mgr_sig) <= 300000)),
+  mgr_signed_at timestamptz,
+  wit_name      text check (char_length(wit_name) <= 80),
+  wit_sig       text check (wit_sig is null or (wit_sig like 'data:image/png;base64,%' and length(wit_sig) <= 300000)),
+  wit_signed_at timestamptz,
+  source        text not null default 'office' check (source in ('office', 'foreman')),
+  status        text not null default 'draft' check (status in ('draft', 'review', 'filed', 'void')),
+  void_reason   text,
+  created_by    text,
+  created_at    timestamptz not null default now(),
+  updated_by    text,
+  updated_at    timestamptz not null default now(),
+  emailed_at    timestamptz
+);
+create index if not exists writeups_emp on public.writeups (employee_id, wdate desc);
+alter table public.writeups enable row level security;
+revoke all on public.writeups from anon, authenticated;
+grant select, insert, update, delete on public.writeups to authenticated;
+drop policy if exists fc_admin_all on public.writeups;
+create policy fc_admin_all on public.writeups for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin());
+
+create or replace function public.fc_writeup_guard() returns trigger language plpgsql set search_path = public as $$
+declare who text := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text); signed boolean;
+begin
+  if tg_op = 'DELETE' then
+    if old.emp_sig is not null or old.mgr_sig is not null or old.wit_sig is not null or old.status in ('filed', 'void') then raise exception 'This write-up is signed or filed, so it can''t be deleted. Void it instead.'; end if;
+    return old;
+  end if;
+  if tg_op = 'INSERT' then
+    if new.source = 'office' then new.created_by := who; end if;
+    new.created_at := now(); new.updated_at := now(); new.updated_by := null; new.emailed_at := null; return new;
+  end if;
+  -- deleting an employee only clears the link; the write-up stays
+  if new.employee_id is null and old.employee_id is not null and to_jsonb(new) - 'employee_id' = to_jsonb(old) - 'employee_id' then return new; end if;
+  if to_jsonb(new) - 'emailed_at' = to_jsonb(old) - 'emailed_at' then return new; end if;
+  if old.status = 'void' then raise exception 'This write-up was voided and can''t be changed.'; end if;
+  signed := old.emp_sig is not null or old.mgr_sig is not null or old.wit_sig is not null or old.status = 'filed';
+  if signed and row(new.employee_id, new.employee_name, new.emp_code, new.wdate, new.job_title, new.department, new.manager, new.level, new.offenses, new.other, new.description, new.plan, new.consequences, new.ack_text)
+     is distinct from row(old.employee_id, old.employee_name, old.emp_code, old.wdate, old.job_title, old.department, old.manager, old.level, old.offenses, old.other, old.description, old.plan, old.consequences, old.ack_text) then
+    raise exception 'This write-up is already signed, so its words can''t be changed. Void it and write a new one.';
+  end if;
+  if (old.emp_sig is not null and new.emp_sig is distinct from old.emp_sig) or (old.mgr_sig is not null and new.mgr_sig is distinct from old.mgr_sig) or (old.wit_sig is not null and new.wit_sig is distinct from old.wit_sig) then
+    raise exception 'A signature can''t be changed.';
+  end if;
+  if old.status = 'filed' and new.status not in ('filed', 'void') then raise exception 'A filed write-up can only be voided.'; end if;
+  if new.status = 'void' and coalesce(trim(new.void_reason), '') = '' then raise exception 'Say why it is being voided.'; end if;
+  new.source := old.source; new.created_by := old.created_by; new.created_at := old.created_at; new.client_id := old.client_id;
+  if new.emp_sig is not null and old.emp_sig is null then new.emp_signed_at := now(); else new.emp_signed_at := old.emp_signed_at; end if;
+  if new.mgr_sig is not null and old.mgr_sig is null then new.mgr_signed_at := now(); else new.mgr_signed_at := old.mgr_signed_at; end if;
+  if new.wit_sig is not null and old.wit_sig is null then new.wit_signed_at := now(); else new.wit_signed_at := old.wit_signed_at; end if;
+  new.updated_by := who; new.updated_at := now();
+  return new;
+end $$;
+drop trigger if exists fc_writeup_guard on public.writeups;
+create trigger fc_writeup_guard before insert or update or delete on public.writeups for each row execute function public.fc_writeup_guard();
+
+-- Foreman's phone: sign in and get the crew list (names only, never anyone's past write-ups).
+create or replace function public.web_writeup_open(p_emp_code text, p_pin text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare c record; e public.employees;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  select * into e from public.employees where id = c.emp;
+  if not coalesce(e.foreman, false) then return jsonb_build_object('error', 'Only foremen can write someone up here. Call the office.'); end if;
+  return jsonb_build_object('name', e.name,
+    'crew', coalesce((select jsonb_agg(jsonb_build_object('id', x.id, 'name', x.name, 'trade', x.trade) order by x.name) from public.employees x where x.active and not coalesce(x.pending, false) and x.id <> e.id), '[]'::jsonb),
+    'jobs', coalesce((select jsonb_agg(jsonb_build_object('code', j.code, 'name', j.name) order by j.code) from public.jobs j where j.active), '[]'::jsonb));
+end $$;
+
+create or replace function public.web_add_writeup(p_emp_code text, p_pin text, p_data jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare c record; e public.employees; x public.employees; v_level text := p_data ->> 'level'; v_off text[]; v_cid uuid; v_date date; v_ref boolean := coalesce((p_data ->> 'refused')::boolean, false);
+        v_esig text := nullif(p_data ->> 'emp_sig', ''); v_msig text := nullif(p_data ->> 'mgr_sig', ''); v_wsig text := nullif(p_data ->> 'wit_sig', ''); v_sig text;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  select * into e from public.employees where id = c.emp;
+  if not coalesce(e.foreman, false) then return jsonb_build_object('error', 'Only foremen can write someone up here. Call the office.'); end if;
+  begin v_cid := (p_data ->> 'client_id')::uuid; v_date := (p_data ->> 'wdate')::date; select * into x from public.employees where id = (p_data ->> 'employee_id')::uuid and active;
+  exception when others then return jsonb_build_object('error', 'Check the date and the employee.'); end;
+  if v_cid is not null and exists (select 1 from public.writeups where client_id = v_cid) then return jsonb_build_object('ok', true, 'name', e.name); end if;   -- the same one sent twice
+  if x.id is null then return jsonb_build_object('error', 'Choose the employee.'); end if;
+  if x.id = e.id then return jsonb_build_object('error', 'You can''t write yourself up.'); end if;
+  if v_date is null or v_date > current_date + 1 or v_date < current_date - 60 then return jsonb_build_object('error', 'Check the date.'); end if;
+  if v_level = 'final' then return jsonb_build_object('error', 'A final warning or termination has to come from the office. Call them.'); end if;
+  if v_level is null or v_level not in ('verbal', 'written') then return jsonb_build_object('error', 'Choose the type of warning.'); end if;
+  select coalesce(array_agg(distinct o), '{}') into v_off from jsonb_array_elements_text(case when jsonb_typeof(p_data -> 'offenses') = 'array' then p_data -> 'offenses' else '[]'::jsonb end) o where o in ('tardy', 'absent', 'policy', 'work', 'safety', 'rude', 'other');
+  if cardinality(v_off) = 0 then return jsonb_build_object('error', 'Choose the type of offense.'); end if;
+  if 'other' = any(v_off) and coalesce(trim(p_data ->> 'other'), '') = '' then return jsonb_build_object('error', 'Say what the other offense was.'); end if;
+  if char_length(trim(coalesce(p_data ->> 'description', ''))) < 3 then return jsonb_build_object('error', 'Describe what happened.'); end if;
+  foreach v_sig in array array[v_esig, v_msig, v_wsig] loop
+    if v_sig is not null and (v_sig not like 'data:image/png;base64,%' or length(v_sig) > 300000) then return jsonb_build_object('error', 'A signature did not come through. Sign again.'); end if;
+  end loop;
+  if v_msig is null then return jsonb_build_object('error', 'Sign as the manager.'); end if;
+  if v_ref then v_esig := null; else v_wsig := null; end if;
+  if v_ref and (v_wsig is null or coalesce(trim(p_data ->> 'wit_name'), '') = '') then return jsonb_build_object('error', 'If they won''t sign, a witness has to put their name and sign.'); end if;
+  if v_level = 'written' and v_esig is null and not v_ref then return jsonb_build_object('error', 'The employee has to sign a written warning. If they refuse, check that box and have a witness sign.'); end if;
+  if (select count(*) from public.writeups where source = 'foreman' and created_by = e.name and created_at > now() - interval '1 day') >= 15 then return jsonb_build_object('error', 'That is a lot of write-ups for one day. Call the office.'); end if;
+  insert into public.writeups (client_id, employee_id, employee_name, emp_code, wdate, job_title, department, manager, level, offenses, other, description, plan, consequences, ack_text,
+      emp_sig, emp_signed_at, refused, mgr_sig, mgr_signed_at, wit_name, wit_sig, wit_signed_at, source, status, created_by)
+    values (v_cid, x.id, x.name, x.emp_code, v_date, nullif(left(trim(coalesce(p_data ->> 'job_title', '')), 80), ''), nullif(left(trim(coalesce(p_data ->> 'department', '')), 120), ''), e.name, v_level, v_off,
+      case when 'other' = any(v_off) then left(trim(p_data ->> 'other'), 120) end, left(trim(p_data ->> 'description'), 2000), nullif(left(trim(coalesce(p_data ->> 'plan', '')), 2000), ''), nullif(left(trim(coalesce(p_data ->> 'consequences', '')), 1000), ''),
+      left(p_data ->> 'ack_text', 1000), v_esig, case when v_esig is not null then now() end, v_ref, v_msig, now(), case when v_ref then left(trim(p_data ->> 'wit_name'), 80) end, v_wsig, case when v_wsig is not null then now() end, 'foreman', 'review', e.name);
+  return jsonb_build_object('ok', true, 'name', e.name);
+end $$;
+revoke all on function public.web_writeup_open(text, text) from public;
+revoke all on function public.web_add_writeup(text, text, jsonb) from public;
+grant execute on function public.web_writeup_open(text, text) to anon, authenticated;
+grant execute on function public.web_add_writeup(text, text, jsonb) to anon, authenticated;
+
+-- Email when a foreman sends one in. It says who and what kind only; the details stay in the time clock.
+create or replace function public.fc_writeup_alert(p_force boolean default false) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare v_on boolean; v_list text := ''; n int := 0; v_ids uuid[] := '{}'; r record;
+begin
+  select writeup_mail into v_on from public.fc_alerts where id = 1;
+  if not coalesce(v_on, false) and not p_force then return 'off'; end if;
+  for r in select id, employee_name, created_by, level from public.writeups where status = 'review' and (p_force or emailed_at is null) order by created_at limit 40 loop
+    n := n + 1; v_ids := v_ids || r.id;
+    v_list := v_list || '<li><b>' || fc_html(r.employee_name) || '</b>: ' || r.level || ' warning from ' || fc_html(r.created_by) || '</li>';
+  end loop;
+  if n = 0 and not p_force then return 'nothing new'; end if;
+  if not public.fc_send('Time clock: ' || case when n = 0 then 'no write-ups waiting' when n = 1 then 'a write-up is waiting' else n || ' write-ups are waiting' end,
+      '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Write-ups from foremen</h3>' || case when n > 0 then '<ul>' || v_list || '</ul>' else '<p>Nothing is waiting.</p>' end ||
+      '<p>Read and file them on the <b>Write-ups</b> tab.</p><p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then return 'email not set up'; end if;
+  if not p_force then update public.writeups set emailed_at = now() where id = any(v_ids); end if;
+  return 'sent';
+end $$;
+revoke all on function public.fc_writeup_alert(boolean) from public, anon, authenticated;
+do $$ begin
+  perform cron.schedule('fc-writeup-alert', '*/5 * * * *', 'select public.fc_writeup_alert(false)');
+exception when others then raise notice 'Could not schedule the write-up email: %', sqlerrm;
+end $$;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 39 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 40 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -2939,7 +3100,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.67';
+const APP_VERSION = '2.68';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -4831,7 +4992,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday', smwdp: 'SMWDP' };   // employees can only ask for Sick; the office adds the others
-const SCHEMA_VERSION = 39;
+const SCHEMA_VERSION = 40;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -4984,6 +5145,134 @@ async function leaveHours(fromYmd, toYmd) {
   return out;
 }
 
+/* ===================== write-ups (the Employee Warning Notice) ===================== */
+const WU_LEVEL = { verbal: 'Verbal Warning', written: 'Written Warning', final: 'Final/Termination' };
+const WU_OFF = [['tardy', 'Tardiness/Leaving Early'], ['absent', 'Absenteeism'], ['policy', 'Violation of Company Policies'], ['work', 'Substandard Work'], ['safety', 'Violation of Safety Rules'], ['rude', 'Rudeness to Customers/Coworkers'], ['other', 'Other']];
+const WU_ACK = 'By signing this form, you confirm that you understand the information in this warning. You also confirm that you and your manager have discussed the warning and a plan for improvement. Signing this form does not necessarily indicate that you agree with this warning. Employee signature is not required on verbal warnings.';
+const WU_STATUS = { draft: ['warn', 'Not finished'], review: ['warn', 'New from foreman'], filed: ['ok', 'Filed'], void: ['', 'Voided'] };
+const WU_COLS = 'id,employee_id,employee_name,wdate,level,offenses,other,description,manager,source,status,created_by,refused,emp_signed_at,mgr_signed_at,wit_signed_at';
+async function writeupBadge() {
+  if ((await dbVersion()) < 40) return;
+  const r = await db().from('writeups').select('id', { count: 'exact', head: true }).eq('status', 'review');
+  const b = $('[data-tab=writeups]'); if (b && !r.error) b.innerHTML = 'Write-ups' + (r.count ? ` <span class="pill warn">${r.count}</span>` : '');
+}
+const wuOffText = w => WU_OFF.filter(([k]) => (w.offenses || []).includes(k)).map(([k, l]) => k === 'other' ? 'Other: ' + (w.other || '') : l).join(', ');
+const wuSigned = w => w.refused ? (w.wit_signed_at || w.wit_sig ? 'Refused, witness signed' : 'Refused, needs a witness') : w.emp_signed_at || w.emp_sig ? 'Signed' : w.level === 'verbal' ? 'Not needed' : 'Not signed';
+async function tabWriteups() {
+  A.wuShow = A.wuShow || 'open'; A.wuEmp = A.wuEmp || '';
+  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Write-ups</h2><button type="button" id="wu-new">+ New write-up</button></div>
+    <div class="row" style="margin-top:8px"><div><label>Who</label><select id="wu-emp"><option value="">Everyone</option>${[...S.data.employees].sort((a, b) => a.name.localeCompare(b.name)).map(e => `<option value="${e.id}" ${A.wuEmp === e.id ? 'selected' : ''}>${esc(e.name)}${e.active ? '' : ' (inactive)'}</option>`).join('')}</select></div>
+      <div><label>Show</label><select id="wu-show">${[['open', 'All but voided'], ['review', 'New from foremen'], ['draft', 'Not finished'], ['filed', 'Filed'], ['all', 'Everything']].map(([k, l]) => `<option value="${k}" ${A.wuShow === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
+    <p class="small muted">Only office logins can see these. Foremen send them in from <b>${esc(location.host)}/writeup</b> with their last 4 and PIN. They can only write them, not look at anyone's past ones.</p>
+    <div id="wu-out" class="tablewrap muted">Loading…</div></div>`;
+  $('#wu-new').onclick = () => writeupForm(null); $('#wu-emp').onchange = () => { A.wuEmp = $('#wu-emp').value; tabWriteups(); }; $('#wu-show').onchange = () => { A.wuShow = $('#wu-show').value; tabWriteups(); };
+  const out = $('#wu-out');
+  if ((await dbVersion()) < 40) { $('#wu-new').disabled = true; out.textContent = 'Run the database update first (the yellow bar at the top), then come back here.'; return; }
+  let q = db().from('writeups').select(WU_COLS).order('wdate', { ascending: false }).order('created_at', { ascending: false }).limit(500);
+  if (A.wuEmp) q = q.eq('employee_id', A.wuEmp); if (A.wuShow === 'open') q = q.in('status', ['draft', 'review', 'filed']); else if (A.wuShow !== 'all') q = q.eq('status', A.wuShow);
+  const r = await q; if (!$('#wu-out')) return; if (r.error) { out.textContent = errMsg(r.error); return; }
+  out.classList.remove('muted');
+  out.innerHTML = r.data.length ? `<table><tr><th>Date</th><th>Employee</th><th>Type</th><th>Offense</th><th>Written by</th><th>Employee signature</th><th></th></tr>${r.data.map(w => `<tr class="click" data-wu="${w.id}"><td style="white-space:nowrap">${esc(fmtDate(parseYmd(w.wdate)))}</td><td><b>${esc(w.employee_name)}</b></td><td>${WU_LEVEL[w.level]}</td>
+      <td class="small">${esc(wuOffText(w))}</td><td class="small">${esc(w.manager)}</td><td class="small">${wuSigned(w)}</td><td><span class="pill ${WU_STATUS[w.status][0]}">${WU_STATUS[w.status][1]}</span></td></tr>`).join('')}</table>` : '<p class="muted">No write-ups here.</p>';
+  $$('[data-wu]', out).forEach(t => t.onclick = () => openWriteup(t.dataset.wu));
+}
+async function openWriteup(id) {
+  const r = await db().from('writeups').select('*').eq('id', id).single(); if (r.error) return toast(errMsg(r.error), 'bad');
+  const w = r.data; if (w.status === 'draft' && !w.emp_sig && !w.mgr_sig && !w.wit_sig) return writeupForm(w);
+  const needEmp = !w.emp_sig && !(w.refused && w.wit_sig) && w.status !== 'void', done = w.mgr_sig && (w.level === 'verbal' || w.emp_sig || (w.refused && w.wit_sig));
+  const m = openModal(`${modalHead('Write-up · ' + w.employee_name)}<div style="margin:-4px 0 10px"><span class="pill ${WU_STATUS[w.status][0]}">${WU_STATUS[w.status][1]}</span> <span class="small muted">${w.source === 'foreman' ? 'Sent in by ' + esc(w.created_by) : 'Entered by ' + esc(String(w.created_by || '').split('@')[0])} ${esc(fmtDT(w.created_at))}</span>${w.void_reason ? `<div class="small">Voided: ${esc(w.void_reason)}</div>` : ''}</div>
+    <div id="wu-prior"></div>
+    <div style="border:1px solid #cbd5e1;border-radius:8px;padding:14px;background:#fff;overflow:auto">${writeupHTML(w)}</div>
+    <div class="err" id="wu-err"></div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end">${w.status !== 'void' ? '<button type="button" class="ghost" style="color:var(--bad)" id="wu-void">Void…</button>' : ''}<span class="grow"></span>
+      <button type="button" class="sec" id="wu-print">Print / save PDF</button>${w.status !== 'void' && !w.mgr_sig ? '<button type="button" class="sec" id="wu-mgr">Manager signs</button>' : ''}${needEmp ? '<button type="button" class="sec" id="wu-emp1">Employee signs</button>' : ''}${['draft', 'review'].includes(w.status) ? `<button type="button" class="ok" id="wu-file">File it</button>` : ''}</div>`, { wide: true });
+  const err = t => $('#wu-err', m.el).textContent = t, again = () => { m.close(); tabWriteups(); writeupBadge(); };
+  const save = async (row, msg) => { const u = await db().from('writeups').update(row).eq('id', w.id).select('id'); if (u.error) return err(errMsg(u.error)); if (!u.data || !u.data.length) return err('Not saved. Refresh and try again.'); toast(msg, 'ok'); again(); if (!row.status) openWriteup(w.id); };
+  writeupPrior(w.employee_id, w.id, w.wdate).then(t => { const d = $('#wu-prior', m.el); if (d) d.innerHTML = t; });
+  $('#wu-print', m.el).onclick = () => printWriteup(w);
+  if ($('#wu-mgr', m.el)) $('#wu-mgr', m.el).onclick = async () => { const g = await askSign(`${w.manager}, sign here`, w, false); if (g) save({ mgr_sig: g.sig }, 'Signature saved'); };
+  if ($('#wu-emp1', m.el)) $('#wu-emp1', m.el).onclick = async () => { const g = await askSign(`${w.employee_name}, read this and sign`, w, true); if (g) save(g.refused ? { refused: true, wit_name: g.name, wit_sig: g.sig } : { emp_sig: g.sig, refused: false }, 'Signature saved'); };
+  if ($('#wu-file', m.el)) $('#wu-file', m.el).onclick = async () => {
+    if (!done && !(await confirmBox('File without a signature?', `${!w.mgr_sig ? 'The manager has not signed. ' : ''}${w.level !== 'verbal' && !w.emp_sig && !w.wit_sig ? 'The employee has not signed. ' : ''}You can still add signatures after it is filed, but the words can't be changed.`, 'File it'))) return;
+    save({ status: 'filed' }, 'Filed');
+  };
+  if ($('#wu-void', m.el)) $('#wu-void', m.el).onclick = async () => { const n = await askNote('Void this write-up', 'Why? It stays on record, marked as voided.'); if (n === null) return; if (!n) return err('Say why it is being voided.'); save({ status: 'void', void_reason: n }, 'Voided'); };
+}
+// Earlier write-ups, and the usual next step from the handbook (verbal, then written, then termination).
+async function writeupPrior(empId, exceptId, before) {
+  if (!empId) return '';
+  const r = await db().from('writeups').select(WU_COLS).eq('employee_id', empId).in('status', ['review', 'filed']).order('wdate', { ascending: false }).limit(20); if (r.error) return '';
+  const p = r.data.filter(w => w.id !== exceptId && (!before || w.wdate <= before)); if (!p.length) return '<p class="small muted" style="margin:0 0 10px">No earlier write-ups on file here.</p>';
+  return `<div style="border-left:4px solid var(--warn);padding:6px 12px;margin:0 0 12px"><b>${p.length} earlier write-up${p.length > 1 ? 's' : ''}</b>${p.slice(0, 5).map(w => `<div class="small">${esc(new Date(parseYmd(w.wdate)).toLocaleDateString())} · ${WU_LEVEL[w.level]} · ${esc(wuOffText(w))}</div>`).join('')}${p.length > 5 ? `<div class="small">and ${p.length - 5} more</div>` : ''}</div>`;
+}
+async function writeupForm(w) {
+  const d = w || { wdate: ymd(new Date()), level: 'verbal', offenses: [] }, emps = [...S.data.employees].filter(e => e.active || e.id === d.employee_id).sort((a, b) => a.name.localeCompare(b.name));
+  const m = openModal(`${modalHead(w ? 'Finish write-up' : 'New write-up')}
+    <div class="row"><div class="grow"><label for="wf-emp">Employee</label><select id="wf-emp"><option value="">Choose…</option>${emps.map(e => `<option value="${e.id}" ${e.id === (d.employee_id || A.wuEmp) ? 'selected' : ''}>${esc(e.name)}</option>`).join('')}</select></div><div><label for="wf-date">Date</label><input type="date" id="wf-date" value="${esc(d.wdate)}"></div></div>
+    <div id="wf-prior" style="margin-top:10px"></div>
+    <div class="row"><div class="grow"><label for="wf-title">Job title</label><input id="wf-title" maxlength="80" value="${esc(d.job_title || '')}"></div><div class="grow"><label for="wf-dept">Department or job</label><input id="wf-dept" maxlength="120" list="wf-jobs" value="${esc(d.department || '')}"><datalist id="wf-jobs">${S.data.jobs.filter(j => j.active).map(j => `<option value="${esc(jobLabel(j.id))}">`).join('')}</datalist></div><div class="grow"><label for="wf-mgr">Manager</label><input id="wf-mgr" maxlength="80" value="${esc(d.manager || LS.get('fc.wuMgr', ''))}"></div></div>
+    <label>Type of warning</label>${Object.entries(WU_LEVEL).map(([k, l]) => `<label class="chk"><input type="radio" name="wf-l" value="${k}" ${d.level === k ? 'checked' : ''}> ${l}</label>`).join('')}
+    <label>Type of offense</label>${WU_OFF.map(([k, l]) => `<label class="chk"><input type="checkbox" data-off="${k}" ${(d.offenses || []).includes(k) ? 'checked' : ''}> ${l}</label>`).join('')}<input id="wf-other" maxlength="120" placeholder="What was it? e.g. No call, no show" value="${esc(d.other || '')}">
+    <label for="wf-desc">Description of infraction</label><textarea id="wf-desc" maxlength="2000" style="width:100%;min-height:90px">${esc(d.description || '')}</textarea>
+    <label for="wf-plan">Plan for improvement</label><textarea id="wf-plan" maxlength="2000" style="width:100%;min-height:60px">${esc(d.plan || '')}</textarea>
+    <label for="wf-cons">Consequences of further infractions</label><textarea id="wf-cons" maxlength="1000" style="width:100%;min-height:50px">${esc(d.consequences || '')}</textarea>
+    <div class="err" id="wf-err"></div>
+    <div class="row" style="margin-top:14px">${w ? '<button type="button" class="ghost" style="color:var(--bad)" id="wf-del">Delete</button>' : ''}<span class="grow"></span><button type="button" class="sec" data-close>Cancel</button><button type="button" class="sec" id="wf-save">Save for later</button><button type="button" id="wf-go">Save and sign</button></div>`, { wide: true, sticky: true });
+  const v = id => $('#' + id, m.el).value.trim(), err = t => $('#wf-err', m.el).textContent = t, lvl = () => $('[name=wf-l]:checked', m.el).value;
+  let autoC = !d.consequences, autoT = !d.job_title;
+  const cons = () => { if (autoC) $('#wf-cons', m.el).value = { verbal: 'Written warning, then termination', written: 'Termination of employment', final: '' }[lvl()]; };
+  const pick = () => { const e = empById(v('wf-emp')); if (autoT) $('#wf-title', m.el).value = (e && e.trade) || ''; $('#wf-prior', m.el).innerHTML = ''; if (e) writeupPrior(e.id, d.id).then(t => { if (v('wf-emp') === e.id) $('#wf-prior', m.el).innerHTML = t; }); };
+  $('#wf-emp', m.el).onchange = pick; $('#wf-title', m.el).oninput = () => { autoT = false; }; $('#wf-cons', m.el).oninput = () => { autoC = false; }; $$('[name=wf-l]', m.el).forEach(x => x.onchange = cons); $('#wf-other', m.el).oninput = () => { if (v('wf-other')) $('[data-off=other]', m.el).checked = true; }; pick(); cons();
+  const save = async sign => {
+    const e = empById(v('wf-emp')), off = $$('[data-off]:checked', m.el).map(x => x.dataset.off);
+    if (!e) return err('Choose the employee.'); if (!v('wf-date')) return err('Pick the date.'); if (v('wf-mgr').length < 2) return err('Type the manager\'s name.'); if (!off.length) return err('Choose the type of offense.');
+    if (off.includes('other') && !v('wf-other')) return err('Say what the other offense was.'); if (v('wf-desc').length < 3) return err('Describe what happened.');
+    const row = { employee_id: e.id, employee_name: e.name, emp_code: e.emp_code || null, wdate: v('wf-date'), job_title: v('wf-title') || null, department: v('wf-dept') || null, manager: v('wf-mgr'), level: lvl(), offenses: off, other: off.includes('other') ? v('wf-other') : null, description: v('wf-desc'), plan: v('wf-plan') || null, consequences: v('wf-cons') || null, ack_text: WU_ACK };
+    LS.set('fc.wuMgr', row.manager); $('#wf-go', m.el).disabled = $('#wf-save', m.el).disabled = true;
+    const r = w ? await db().from('writeups').update(row).eq('id', w.id).select('id').single() : await db().from('writeups').insert(row).select('id').single();
+    if (r.error) { $('#wf-go', m.el).disabled = $('#wf-save', m.el).disabled = false; return err(errMsg(r.error)); }
+    m.close(); tabWriteups(); if (!sign) return toast('Saved. Finish it any time from the Write-ups tab.', 'ok');
+    const g = await askSign(`${row.manager}, sign here`, { ...row }, false); if (g) { const u = await db().from('writeups').update({ mgr_sig: g.sig }).eq('id', r.data.id); if (u.error) return toast(errMsg(u.error), 'bad'); tabWriteups(); openWriteup(r.data.id); }
+  };
+  $('#wf-save', m.el).onclick = () => save(false); $('#wf-go', m.el).onclick = () => save(true);
+  if ($('#wf-del', m.el)) $('#wf-del', m.el).onclick = async () => { if (!(await confirmBox('Delete write-up', `Delete this unfinished write-up for ${w.employee_name}?`, 'Delete', true))) return; const r = await db().from('writeups').delete().eq('id', w.id); if (r.error) return err(errMsg(r.error)); m.close(); toast('Deleted', 'ok'); tabWriteups(); };
+}
+// Shows the notice and takes a signature. For the employee it also handles "refuses to sign" with a witness.
+function askSign(title, w, emp) {
+  return new Promise(res => {
+    let out = null;
+    const m = openModal(`${modalHead(title)}${emp ? `<div style="border:1px solid #cbd5e1;border-radius:8px;padding:12px;max-height:40vh;overflow:auto;background:#fff">${writeupHTML(w)}</div>` : ''}
+      ${emp ? '<label class="chk" style="margin-top:10px"><input type="checkbox" id="sg-ref"> They understand the warning but refuse to sign. A witness signs instead.</label><div id="sg-w" hidden><label for="sg-name">Witness name</label><input id="sg-name" maxlength="80"></div>' : ''}
+      <label id="sg-l">Sign with a finger or the mouse</label><canvas id="sg-c" style="width:100%;height:150px;border:2px dashed #94a3b8;border-radius:12px;background:#fff;touch-action:none;display:block"></canvas>
+      <div class="err" id="sg-err"></div><div class="row" style="margin-top:12px"><button type="button" class="ghost" id="sg-clear">Clear</button><span class="grow"></span><button type="button" class="sec" data-close>Not now</button><button type="button" id="sg-ok">Save signature</button></div>`, { wide: true, sticky: true, onClose: () => res(out) });
+    const pad = sigPad($('#sg-c', m.el)), ref = $('#sg-ref', m.el); $('#sg-clear', m.el).onclick = () => pad.clear();
+    if (ref) ref.onchange = () => { $('#sg-w', m.el).hidden = !ref.checked; $('#sg-l', m.el).textContent = ref.checked ? 'Witness signs here' : 'Sign with a finger or the mouse'; pad.clear(); };
+    $('#sg-ok', m.el).onclick = () => { const refused = !!(ref && ref.checked), name = refused ? $('#sg-name', m.el).value.trim() : null; if (refused && name.length < 2) return $('#sg-err', m.el).textContent = 'Type the witness\'s name.'; if (!pad.signed()) return $('#sg-err', m.el).textContent = 'Sign in the box first.'; out = { sig: pad.png(), refused, name }; m.close(); };
+  });
+}
+// Laid out like the company's paper Employee Warning Notice.
+function writeupHTML(w) {
+  const bar = t => `<div style="background:#3d3d3d;color:#fff;font-weight:700;text-align:center;padding:3px;margin:10px 0 8px;-webkit-print-color-adjust:exact;print-color-adjust:exact">${t}</div>`;
+  const box = (on, l) => `<div style="padding:3px 0"><span style="display:inline-block;width:14px;height:14px;border:1.5px solid #333;margin-right:8px;text-align:center;line-height:12px;font-weight:700;vertical-align:middle">${on ? 'X' : ''}</span>${l}</div>`;
+  const f = (l, v) => `<div style="padding:2px 0"><b>${l}:</b> <span style="border-bottom:1px solid #333;display:inline-block;min-width:130px">${esc(v || '') || '&nbsp;'}</span></div>`;
+  const text = (l, v) => `<div style="margin:0 0 12px"><b>${l}:</b><div style="white-space:pre-wrap;overflow-wrap:anywhere;border-bottom:1px solid #999;min-height:38px;padding:3px 2px">${esc(v || '')}</div></div>`;
+  const sig = (l, img, at, extra) => `<div style="display:flex;gap:20px;align-items:flex-end;margin-top:8px"><div style="flex:3;border-bottom:1px solid #000;min-height:44px">${img ? `<img src="${esc(img)}" alt="Signature" style="max-height:44px;max-width:260px;display:block">` : extra || ''}</div><div style="flex:1;border-bottom:1px solid #000">${at ? esc(new Date(at).toLocaleDateString()) : '&nbsp;'}</div></div><div style="display:flex;gap:20px"><div style="flex:3">${l}</div><div style="flex:1">Date</div></div>`;
+  const g = 'display:grid;grid-template-columns:repeat(3,1fr);gap:0 12px', has = k => (w.offenses || []).includes(k), L = Object.fromEntries(WU_OFF);
+  return `<div style="font:13px/1.4 Arial,Helvetica,sans-serif;color:#222;min-width:560px">
+    <div style="display:flex;justify-content:space-between;align-items:flex-end"><div><img src="wm-logo.png" alt="Waters Mechanical" style="height:58px;display:block;margin-bottom:6px"><b style="font-size:16px">Employee Warning Notice</b></div><div style="text-align:right;color:#666;font-weight:700">802 Walter L Dasher Rd<br>Glennville, GA 30427<br>Phone: (912) 654-2829<br>Fax: (912) 549-3200</div></div>
+    ${w.status === 'void' ? '<p style="color:#b91c1c;font-weight:700;font-size:18px;margin:6px 0">VOID</p>' : ''}
+    ${bar('Employee Information')}<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 20px">${f('Employee Name', w.employee_name)}${f('Date', new Date(parseYmd(w.wdate)).toLocaleDateString())}${f('Employee ID', w.emp_code)}${f('Job Title', w.job_title)}${f('Manager', w.manager)}${f('Department', w.department)}</div>
+    ${bar('Type of Warning')}<div style="${g}">${Object.entries(WU_LEVEL).map(([k, l]) => box(w.level === k, l)).join('')}</div>
+    ${bar('Type of Offenses')}<div style="${g}">${['tardy', 'absent', 'policy', 'work', 'safety', 'rude'].map(k => box(has(k), L[k])).join('')}</div>${box(has('other'), `Other: <span style="border-bottom:1px solid #333;display:inline-block;min-width:300px">${esc(w.other || '') || '&nbsp;'}</span>`)}
+    ${bar('Details')}${text('Description of Infraction', w.description)}${text('Plan for Improvement', w.plan)}${text('Consequences of Further Infractions', w.consequences)}
+    ${bar('Acknowledgment of Receipt of Warnings')}<p style="margin:0">${esc(w.ack_text || WU_ACK)}</p>
+    ${sig('Employee Signature', w.emp_sig, w.emp_signed_at, w.refused ? '<i>Refused to sign</i>' : '')}${sig('Manager Signature', w.mgr_sig, w.mgr_signed_at)}${sig('Witness Signature (if employee understands warning but refuses to sign)' + (w.wit_name ? ': ' + esc(w.wit_name) : ''), w.wit_sig, w.wit_signed_at)}</div>`;
+}
+function printWriteup(w) {
+  const p = window.open('', '_blank'); if (!p) return toast('Allow pop-ups to print', 'bad');
+  p.document.write(`<!DOCTYPE html><html><head><base href="${esc(location.origin)}/"><title>Write-up ${esc(w.employee_name)} ${esc(w.wdate)}</title><style>@page{margin:.5in}body{margin:0}</style></head><body>${writeupHTML(w)}<script>onload=()=>setTimeout(()=>print(),300)<\/script></body></html>`); p.document.close();
+}
+
 /* ===================== self-updating + database check ===================== */
 async function latestVersion() {   // also replaces the browser's saved copy, so the reload really gets the new one
   const t = await (await fetch(location.pathname + '?v=' + Date.now(), { cache: 'no-store' })).text(), m = t.match(/APP_VERSION = '([^']+)'/); return m ? m[1] : null;
@@ -5132,7 +5421,7 @@ async function weekReviewNeed(emp) {
 const soon = (p, ms) => Promise.race([p, new Promise(r => setTimeout(() => r({ ask: false, must: false }), ms))]);   // a slow connection doesn't hold anyone up either
 
 /* ===================== admin ===================== */
-const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['review', 'Review'], ['trucks', 'Trucks'], ['issues', 'Problems'], ['perdiem', 'Per diem'], ['jobhrs', 'Job hours'], ['attend', 'Attendance'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['access', 'Access'], ['settings', 'Settings']];
+const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['review', 'Review'], ['trucks', 'Trucks'], ['issues', 'Problems'], ['perdiem', 'Per diem'], ['jobhrs', 'Job hours'], ['attend', 'Attendance'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['writeups', 'Write-ups'], ['access', 'Access'], ['settings', 'Settings']];
 const A = { tab: 'time', idleT: null };
 function db() { return S.admin.db; }
 
@@ -5149,8 +5438,8 @@ function renderAdmin(tab) {
   if (temp) $('#ad-back').onclick = backToClock;
   else { $('#ad-out').onclick = signOutDevice; $('#ad-kiosk').onclick = chooseKioskSite; }
   armIdle();
-  refreshLeaveBadge(); reviewBadge(); issueBadge(); checkSchema(); tryReload();
-  ({ time: tabTime, now: tabNow, review: tabReview, trucks: tabTrucks, issues: tabIssues, attend: tabAttendance, perdiem: tabPerDiem, jobhrs: tabJobHours, leave: tabLeave, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
+  refreshLeaveBadge(); writeupBadge(); reviewBadge(); issueBadge(); checkSchema(); tryReload();
+  ({ time: tabTime, now: tabNow, review: tabReview, trucks: tabTrucks, issues: tabIssues, attend: tabAttendance, perdiem: tabPerDiem, jobhrs: tabJobHours, leave: tabLeave, writeups: tabWriteups, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
 }
 function armIdle() {
   clearTimeout(A.idleT);
@@ -5488,7 +5777,7 @@ function issueBadge(fresh) {
   };
   run().catch(() => { });
 }
-const WEB_PAGE = { timeoff: 'Sick leave', ticket: 'Delivery ticket', mytime: 'Approve my hours', newhire: 'New hire sign-up', forms: 'Onboarding / update my info' };
+const WEB_PAGE = { timeoff: 'Sick leave', ticket: 'Delivery ticket', writeup: 'Write-up', mytime: 'Approve my hours', newhire: 'New hire sign-up', forms: 'Onboarding / update my info' };
 const WEB_FORM = { w4: 'W-4', g4: 'G-4', i9: 'I-9', documents: 'ID documents', direct_deposit: 'Direct deposit', info_change: 'Address and contact', handbook: 'Handbook' };
 async function tabIssues() {
   if (!A.isFrom) { A.isFrom = ymd(addDays(new Date(), -1)); A.isTo = ymd(new Date()); A.isSite = ''; A.isEmp = ''; }
@@ -6404,7 +6693,7 @@ function empForm(e) {
     <label class="chk"><input type="checkbox" id="ef-fx" ${e && e.face_exempt ? 'checked' : ''}> May clock in with PIN instead of face (exception, e.g. a medical or religious accommodation)</label>
     <label class="chk"><input type="checkbox" id="ef-ci" ${!e || e.clocks_in !== false ? 'checked' : ''}> Uses the time clock</label>
     <label class="chk"><input type="checkbox" id="ef-any" ${e && e.any_location ? 'checked' : ''}> May clock in by phone from anywhere (not just at the job site)</label>
-    <label class="chk"><input type="checkbox" id="ef-fm" ${e && e.foreman ? 'checked' : ''}> Foreman (may send delivery tickets from the field)</label>
+    <label class="chk"><input type="checkbox" id="ef-fm" ${e && e.foreman ? 'checked' : ''}> Foreman (may send delivery tickets and write-ups from the field)</label>
     ${S.dbv >= 26 && (VZ.vehicles || []).length ? `<label>Truck (from Verizon Connect, for the Trucks check)</label><select id="ef-vz"><option value="">— No truck —</option>${VZ.vehicles.concat(e && e.vz_vehicle && !VZ.vehicles.some(v => v.number === e.vz_vehicle) ? [{ number: e.vz_vehicle, name: e.vz_vehicle + ' (no longer in Verizon)' }] : []).map(v => `<option value="${esc(v.number)}" ${e && e.vz_vehicle === v.number ? 'selected' : ''}>${esc(v.name || v.number)}${v.reg ? ' · ' + esc(v.reg) : ''}</option>`).join('')}</select>` : ''}
     <div class="muted small">Untick for owners or salaried staff. They won't show on timesheets unless they have time off, and they can still request time off.</div>
     <div class="err" id="ef-err"></div>
@@ -6659,6 +6948,7 @@ async function alertsCard() {
       : `<p class="small muted">Overtime alert emails: run the database update first (the yellow bar at the top).</p>`}
     ${a.problems !== undefined ? `<label class="chk"><input type="checkbox" id="al-p" ${a.problems ? 'checked' : ''}> Problems: email within 10 minutes when someone can't clock in, or gets an error on an employee page, with the reason</label>` : ''}
     ${a.leave !== undefined ? `<label class="chk"><input type="checkbox" id="al-l" ${a.leave ? 'checked' : ''}> Sick time: email within 5 minutes when someone sends a request</label>` : ''}
+    ${a.writeup !== undefined ? `<label class="chk"><input type="checkbox" id="al-w" ${a.writeup ? 'checked' : ''}> Write-ups: email within 5 minutes when a foreman sends one in</label>` : ''}
     <label>From address (optional)</label><input id="al-f" value="${esc(a.from_addr || '')}" placeholder="Waters Mechanical Time Clock <onboarding@resend.dev>">
     <p class="small muted" style="margin-top:4px">Leave this empty until you verify watersmechanical.net in Resend. Until then Resend only delivers to the email you signed up to Resend with.</p>
     <div class="row" style="margin-top:8px"><button type="button" id="al-save">Save email settings</button></div>
@@ -6671,6 +6961,7 @@ async function alertsCard() {
   const err = t => $('#al-err').textContent = t || '';
   $('#al-save').onclick = async () => { err(); const args = { p_email: $('#al-e').value, p_morning: $('#al-m').checked, p_backup: $('#al-b').checked, p_from: $('#al-f').value };
     if (v22) { const near = Number($('#al-on').value), over = Number($('#al-oo').value); if (!(near > 0) || !(over >= 0)) return err('Check the overtime hours.'); Object.assign(args, { p_overtime: $('#al-o').checked, p_ot_near: near, p_ot_over: over }); }
+    if ($('#al-w')) { const y = await db().rpc('set_alert_flag', { p_name: 'writeup', p_on: $('#al-w').checked }); if (y.error) return err(errMsg(y.error)); }
     if ($('#al-l')) { const y = await db().rpc('set_alert_flag', { p_name: 'leave', p_on: $('#al-l').checked }); if (y.error) return err(errMsg(y.error)); }
     if ($('#al-p')) { const y = await db().rpc('set_alert_flag', { p_name: 'problems', p_on: $('#al-p').checked }); if (y.error) return err(errMsg(y.error)); }
     const x = await db().rpc('set_alerts', args); if (x.error) return err(errMsg(x.error)); toast('Email settings saved', 'ok'); };
