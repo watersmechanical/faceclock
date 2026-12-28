@@ -1562,6 +1562,8 @@ create table if not exists public.clock_issues (
   emailed_at  timestamptz
 );
 create index if not exists clock_issues_at on public.clock_issues (at desc);
+alter table public.clock_issues add column if not exists reviewed_at timestamptz;   -- the office has looked at it (version 2.75)
+alter table public.clock_issues add column if not exists reviewed_by text;
 alter table public.clock_issues enable row level security;
 revoke all on public.clock_issues from anon, authenticated;
 grant select, insert, delete on public.clock_issues to authenticated;
@@ -1575,7 +1577,7 @@ drop policy if exists fc_issue_delete on public.clock_issues;
 create policy fc_issue_delete on public.clock_issues for delete to authenticated using (public.fc_is_admin());
 create or replace function public.fc_issue_stamp() returns trigger language plpgsql as $$
 begin
-  new.created_by := auth.uid(); new.emailed_at := null;
+  new.created_by := auth.uid(); new.emailed_at := null; new.reviewed_at := null; new.reviewed_by := null;
   if new.at is null or new.at > now() + interval '5 minutes' or new.at < now() - interval '7 days' then new.at := now(); end if;
   return new;
 end $$;
@@ -3070,8 +3072,20 @@ end $$;
 revoke all on function public.emp_forms_list(uuid) from public, anon;
 grant execute on function public.emp_forms_list(uuid) to authenticated;
 
+-- ===== Version 2.75: mark problems as reviewed =====
+create or replace function public.review_issues(p_ids uuid[], p_done boolean) returns int
+language plpgsql security definer set search_path = public as $$
+declare n int;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  update public.clock_issues set reviewed_at = case when p_done then now() end, reviewed_by = case when p_done then coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text) end where id = any(p_ids);
+  get diagnostics n = row_count; return n;
+end $$;
+revoke all on function public.review_issues(uuid[], boolean) from public, anon;
+grant execute on function public.review_issues(uuid[], boolean) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 42 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 43 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

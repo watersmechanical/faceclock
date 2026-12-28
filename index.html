@@ -1670,6 +1670,8 @@ create table if not exists public.clock_issues (
   emailed_at  timestamptz
 );
 create index if not exists clock_issues_at on public.clock_issues (at desc);
+alter table public.clock_issues add column if not exists reviewed_at timestamptz;   -- the office has looked at it (version 2.75)
+alter table public.clock_issues add column if not exists reviewed_by text;
 alter table public.clock_issues enable row level security;
 revoke all on public.clock_issues from anon, authenticated;
 grant select, insert, delete on public.clock_issues to authenticated;
@@ -1683,7 +1685,7 @@ drop policy if exists fc_issue_delete on public.clock_issues;
 create policy fc_issue_delete on public.clock_issues for delete to authenticated using (public.fc_is_admin());
 create or replace function public.fc_issue_stamp() returns trigger language plpgsql as $$
 begin
-  new.created_by := auth.uid(); new.emailed_at := null;
+  new.created_by := auth.uid(); new.emailed_at := null; new.reviewed_at := null; new.reviewed_by := null;
   if new.at is null or new.at > now() + interval '5 minutes' or new.at < now() - interval '7 days' then new.at := now(); end if;
   return new;
 end $$;
@@ -3178,8 +3180,20 @@ end $$;
 revoke all on function public.emp_forms_list(uuid) from public, anon;
 grant execute on function public.emp_forms_list(uuid) to authenticated;
 
+-- ===== Version 2.75: mark problems as reviewed =====
+create or replace function public.review_issues(p_ids uuid[], p_done boolean) returns int
+language plpgsql security definer set search_path = public as $$
+declare n int;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  update public.clock_issues set reviewed_at = case when p_done then now() end, reviewed_by = case when p_done then coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text) end where id = any(p_ids);
+  get diagnostics n = row_count; return n;
+end $$;
+revoke all on function public.review_issues(uuid[], boolean) from public, anon;
+grant execute on function public.review_issues(uuid[], boolean) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 42 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 43 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -3188,7 +3202,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.74';
+const APP_VERSION = '2.75';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5080,7 +5094,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday', smwdp: 'SMWDP' };   // employees can only ask for Sick; the office adds the others
-const SCHEMA_VERSION = 42;
+const SCHEMA_VERSION = 43;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -5872,7 +5886,8 @@ function issueBadge(fresh) {
   const run = async () => {
     if ((await dbVersion()) < 23) return;
     if (fresh || !A.isBadge || Date.now() - A.isBadge.at > 120000) {
-      const r = await db().from('clock_issues').select('id', { count: 'exact', head: true }).gte('at', startOfDay(new Date()).toISOString());
+      const q = db().from('clock_issues').select('id', { count: 'exact', head: true }).gte('at', S.dbv >= 43 ? addDays(startOfDay(new Date()), -6).toISOString() : startOfDay(new Date()).toISOString());
+      const r = await (S.dbv >= 43 ? q.is('reviewed_at', null) : q);
       if (r.error) return; A.isBadge = { n: r.count || 0, at: Date.now() };
     }
     problemsBadge();
@@ -5887,24 +5902,27 @@ function tabProblems() {
   $('#pb-rv').onclick = () => $('#rv-box').scrollIntoView({ behavior: 'smooth' });
   problemsBadge(); tabIssues(); tabReview();
 }
-function problemsBadge() {   // problems today plus punches to review, in one number
+function problemsBadge() {   // problems and punches from the last 7 days that nobody has reviewed yet, in one number
   const n = ((A.isBadge && A.isBadge.n) || 0), r = ((A.revBadge && A.revBadge.n) || 0), b = $('[data-tab=issues]'), g = $('#pb-rv');
-  if (b) b.innerHTML = 'Problems' + (n + r ? ` <span class="pill warn" title="${n} today, ${r} to review">${n + r}</span>` : '');
+  if (b) b.innerHTML = 'Problems' + (n + r ? ` <span class="pill warn" title="${n} problem${n === 1 ? '' : 's'} and ${r} punch${r === 1 ? '' : 'es'} not reviewed">${n + r}</span>` : '');
   if (g) g.innerHTML = 'Go to punches to review' + (r ? ` <span class="pill warn">${r}</span>` : '');
 }
 async function tabIssues() {
-  if (!A.isFrom) { A.isFrom = ymd(addDays(new Date(), -1)); A.isTo = ymd(new Date()); A.isSite = ''; A.isEmp = ''; }
+  await dbVersion(); if (A.tab !== 'issues') return;   // the Reviewed buttons need to know the database is up to date
+  if (!A.isFrom) { A.isFrom = ymd(addDays(new Date(), -6)); A.isTo = ymd(new Date()); A.isSite = ''; A.isEmp = ''; }
   const box = $('#is-box') || $('#page');
   box.innerHTML = `<div class="card"><h2 style="margin:0 0 8px">Problems</h2><div class="row">
       <div><label>From</label><input type="date" id="is-from" value="${A.isFrom}"></div>
       <div><label>To</label><input type="date" id="is-to" value="${A.isTo}"></div>
       <div><label>Where</label><select id="is-site"><option value="">Everywhere</option>${S.data.sites.map(x => `<option value="${x.id}" ${A.isSite === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}<option value="phone" ${A.isSite === 'phone' ? 'selected' : ''}>Phone clock</option><option value="web" ${A.isSite === 'web' ? 'selected' : ''}>All employee pages</option>${Object.entries(WEB_PAGE).map(([k, l]) => `<option value="web:${k}" ${A.isSite === 'web:' + k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div><label>Who</label><select id="is-emp"><option value="">Everyone</option>${[...S.data.employees].sort((a, b) => a.name.localeCompare(b.name)).map(e => `<option value="${e.id}" ${A.isEmp === e.id ? 'selected' : ''}>${esc(e.name)}</option>`).join('')}</select></div>
-      <span class="grow"></span><div style="align-self:flex-end"><button type="button" class="sec" id="is-ref">Refresh</button></div>
+      ${S.dbv >= 43 ? `<label class="chk" style="align-self:flex-end"><input type="checkbox" id="is-done" ${A.isDone ? 'checked' : ''}> Include already reviewed</label>` : ''}
+      <span class="grow"></span><div style="align-self:flex-end" class="row"><button type="button" class="sec" id="is-ref">Refresh</button>${S.dbv >= 43 ? '<button type="button" class="sec" id="is-all">Mark all shown as reviewed</button>' : ''}</div>
     </div><p class="muted small" style="margin:6px 0 0">Each time someone can't clock in or out, or gets an error on sick leave, delivery tickets, approving hours, onboarding or updating their info, it is written down here with the reason. Kept for 45 days.</p></div>
     <div class="card" style="margin-top:14px"><div id="is-out" class="tablewrap muted">Loading…</div></div>`;
   const reload = () => { A.isFrom = $('#is-from').value; A.isTo = $('#is-to').value; A.isSite = $('#is-site').value; A.isEmp = $('#is-emp').value; tabIssues(); };
-  ['#is-from', '#is-to', '#is-site', '#is-emp'].forEach(id => $(id).onchange = reload); $('#is-ref').onclick = reload;
+  ['#is-from', '#is-to', '#is-site', '#is-emp'].forEach(id => $(id).onchange = reload); $('#is-ref').onclick = () => { issueBadge(true); reload(); };
+  if ($('#is-done')) $('#is-done').onchange = () => { A.isDone = $('#is-done').checked; tabIssues(); };
   const out = $('#is-out');
   if ((await dbVersion()) < 23) { out.textContent = 'Run the database update first (the yellow bar at the top). The iPads and phones start writing down problems after that.'; return; }
   const r = await db().from('clock_issues').select('*').gte('at', parseYmd(A.isFrom).toISOString()).lt('at', addDays(parseYmd(A.isTo), 1).toISOString()).order('at', { ascending: false }).limit(1000);
@@ -5912,24 +5930,37 @@ async function tabIssues() {
   if (r.error) { out.textContent = errMsg(r.error); return; }
   const who = i => i.employee_id ? ((empById(i.employee_id) || {}).name || '?') : (i.detail && i.detail.closest ? (i.detail.maybe ? 'Maybe ' : i.detail.guess ? 'Probably ' : i.device === 'web' ? '' : 'Maybe ') + i.detail.closest : i.detail && i.detail.typed ? i.detail.typed + ' (name they typed)' : 'Unknown person');
   const place = i => i.device === 'web' ? (WEB_PAGE[(i.detail || {}).page] || 'Website') + ((i.detail || {}).form ? ': ' + (WEB_FORM[i.detail.form] || i.detail.form) : '') : i.device === 'phone' ? 'Phone' : i.site_id ? siteName(i.site_id) : 'iPad';
-  let rows = r.data.filter(i => (!A.isSite || (A.isSite === 'phone' || A.isSite === 'web' ? i.device === A.isSite : A.isSite.startsWith('web:') ? i.device === 'web' && (i.detail || {}).page === A.isSite.slice(4) : i.site_id === A.isSite))
+  const canRv = S.dbv >= 43;
+  let rows = r.data.filter(i => (!canRv || A.isDone || !i.reviewed_at) && (!A.isSite || (A.isSite === 'phone' || A.isSite === 'web' ? i.device === A.isSite : A.isSite.startsWith('web:') ? i.device === 'web' && (i.detail || {}).page === A.isSite.slice(4) : i.site_id === A.isSite))
     && (!A.isEmp || i.employee_id === A.isEmp || (i.detail && (i.detail.closest_id === A.isEmp || (i.detail.ids || []).includes(A.isEmp)))));
   // fold repeats of the same problem for the same person within 10 minutes into one line
   const folded = [];
   for (const i of rows) {
     const p = folded[folded.length - 1];
-    if (p && p.code === i.code && who(p) === who(i) && place(p) === place(i) && (i.device !== 'web' || p.message === i.message) && new Date(p.first).getTime() - new Date(i.at).getTime() < 600000) { p.n++; p.first = i.at; }
-    else folded.push({ ...i, n: 1, first: i.at });
+    if (p && p.code === i.code && !p.reviewed_at === !i.reviewed_at && who(p) === who(i) && place(p) === place(i) && (i.device !== 'web' || p.message === i.message) && new Date(p.first).getTime() - new Date(i.at).getTime() < 600000) { p.n++; p.first = i.at; p.ids.push(i.id); }
+    else folded.push({ ...i, n: 1, first: i.at, ids: [i.id] });
   }
   out.classList.remove('muted');
-  out.innerHTML = folded.length ? `<p style="margin:0 0 8px"><b>${rows.length}</b> problem${rows.length === 1 ? '' : 's'}</p>
-    <table><tr><th>When</th><th>Where</th><th>Who</th><th>What happened</th><th>What to do</th></tr>${folded.map(i => `<tr>
+  out.innerHTML = folded.length ? `<p style="margin:0 0 8px">${canRv ? (x => `<b>${x}</b> to review${rows.length > x ? `, ${rows.length - x} already reviewed` : ''}`)(rows.filter(i => !i.reviewed_at).length) : `<b>${rows.length}</b> problem${rows.length === 1 ? '' : 's'}`}</p>
+    <table><tr><th>When</th><th>Where</th><th>Who</th><th>What happened</th><th>What to do</th>${canRv ? '<th></th>' : ''}</tr>${folded.map((i, k) => `<tr ${i.reviewed_at ? 'style="opacity:.6"' : ''}>
       <td style="white-space:nowrap">${fmtDT(i.at)}${i.n > 1 ? `<div class="small muted">${i.n} times since ${fmtTime(i.first)}</div>` : ''}</td>
       <td>${esc(place(i))}</td>
       <td><b>${esc(who(i))}</b></td>
       <td>${esc(i.message)}${i.detail && (i.detail.server || i.detail.status) ? `<div class="small muted">${esc([i.detail.status && 'Error ' + i.detail.status, i.detail.server].filter(Boolean).join(': '))}</div>` : ''}${i.detail && i.detail.light != null ? `<div class="small muted">Light ${i.detail.light} of 255${i.detail.light < 60 ? ' (dark)' : ''}${i.detail.guide && i.detail.guide !== 'ok' ? ' · ' + esc(GUIDE_MSG[i.detail.guide] || i.detail.guide) : ''}</div>` : ''}</td>
-      <td class="small">${esc(ISSUE_HELP[i.code] || '')}</td></tr>`).join('')}</table>`
-    : `<p class="muted">No problems for these dates. 👍</p>`;
+      <td class="small">${esc(ISSUE_HELP[i.code] || '')}</td>${canRv ? `<td style="white-space:nowrap">${i.reviewed_at ? `<div class="small muted">Reviewed${i.reviewed_by ? ' by ' + esc(i.reviewed_by.split('@')[0]) : ''}</div><button type="button" class="ghost sm" data-isundo="${k}">Undo</button>` : `<button type="button" class="sm ok" data-isok="${k}">Reviewed</button>`}</td>` : ''}</tr>`).join('')}</table>`
+    : `<p class="muted">${canRv && r.data.length && !A.isDone ? 'Nothing left to review for these choices. 👍' : 'No problems for these dates. 👍'}</p>`;
+  if (!canRv) return;
+  const mark = async (ids, done) => {
+    for (let k = 0; k < ids.length; k += 200) { const u = await db().rpc('review_issues', { p_ids: ids.slice(k, k + 200), p_done: done }); if (u.error) { toast(errMsg(u.error), 'bad'); return false; } }
+    issueBadge(true); return true;
+  };
+  $$('[data-isok]', out).forEach(b => b.onclick = async () => { b.disabled = true; if (await mark(folded[b.dataset.isok].ids, true)) tabIssues(); else b.disabled = false; });
+  $$('[data-isundo]', out).forEach(b => b.onclick = async () => { b.disabled = true; if (await mark(folded[b.dataset.isundo].ids, false)) tabIssues(); else b.disabled = false; });
+  $('#is-all').onclick = async () => {
+    const ids = rows.filter(i => !i.reviewed_at).map(i => i.id); if (!ids.length) return toast('Nothing to mark');
+    if (!(await confirmBox('Mark all as reviewed', `Mark ${ids.length} problem${ids.length === 1 ? '' : 's'} as reviewed? They stay in the log.`, 'Mark reviewed'))) return;
+    if (await mark(ids, true)) { toast(`${ids.length} marked reviewed`, 'ok'); tabIssues(); }
+  };
 }
 /* ---------- punch review queue ---------- */
 const REVIEW_KINDS = { pin: 'PIN punch', weak: 'Weak face match', away: 'Phone away from site', nojob: 'No job', office: 'Office entry or change' };
