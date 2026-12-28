@@ -3158,7 +3158,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.69';
+const APP_VERSION = '2.70';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -6221,7 +6221,7 @@ function sheet() {
     for (const s of shifts) { r.regMin += s.regMin; r.otMin += s.otMin; r.workMin += s.workMin; r.issues += s.issues.filter(i => i !== 'Still clocked in').length; r.sites[A.site] = (r.sites[A.site] || 0) + s.workMin; }
     const rate = Number(t.emp.pay_rate) || 0; r.gross = rate * r.regMin / 60 + rate * st.otMultiplier * r.otMin / 60; return r;
   }).filter(t => t.shifts.length || t.emp.active);
-  ts = ts.filter(t => t.emp.clocks_in !== false || t.shifts.length || (A.leave || {})[t.emp.id]);
+  ts = ts.filter(t => (t.emp.clocks_in !== false && !t.emp.pending) || t.shifts.length || (A.leave || {})[t.emp.id]);
   return ts;
 }
 function exportSummary(ts, siteCols) {
@@ -6295,6 +6295,25 @@ function parseCodes(text) {
     .filter((c, i, a) => a.findIndex(x => x.code === c.code) === i);
 }
 /* ---------- office clock in / out ---------- */
+// One list to set who uses the time clock. Anyone unticked is left off Timesheets and Clock in/out.
+async function whoClocksIn(done) {
+  const people = S.data.employees.filter(e => e.active && !e.pending).sort((a, b) => a.name.localeCompare(b.name));
+  const m = openModal(`${modalHead('Who clocks in')}<p>Uncheck anyone who doesn't have to clock in, like owners and salaried office staff. They come off <b>Timesheets</b> and <b>Clock in/out</b>, and the iPad won't let them punch. Hours they already have stay.</p>
+    <div class="row"><input id="wc-q" class="grow" placeholder="Search by name"><span class="muted small" id="wc-n"></span></div>
+    <div style="max-height:50vh;overflow:auto;margin-top:8px">${people.map(e => `<label class="chk" data-wc="${esc(e.name.toLowerCase())}"><input type="checkbox" data-who="${e.id}" ${e.clocks_in !== false ? 'checked' : ''}> ${esc(e.name)} <span class="small muted" data-last="${e.id}" style="margin-left:6px"></span></label>`).join('')}</div>
+    <div class="err" id="wc-err"></div><div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="wc-go">Save</button></div>`, { sticky: true });
+  const boxes = $$('[data-who]', m.el), count = () => { $('#wc-n', m.el).textContent = `${boxes.filter(b => b.checked).length} of ${boxes.length} clock in`; };
+  boxes.forEach(b => b.onchange = count); count();
+  $('#wc-q', m.el).oninput = () => { const q = $('#wc-q', m.el).value.trim().toLowerCase(); $$('[data-wc]', m.el).forEach(l => { l.style.display = l.dataset.wc.includes(q) ? '' : 'none'; }); };
+  fetchAll(() => db().from('punches').select('id,employee_id').eq('kind', 'in').gte('ts', addDays(new Date(), -30).toISOString()).order('id')).then(p => { const has = new Set(p.map(x => x.employee_id)); $$('[data-last]', m.el).forEach(s => { if (!has.has(s.dataset.last)) s.textContent = 'no punches in 30 days'; }); }).catch(() => { });
+  $('#wc-go', m.el).onclick = async () => {
+    const ch = boxes.filter(b => b.checked !== (empById(b.dataset.who).clocks_in !== false)); if (!ch.length) return m.close();
+    $('#wc-go', m.el).disabled = true;
+    for (const v of [true, false]) { const ids = ch.filter(b => b.checked === v).map(b => b.dataset.who); if (!ids.length) continue;
+      const r = await db().from('employees').update({ clocks_in: v }).in('id', ids); if (r.error) { $('#wc-go', m.el).disabled = false; return $('#wc-err', m.el).textContent = errMsg(r.error); } }
+    await refreshData(); m.close(); toast('Saved', 'ok'); done();
+  };
+}
 async function tabNow() {
   const sites = S.data.sites.filter(x => x.active);
   if (A.nowSite === undefined) A.nowSite = '';
@@ -6302,12 +6321,12 @@ async function tabNow() {
       <h2 class="grow" style="margin:0">Clock people in and out</h2>
       <div><label>Show</label><select id="n-site"><option value="">Everyone</option><option value="__on" ${A.nowSite === '__on' ? 'selected' : ''}>Only people on the clock</option>${sites.map(x => `<option value="${x.id}" ${A.nowSite === x.id ? 'selected' : ''}>On the clock at ${esc(x.name)}</option>`).join('')}</select></div>
       <div><label>Search</label><input id="n-q" placeholder="Name" value="${esc(A.nowQ || '')}"></div>
-      <div style="align-self:flex-end"><button type="button" class="teal" id="n-group">Group past day…</button></div>
+      <div style="align-self:flex-end"><button type="button" class="sec" id="n-who">Who clocks in…</button> <button type="button" class="teal" id="n-group">Group past day…</button></div>
     </div>
     <p class="muted small" style="margin:6px 0 0">Punches made here are marked as office punches on the timesheet, with the reason you give.</p></div>
     <div class="card" style="margin-top:14px"><div id="n-out" class="tablewrap muted">Loading…</div></div>`;
   $('#n-site').onchange = () => { A.nowSite = $('#n-site').value; tabNow(); };
-  $('#n-group').onclick = () => pastShiftGroup(tabNow);
+  $('#n-group').onclick = () => pastShiftGroup(tabNow); $('#n-who').onclick = () => whoClocksIn(tabNow);
   const r = await db().from('punches').select('id,employee_id,site_id,kind,ts,job_id').gte('ts', new Date(Date.now() - 40 * 3600e3).toISOString()).order('ts');
   if (r.error) { $('#n-out').textContent = errMsg(r.error); return; }
   const by = new Map(); for (const x of r.data) { if (!by.has(x.employee_id)) by.set(x.employee_id, []); by.get(x.employee_id).push(x); }
@@ -6623,7 +6642,7 @@ function tabEmployees() {
   if (!A.empShow) A.empShow = 'active';   // Active is the default every time the admin screen opens
   const nAct = list.filter(e => e.active).length, nIn = list.length - nAct;
   const shown = list.filter(e => A.empShow === 'all' || (A.empShow === 'active' ? e.active : !e.active));
-  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Employees</h2><button type="button" class="sec" id="e-showpins">${pinsOn() ? 'Hide PINs' : 'Show PINs'}</button><button type="button" class="sec" id="e-pins">PIN slips…</button><button type="button" class="sec" id="e-imp">Import from file</button><button type="button" id="e-add">+ Add employee</button></div>
+  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Employees</h2><button type="button" class="sec" id="e-who">Who clocks in…</button><button type="button" class="sec" id="e-showpins">${pinsOn() ? 'Hide PINs' : 'Show PINs'}</button><button type="button" class="sec" id="e-pins">PIN slips…</button><button type="button" class="sec" id="e-imp">Import from file</button><button type="button" id="e-add">+ Add employee</button></div>
     ${(p => p.length ? `<div class="card" style="border-left:4px solid var(--warn);margin:10px 0"><h3 style="margin-top:0">New hire sign-ups waiting for you (${p.length})</h3>
       <p class="small muted">They signed themselves up online and can fill out onboarding forms. They can't clock in until you approve them. Add their Foundation employee # when you approve.</p>
       <div class="tablewrap"><table><tr><th>Name</th><th>Phone</th><th>Email</th><th>Signed up</th><th>Face</th><th></th></tr>${p.map(e => `<tr><td><b>${esc(e.name)}</b></td><td data-ph="${e.id}"></td><td data-em="${e.id}"></td><td>${fmtDT(e.created_at)}</td><td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Scanned</span>' : '<span class="pill">Not yet</span>'}</td>
@@ -6658,7 +6677,7 @@ function tabEmployees() {
     if (u.error) return toast(errMsg(u.error), 'bad');
     await refreshData(); tabEmployees(); toast(e.name + ' can now clock in', 'ok');
   });
-  $('#e-pins').onclick = randomPins;
+  $('#e-pins').onclick = randomPins; $('#e-who').onclick = () => whoClocksIn(tabEmployees);
   $('#e-showpins').onclick = () => { A.pinsUntil = pinsOn() ? 0 : Date.now() + 5 * 60000; tabEmployees(); };
   if (pinsOn()) fillPins(shown.filter(e => e.has_pin));
   $$('[data-consent]').forEach(b => b.onclick = () => showConsents(empById(b.dataset.consent)));
