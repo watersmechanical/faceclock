@@ -2794,7 +2794,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.60';
+const APP_VERSION = '2.61';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -3426,7 +3426,7 @@ async function startKiosk(siteId) {
       <div class="k-cam"><video id="k-video" playsinline muted></video><div class="ring" id="k-ring"></div><div class="msg" id="k-msg">Starting camera…</div></div>
       <div class="k-side">
         <div class="k-box" style="flex:1;display:flex;flex-direction:column"><h3>On the clock now</h3><div class="k-list" id="k-list"></div></div>
-        <button type="button" class="k-big k-pin" id="k-pinbtn">${settings().requireFace ? 'First time? Use your PIN' : 'Use PIN instead'}</button>
+        <button type="button" class="k-big k-pin" id="k-pinbtn">${settings().requireFace ? 'Face not working? Enter your PIN' : 'Use PIN instead'}</button>
         <div class="small" style="color:#94a3b8;text-align:center;margin-top:8px">Time off &amp; questions from your phone:<br><b style="color:#cbd5e1">${esc(location.host + '/timeoff')}</b></div>
       </div>
     </div></div>`;
@@ -3572,7 +3572,7 @@ function handleDetection(det, frame) {
     // Too close between two people, or they just said "Not me": never guess, send them to the PIN.
     if (m.unsure && K.cand && Date.now() - K.cand.seen < graceMs) return;
     K.cand = null; K.blink = null; K.gbad = null; setRing('seen');
-    setMsg(m.unsure && ++K.unknown < 4 ? 'Hold still…' : 'Not sure who you are. Please use your PIN.');
+    setMsg(m.unsure && ++K.unknown < 4 ? 'Hold still…' : 'Not sure who you are. Enter your PIN, then look here.');
     if (m.unsure && K.unknown === 6) Issues.log('face_mixup', `The clock could not tell ${m.emp.name} and ${m.next.emp.name} apart, so it asked for a PIN.`, { detail: { closest: m.emp.name, closest_id: m.emp.id, score: Math.round(m.dist * 100) / 100, next: m.next.emp.name, next_score: Math.round(m.next.dist * 100) / 100, limit: st.matchThreshold, guide: guide.state } });
     return;
   }
@@ -3688,6 +3688,19 @@ function recordPunch(emp, kind, method, jobId, photo, cc) {
   Q.flush();
 }
 
+// A PIN says who they are; the camera then checks that one person's face. This works when the clock can't tell two people apart.
+async function faceBacksPin(emp, isOpen) {
+  let hits = 0; const lim = settings().matchThreshold, end = Date.now() + 8000;
+  while (isOpen() && Date.now() < end) {
+    let d = null; try { d = K.video && K.video.readyState >= 2 ? await Face.detect(kioskFrame(K.video), 416) : null; } catch (e) { }
+    if (d) {
+      const own = faceScore(d.descriptor, emp.face_descriptors), other = bestMatch(d.descriptor, emp.id);
+      if (own < lim && !(other && other.dist + FACE_GAP < own)) { if (++hits >= 2) { K.lastMatch = { id: emp.id, dist: own }; return true; } } else hits = 0;
+    }
+    await new Promise(r => setTimeout(r, 120));
+  }
+  return false;
+}
 function openPinPad() {
   if (K.panel) return;
   let pin = '';
@@ -3711,8 +3724,13 @@ function openPinPad() {
       if (!emp) { pin = ''; show(); $('#pp-err', el).textContent = 'PIN not recognised'; busy = false; Issues.log('pin_wrong', 'Someone typed a PIN that is not on file.', { every: 30000 }); return; }
       const enrolled = emp.face_descriptors && emp.face_descriptors.length;
       if (!pinPunchOK(emp)) {
-        if (enrolled) { pin = ''; show(); $('#pp-err', el).textContent = 'Clock in with your face: look at the camera. If it keeps failing, see the office.'; busy = false;
-          Issues.log('pin_blocked', `${emp.name} tried their PIN, but they have a face on file and PINs are not accepted.`, { emp: emp.id }); return; }
+        if (enrolled) {
+          const pad = K.panel; $('#pp-err', el).textContent = 'Now look at the camera…';
+          const ok = Face.ready && await faceBacksPin(emp, () => K.panel === pad);
+          if (K.panel !== pad) return;
+          if (ok) { K.notMe = null; pad.close(); openActionPanel(emp, 'face', snapPhoto(K.video)); return; }
+          pin = ''; show(); $('#pp-err', el).textContent = 'Your face did not match that PIN. Face the camera in good light and try again, or call the office.'; busy = false;
+          Issues.log('pin_blocked', `${emp.name}'s PIN was entered, but the face at the camera did not match theirs.`, { emp: emp.id }); return; }
         if (!Face.ready) { $('#pp-err', el).textContent = 'Face scan is still loading. Try again in a moment.'; busy = false; return; }
         K.panel.close(); kioskSelfEnroll(emp, pin); return;
       }
@@ -4365,7 +4383,7 @@ How long it is kept: Your face template is permanently deleted when you stop wor
 
 Security: Face data is stored in a secured database with access limited to authorized managers, using at least the same care the Company uses for other confidential employee information.
 
-Your choice: You may clock in with a PIN instead. You may withdraw this consent at any time by telling a manager, and your face data will be deleted.
+Your choice: If you can't use facial recognition, for example for a medical or religious reason, talk to the office before you sign. You may withdraw this consent at any time by telling a manager, and your face data will be deleted.
 
 By signing below, I confirm that I have read this notice, and I voluntarily consent to {company} collecting, storing and using my face template and punch photos as described above.`;
 
@@ -5213,7 +5231,7 @@ const ISSUE_HELP = {
   camera: 'The iPad\'s camera didn\'t start. On the iPad: Settings → Apps → Safari → Camera → Allow, then reopen the time clock.',
   face_load: 'Face recognition couldn\'t load. Check the iPad\'s internet, then reopen the time clock.',
   pin_wrong: 'Someone typed a PIN that isn\'t on file. Reprint their slip from Employees → PIN slips.',
-  pin_blocked: 'They have a face on file and "Require face to clock in" is on, so their PIN isn\'t accepted. Fix the face problem, or tick "May clock in with PIN instead of face" on the employee.',
+  pin_blocked: 'A PIN alone isn\'t accepted while "Require face to clock in" is on. If it really was them, re-enroll their face in good light, or tick "May clock in with PIN instead of face" on the employee.',
   pin_error: 'The PIN couldn\'t be checked, usually because the iPad was offline.',
   ipad_location: 'The iPad couldn\'t confirm it is at the site. Check Location Services on the iPad, or the site\'s pin and allowed distance.',
   punch_refused: 'The database refused this punch, so it was NOT saved. If the week is locked, unlock it in Timesheets. Enter the punch from Clock in/out.',
@@ -6002,7 +6020,7 @@ function tabEmployees() {
       <div class="tablewrap"><table><tr><th>Name</th><th>Phone</th><th>Email</th><th>Signed up</th><th>Face</th><th></th></tr>${p.map(e => `<tr><td><b>${esc(e.name)}</b></td><td data-ph="${e.id}"></td><td data-em="${e.id}"></td><td>${fmtDT(e.created_at)}</td><td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Scanned</span>' : '<span class="pill">Not yet</span>'}</td>
       <td style="white-space:nowrap"><button type="button" class="sm ok" data-appr="${e.id}">Approve</button> <button type="button" class="sm sec" data-edit="${e.id}">Edit</button></td></tr>`).join('')}</table></div></div>` : '')(list.filter(e => e.pending))}
     ${(f => f.pairs.length || f.poor.length ? `<div class="card" id="e-mix" style="border-left:4px solid var(--warn);margin:10px 0"><h3 style="margin-top:0">Faces the clock could mix up</h3>
-      <p class="small muted">Tap Re-enroll for these people. Do it close to the camera in good light, without a hat or glasses. If two people still look alike, have them use a PIN.</p>
+      <p class="small muted">Tap Re-enroll for these people. Do it close to the camera in good light, without a hat or glasses. If two people still look alike, they enter their PIN and then look at the camera.</p>
       ${f.pairs.slice(0, 12).map(x => `<div>• <b>${esc(x.a.name)}</b> and <b>${esc(x.b.name)}</b> look alike</div>`).join('')}${f.pairs.length > 12 ? `<div class="muted small">and ${f.pairs.length - 12} more</div>` : ''}
       ${f.poor.map(e => `<div>• <b>${esc(e.name)}</b>: the face scans don't match each other well</div>`).join('')}</div>` : '')(faceProblems())}
     <p class="muted small">Employees with a PIN can set up their own face at any site iPad. The first time they use their PIN, the iPad asks them to sign the consent and scans their face.</p>
