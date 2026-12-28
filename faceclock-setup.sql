@@ -1583,6 +1583,7 @@ drop trigger if exists fc_issue_stamp on public.clock_issues;
 create trigger fc_issue_stamp before insert on public.clock_issues for each row execute function public.fc_issue_stamp();
 
 alter table public.fc_alerts add column if not exists problems boolean not null default true;
+alter table public.fc_alerts add column if not exists leave_mail boolean not null default true;
 
 create or replace function public.get_alerts() returns jsonb
 language plpgsql stable security definer set search_path = public, extensions as $$
@@ -1590,7 +1591,7 @@ begin
   if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
   return (select jsonb_build_object(
       'email', a.email, 'morning', a.morning, 'backup', a.backup, 'from_addr', a.from_addr,
-      'overtime', a.overtime, 'ot_near', a.ot_near, 'ot_over', a.ot_over, 'problems', a.problems,
+      'overtime', a.overtime, 'ot_near', a.ot_near, 'ot_over', a.ot_over, 'problems', a.problems, 'leave', a.leave_mail,
       'has_key', exists (select 1 from vault.decrypted_secrets where name = 'resend_api_key' and decrypted_secret not like 'PASTE_%'),
       'cron', exists (select 1 from pg_extension where extname = 'pg_cron'))
     from public.fc_alerts a where a.id = 1);
@@ -1600,6 +1601,7 @@ language plpgsql security definer set search_path = public as $$
 begin
   if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
   if p_name = 'problems' then update public.fc_alerts set problems = coalesce(p_on, true) where id = 1;
+  elsif p_name = 'leave' then update public.fc_alerts set leave_mail = coalesce(p_on, true) where id = 1;
   else raise exception 'Unknown setting.'; end if;
 end $$;
 revoke all on function public.set_alert_flag(text, boolean) from public, anon;
@@ -1653,6 +1655,7 @@ begin
   if p_which = 'backup' then return public.fc_weekly_backup(true); end if;
   if p_which = 'overtime' then return public.fc_overtime_alert(true); end if;
   if p_which = 'problems' then return public.fc_issue_alert(true); end if;
+  if p_which = 'leave' then return public.fc_leave_alert(true); end if;
   return public.fc_morning_alert(true);
 end $$;
 
@@ -2786,8 +2789,40 @@ begin
 end $$;
 revoke all on function public.web_check_employee(text, text) from public, anon, authenticated;
 
+-- ===== Version 2.67: email when someone asks for time off =====
+alter table public.leave_requests add column if not exists emailed_at timestamptz;
+create or replace function public.fc_leave_alert(p_force boolean default false) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare v_on boolean; v_list text := ''; n int := 0; v_ids uuid[] := '{}'; r record;
+begin
+  select leave_mail into v_on from public.fc_alerts where id = 1;
+  if not coalesce(v_on, false) and not p_force then return 'off'; end if;
+  for r in
+    select l.id, l.kind, l.start_date, l.end_date, l.hours_per_day, l.note, e.name, exists (select 1 from public.leave_docs d where d.request_id = l.id) as doc
+    from public.leave_requests l join public.employees e on e.id = l.employee_id
+    where l.status = 'pending' and (p_force or (l.emailed_at is null and l.created_at > now() - interval '24 hours'))
+    order by l.created_at limit 40
+  loop
+    n := n + 1; v_ids := v_ids || r.id;
+    v_list := v_list || '<li><b>' || fc_html(r.name) || '</b>: ' || fc_html(r.kind) || ', ' || to_char(r.start_date, 'Dy Mon FMDD') ||
+      case when r.end_date <> r.start_date then ' to ' || to_char(r.end_date, 'Dy Mon FMDD') else '' end || ', ' || trim(to_char(r.hours_per_day, 'FM90.##'), '.') || ' hours a day' ||
+      case when coalesce(r.note, '') <> '' then '<br>' || fc_html(r.note) else '' end || case when r.doc then '<br>Doctor''s note attached to the request' else '' end || '</li>';
+  end loop;
+  if n = 0 and not p_force then return 'nothing new'; end if;
+  if not public.fc_send('Time clock: ' || case when n = 0 then 'no sick time requests waiting' when n = 1 then 'a sick time request is waiting' else n || ' sick time requests are waiting' end,
+      '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Waiting for you to approve</h3>' || case when n > 0 then '<ul>' || v_list || '</ul>' else '<p>Nothing is waiting.</p>' end ||
+      '<p>Approve or deny it on the <b>Time off</b> tab.</p><p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then return 'email not set up'; end if;
+  if not p_force then update public.leave_requests set emailed_at = now() where id = any(v_ids); end if;
+  return 'sent';
+end $$;
+revoke all on function public.fc_leave_alert(boolean) from public, anon, authenticated;
+do $$ begin
+  perform cron.schedule('fc-leave-alert', '*/5 * * * *', 'select public.fc_leave_alert(false)');
+exception when others then raise notice 'Could not schedule the time off email: %', sqlerrm;
+end $$;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 38 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 39 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
