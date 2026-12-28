@@ -464,7 +464,7 @@ create policy fc_mobile_insert on public.punches for insert to authenticated
 create table if not exists public.leave_requests (
   id             uuid primary key default gen_random_uuid(),
   employee_id    uuid not null references public.employees(id) on delete cascade,
-  kind           text not null check (kind in ('sick','vacation','personal','other','holiday')),
+  kind           text not null check (kind in ('sick','vacation','personal','other','holiday','smwdp')),
   start_date     date not null,
   end_date       date not null,
   hours_per_day  numeric(4,2) not null default 8 check (hours_per_day > 0 and hours_per_day <= 24),
@@ -2584,9 +2584,9 @@ end $$;
 revoke all on function public.rfi_new(uuid, text) from public, anon;
 grant execute on function public.rfi_new(uuid, text) to authenticated;
 
--- Holiday is a kind of time off the office adds (employees cannot ask for it themselves).
+-- Holiday and SMWDP (version 2.64) are kinds of time off the office adds (employees cannot ask for them themselves).
 alter table public.leave_requests drop constraint if exists leave_requests_kind_check;
-alter table public.leave_requests add constraint leave_requests_kind_check check (kind in ('sick','vacation','personal','other','holiday'));
+alter table public.leave_requests add constraint leave_requests_kind_check check (kind in ('sick','vacation','personal','other','holiday','smwdp'));
 
 -- ===== Version 2.56: how fast each truck was driven =====
 -- Verizon's GPS history gives a speed (km/h) with every GPS point. Only points of 88 km/h (55 mph) or more are kept, one row per truck per day.
@@ -2680,7 +2680,7 @@ grant execute on function public.web_save_face(text, text, jsonb, text, text, te
 alter table public.leave_requests add column if not exists job_id uuid references public.jobs(id) on delete set null;
 
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 35 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 36 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
