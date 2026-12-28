@@ -61,10 +61,11 @@
   
   <div class="card" id="mine" hidden></div>
 </main>
+<script src="errlog.js?v=1"></script>
 <script>
 const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
-const KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday' };
+const KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday', smwdp: 'SMWDP' };
 const STATUS = { pending: 'Waiting', approved: 'Approved', denied: 'Denied' };
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));

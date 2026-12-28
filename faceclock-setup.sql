@@ -1605,7 +1605,7 @@ end $$;
 revoke all on function public.set_alert_flag(text, boolean) from public, anon;
 grant execute on function public.set_alert_flag(text, boolean) to authenticated;
 
--- Email: new clock-in problems since the last email (checked every 10 minutes).
+-- Email: new problems since the last email (checked every 10 minutes). A missed box or a wrong PIN on a web page is only in the log, not the email.
 create or replace function public.fc_issue_alert(p_force boolean default false) returns text
 language plpgsql security definer set search_path = public, extensions as $$
 declare
@@ -1616,25 +1616,26 @@ begin
   if not coalesce(v_on, false) and not p_force then return 'off'; end if;
   delete from public.clock_issues where at < now() - interval '45 days';
   select count(*) into v_total from public.clock_issues i
-   where i.at > now() - interval '24 hours' and (p_force or i.emailed_at is null);
+   where i.at > now() - interval '24 hours' and (p_force or i.emailed_at is null) and i.code not in ('web_form', 'web_pin');
   if v_total = 0 and not p_force then return 'nothing new'; end if;
   for r in
-    select i.at, i.device, i.message, e.name as emp, s.name as site, i.detail ->> 'closest' as closest
+    select i.at, i.device, i.message, e.name as emp, s.name as site, i.detail ->> 'closest' as closest, i.detail ->> 'typed' as typed, i.detail ->> 'guess' as guess,
+      case i.detail ->> 'page' when 'timeoff' then 'Sick leave' when 'ticket' then 'Delivery ticket' when 'mytime' then 'Approve my hours' when 'newhire' then 'New hire sign-up' when 'forms' then 'Onboarding and update my info' end as page
     from public.clock_issues i
     left join public.employees e on e.id = i.employee_id
     left join public.sites s on s.id = i.site_id
-    where i.at > now() - interval '24 hours' and (p_force or i.emailed_at is null)
+    where i.at > now() - interval '24 hours' and (p_force or i.emailed_at is null) and i.code not in ('web_form', 'web_pin')
     order by i.at desc limit 40
   loop
     n := n + 1;
     v_list := v_list || '<li><b>' || to_char(r.at at time zone tz, 'Dy HH12:MI AM') || '</b> · ' ||
-      fc_html(case when r.device = 'phone' then 'Phone' else coalesce(r.site, 'iPad') end) || ' · <b>' ||
-      fc_html(coalesce(r.emp, case when r.closest is not null then 'Maybe ' || r.closest else 'Unknown person' end)) || '</b><br>' ||
+      fc_html(case when r.device = 'web' then coalesce(r.page, 'Website') when r.device = 'phone' then 'Phone' else coalesce(r.site, 'iPad') end) || ' · <b>' ||
+      fc_html(coalesce(r.emp, case when r.closest is not null then case when r.guess = 'true' then 'Probably ' when r.device = 'web' then '' else 'Maybe ' end || r.closest when r.typed is not null then r.typed || ' (name they typed)' else 'Unknown person' end)) || '</b><br>' ||
       fc_html(r.message) || '</li>';
   end loop;
   if not public.fc_send(
-      'Time clock: ' || case when v_total = 0 then 'no clock-in problems' else v_total || ' clock-in problem' || case when v_total = 1 then '' else 's' end end,
-      '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Someone had trouble clocking in or out</h3>' ||
+      'Time clock: ' || case when v_total = 0 then 'no problems' else v_total || ' problem' || case when v_total = 1 then '' else 's' end end,
+      '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Someone had trouble with the time clock or an employee page</h3>' ||
       case when n > 0 then '<ul>' || v_list || '</ul>' || case when v_total > n then '<p>…and ' || (v_total - n) || ' more.</p>' else '' end else '<p>Nothing in the last 24 hours.</p>' end ||
       '<p>Open the <b>Problems</b> tab in the time clock for what to do about each one. If someone still needs to be clocked in, use Clock in/out.</p>' ||
       '<p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then
@@ -2679,8 +2680,37 @@ grant execute on function public.web_save_face(text, text, jsonb, text, text, te
 -- The job that sick time, vacation and other time off is charged to (added in version 2.63). Empty = the job the person has been clocking in at.
 alter table public.leave_requests add column if not exists job_id uuid references public.jobs(id) on delete set null;
 
+-- ===== Version 2.65: problems on the employee web pages =====
+-- Sick leave, delivery tickets, hours approval, new hire sign-up and employee forms write a line in the same problem log.
+-- Anyone can reach those pages, so this only takes known pages and problem types, trims the text, and stops at a limit.
+alter table public.clock_issues drop constraint if exists clock_issues_device_check;
+alter table public.clock_issues add constraint clock_issues_device_check check (device in ('ipad', 'phone', 'web'));
+create or replace function public.web_log_issue(p_page text, p_code text, p_message text, p_name text, p_detail jsonb, p_at timestamptz) returns void
+language plpgsql security definer set search_path = public as $$
+declare v_msg text := left(trim(regexp_replace(coalesce(p_message, ''), '[[:space:][:cntrl:]]+', ' ', 'g')), 300);
+        v_name text := nullif(left(trim(regexp_replace(coalesce(p_name, ''), '[[:space:][:cntrl:]]+', ' ', 'g')), 80), '');
+        v_emp uuid; v_full text; n int; d jsonb;
+begin
+  if p_page is null or p_page not in ('timeoff', 'ticket', 'mytime', 'newhire', 'forms') then return; end if;
+  if p_code is null or p_code not in ('web_refused', 'web_server', 'web_offline', 'web_left', 'web_crash', 'web_form', 'web_pin') then return; end if;
+  if v_msg = '' then return; end if;
+  if (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 minute') >= 40
+     or (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 day') >= 600 then return; end if;
+  if v_name is not null then
+    select count(*), (array_agg(id))[1], min(name) into n, v_emp, v_full from public.employees where active and lower(trim(name)) = lower(v_name);
+    if n <> 1 then v_emp := null; end if;
+  end if;
+  d := jsonb_strip_nulls(jsonb_build_object('page', p_page,
+    'closest', case when v_emp is not null then v_full end, 'closest_id', v_emp, 'typed', case when v_emp is null then v_name end, 'guess', case when v_emp is not null and p_detail ->> 'guess' = 'true' then true end,
+    'form', case when p_detail ->> 'form' in ('w4', 'g4', 'i9', 'documents', 'direct_deposit', 'info_change', 'handbook') then p_detail ->> 'form' end,
+    'fn', left(p_detail ->> 'fn', 40), 'status', left(p_detail ->> 'status', 5), 'server', left(p_detail ->> 'server', 160), 'secs', left(p_detail ->> 'secs', 6), 'line', left(p_detail ->> 'line', 6)));
+  insert into public.clock_issues (at, device, code, message, detail) values (coalesce(p_at, now()), 'web', p_code, v_msg, d);
+end $$;
+revoke all on function public.web_log_issue(text, text, text, text, jsonb, timestamptz) from public;
+grant execute on function public.web_log_issue(text, text, text, text, jsonb, timestamptz) to anon, authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 36 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 37 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

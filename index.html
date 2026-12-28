@@ -1713,7 +1713,7 @@ end $$;
 revoke all on function public.set_alert_flag(text, boolean) from public, anon;
 grant execute on function public.set_alert_flag(text, boolean) to authenticated;
 
--- Email: new clock-in problems since the last email (checked every 10 minutes).
+-- Email: new problems since the last email (checked every 10 minutes). A missed box or a wrong PIN on a web page is only in the log, not the email.
 create or replace function public.fc_issue_alert(p_force boolean default false) returns text
 language plpgsql security definer set search_path = public, extensions as $$
 declare
@@ -1724,25 +1724,26 @@ begin
   if not coalesce(v_on, false) and not p_force then return 'off'; end if;
   delete from public.clock_issues where at < now() - interval '45 days';
   select count(*) into v_total from public.clock_issues i
-   where i.at > now() - interval '24 hours' and (p_force or i.emailed_at is null);
+   where i.at > now() - interval '24 hours' and (p_force or i.emailed_at is null) and i.code not in ('web_form', 'web_pin');
   if v_total = 0 and not p_force then return 'nothing new'; end if;
   for r in
-    select i.at, i.device, i.message, e.name as emp, s.name as site, i.detail ->> 'closest' as closest
+    select i.at, i.device, i.message, e.name as emp, s.name as site, i.detail ->> 'closest' as closest, i.detail ->> 'typed' as typed, i.detail ->> 'guess' as guess,
+      case i.detail ->> 'page' when 'timeoff' then 'Sick leave' when 'ticket' then 'Delivery ticket' when 'mytime' then 'Approve my hours' when 'newhire' then 'New hire sign-up' when 'forms' then 'Onboarding and update my info' end as page
     from public.clock_issues i
     left join public.employees e on e.id = i.employee_id
     left join public.sites s on s.id = i.site_id
-    where i.at > now() - interval '24 hours' and (p_force or i.emailed_at is null)
+    where i.at > now() - interval '24 hours' and (p_force or i.emailed_at is null) and i.code not in ('web_form', 'web_pin')
     order by i.at desc limit 40
   loop
     n := n + 1;
     v_list := v_list || '<li><b>' || to_char(r.at at time zone tz, 'Dy HH12:MI AM') || '</b> · ' ||
-      fc_html(case when r.device = 'phone' then 'Phone' else coalesce(r.site, 'iPad') end) || ' · <b>' ||
-      fc_html(coalesce(r.emp, case when r.closest is not null then 'Maybe ' || r.closest else 'Unknown person' end)) || '</b><br>' ||
+      fc_html(case when r.device = 'web' then coalesce(r.page, 'Website') when r.device = 'phone' then 'Phone' else coalesce(r.site, 'iPad') end) || ' · <b>' ||
+      fc_html(coalesce(r.emp, case when r.closest is not null then case when r.guess = 'true' then 'Probably ' when r.device = 'web' then '' else 'Maybe ' end || r.closest when r.typed is not null then r.typed || ' (name they typed)' else 'Unknown person' end)) || '</b><br>' ||
       fc_html(r.message) || '</li>';
   end loop;
   if not public.fc_send(
-      'Time clock: ' || case when v_total = 0 then 'no clock-in problems' else v_total || ' clock-in problem' || case when v_total = 1 then '' else 's' end end,
-      '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Someone had trouble clocking in or out</h3>' ||
+      'Time clock: ' || case when v_total = 0 then 'no problems' else v_total || ' problem' || case when v_total = 1 then '' else 's' end end,
+      '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Someone had trouble with the time clock or an employee page</h3>' ||
       case when n > 0 then '<ul>' || v_list || '</ul>' || case when v_total > n then '<p>…and ' || (v_total - n) || ' more.</p>' else '' end else '<p>Nothing in the last 24 hours.</p>' end ||
       '<p>Open the <b>Problems</b> tab in the time clock for what to do about each one. If someone still needs to be clocked in, use Clock in/out.</p>' ||
       '<p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then
@@ -2787,8 +2788,37 @@ grant execute on function public.web_save_face(text, text, jsonb, text, text, te
 -- The job that sick time, vacation and other time off is charged to (added in version 2.63). Empty = the job the person has been clocking in at.
 alter table public.leave_requests add column if not exists job_id uuid references public.jobs(id) on delete set null;
 
+-- ===== Version 2.65: problems on the employee web pages =====
+-- Sick leave, delivery tickets, hours approval, new hire sign-up and employee forms write a line in the same problem log.
+-- Anyone can reach those pages, so this only takes known pages and problem types, trims the text, and stops at a limit.
+alter table public.clock_issues drop constraint if exists clock_issues_device_check;
+alter table public.clock_issues add constraint clock_issues_device_check check (device in ('ipad', 'phone', 'web'));
+create or replace function public.web_log_issue(p_page text, p_code text, p_message text, p_name text, p_detail jsonb, p_at timestamptz) returns void
+language plpgsql security definer set search_path = public as $$
+declare v_msg text := left(trim(regexp_replace(coalesce(p_message, ''), '[[:space:][:cntrl:]]+', ' ', 'g')), 300);
+        v_name text := nullif(left(trim(regexp_replace(coalesce(p_name, ''), '[[:space:][:cntrl:]]+', ' ', 'g')), 80), '');
+        v_emp uuid; v_full text; n int; d jsonb;
+begin
+  if p_page is null or p_page not in ('timeoff', 'ticket', 'mytime', 'newhire', 'forms') then return; end if;
+  if p_code is null or p_code not in ('web_refused', 'web_server', 'web_offline', 'web_left', 'web_crash', 'web_form', 'web_pin') then return; end if;
+  if v_msg = '' then return; end if;
+  if (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 minute') >= 40
+     or (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 day') >= 600 then return; end if;
+  if v_name is not null then
+    select count(*), (array_agg(id))[1], min(name) into n, v_emp, v_full from public.employees where active and lower(trim(name)) = lower(v_name);
+    if n <> 1 then v_emp := null; end if;
+  end if;
+  d := jsonb_strip_nulls(jsonb_build_object('page', p_page,
+    'closest', case when v_emp is not null then v_full end, 'closest_id', v_emp, 'typed', case when v_emp is null then v_name end, 'guess', case when v_emp is not null and p_detail ->> 'guess' = 'true' then true end,
+    'form', case when p_detail ->> 'form' in ('w4', 'g4', 'i9', 'documents', 'direct_deposit', 'info_change', 'handbook') then p_detail ->> 'form' end,
+    'fn', left(p_detail ->> 'fn', 40), 'status', left(p_detail ->> 'status', 5), 'server', left(p_detail ->> 'server', 160), 'secs', left(p_detail ->> 'secs', 6), 'line', left(p_detail ->> 'line', 6)));
+  insert into public.clock_issues (at, device, code, message, detail) values (coalesce(p_at, now()), 'web', p_code, v_msg, d);
+end $$;
+revoke all on function public.web_log_issue(text, text, text, text, jsonb, timestamptz) from public;
+grant execute on function public.web_log_issue(text, text, text, text, jsonb, timestamptz) to anon, authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 36 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 37 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -2797,7 +2827,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.64';
+const APP_VERSION = '2.65';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -4496,7 +4526,7 @@ function kioskSelfEnroll(emp, pin) {
     const clash = samples.map(s => bestMatch(s, emp.id)).filter(Boolean).sort((a, b) => a.dist - b.dist)[0];
     $('#se-msg', el).textContent = 'Saving…';
     const r = await S.sb.rpc('self_enroll', { p_pin: pin, p_descriptors: samples, p_signed_name: c.signed_name, p_signature: c.signature, p_consent_text: c.consent_text, p_site: K.siteId });
-    if (r.error) { $('#se-err2', el).textContent = isNetErr(r.error) ? 'No internet right now. Try again later, or use your PIN.' : errMsg(r.error); $('#se-msg', el).textContent = 'Not saved'; return; }
+    if (r.error) { Issues.log('enroll_error', `Setting up their face did not save: ${errMsg(r.error)}`, { emp: emp.id }); $('#se-err2', el).textContent = isNetErr(r.error) ? 'No internet right now. Try again later, or use your PIN.' : errMsg(r.error); $('#se-msg', el).textContent = 'Not saved'; return; }
     if (clash && clash.dist < settings().matchThreshold + 0.03) Issues.log('face_mixup', `${emp.name}'s new face scan looks very similar to ${clash.emp.name}.`, { emp: emp.id, detail: { closest: clash.emp.name, closest_id: clash.emp.id, score: Math.round(clash.dist * 100) / 100, limit: settings().matchThreshold } });
     await loadData(S.sb).catch(() => { });
     const p = K.panel; p.close();
@@ -4682,7 +4712,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday', smwdp: 'SMWDP' };   // employees can only ask for Sick; the office adds the others
-const SCHEMA_VERSION = 36;
+const SCHEMA_VERSION = 37;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -4706,7 +4736,7 @@ function leaveFormHTML(emp) {
 // Wires the form; `extra` adds fields to the row (site_id etc). Returns a promise resolving true when sent.
 function wireLeaveForm(m, emp, db, extra = {}) {
   return new Promise(res => {
-    const el = m.el; const err = t => $('#lv-err', el).textContent = t;
+    const el = m.el; const err = t => { $('#lv-err', el).textContent = t; if (S.view !== 'admin') Issues.log('leave_error', `Sick leave request not sent: ${t}`, { emp: emp.id, device: S.view === 'kiosk' ? 'ipad' : 'phone' }); };
     $('#lv-go', el).onclick = async () => {
       const s = $('#lv-s', el).value, e = $('#lv-e', el).value, h = Number($('#lv-h', el).value);
       if (!s || !e) return err('Pick the dates.');
@@ -4942,7 +4972,7 @@ function openWeekReview(emp, onDone) {
   if (S.view === 'kiosk') K.panel = m;
   (async () => {
     const r = await S.sb.rpc('kiosk_week', { p_employee: emp.id, p_week: ymd(ws) });
-    if (r.error) { $('#wr-body', m.el).innerHTML = `<div class="err">${esc(isNetErr(r.error) ? 'Needs internet. Try again later.' : errMsg(r.error))}</div><button type="button" data-close>Close</button>`; $$('[data-close]', m.el).forEach(b => b.onclick = () => m.close()); return; }
+    if (r.error) { weekIssue(emp, errMsg(r.error)); $('#wr-body', m.el).innerHTML = `<div class="err">${esc(isNetErr(r.error) ? 'Needs internet. Try again later.' : errMsg(r.error))}</div><button type="button" data-close>Close</button>`; $$('[data-close]', m.el).forEach(b => b.onclick = () => m.close()); return; }
     const v = weekView(r.data, ws);
     $('#wr-body', m.el).classList.remove('muted');
     $('#wr-body', m.el).innerHTML = `${r.data.approval ? '' : `<p style="font-weight:600;color:var(--warn)">${dueText(ws)}</p>`}${v.html}<p class="small">${approvalText(r.data.approval)}</p>
@@ -4954,7 +4984,7 @@ function openWeekReview(emp, onDone) {
       const note = ok ? '' : $('#wr-note', m.el).value.trim();
       if (!ok && !note) { $('#wr-miss', m.el).hidden = false; $('#wr-bad', m.el).textContent = 'Send to the office'; $('#wr-note', m.el).focus(); return; }
       const q = await S.sb.rpc('kiosk_approve_week', { p_employee: emp.id, p_week: ymd(ws), p_ok: ok, p_note: note, p_minutes: v.minutes });
-      if (q.error || (q.data && q.data.error)) { $('#wr-err', m.el).textContent = q.error ? errMsg(q.error) : q.data.error; return; }
+      if (q.error || (q.data && q.data.error)) { const t = q.error ? errMsg(q.error) : q.data.error; $('#wr-err', m.el).textContent = t; weekIssue(emp, t); return; }
       toast(ok ? 'Thanks! Hours approved.' : 'Sent to the office.', 'ok', 4000); m.close();
     };
     $('#wr-ok', m.el).onclick = () => send(true);
@@ -4963,6 +4993,7 @@ function openWeekReview(emp, onDone) {
   return m;
 }
 // Should we ask this person to review their hours? Resolves to true/false (false when offline).
+const weekIssue = (emp, t) => Issues.log('approve_error', `Approving hours: ${t}`, { emp: emp.id, device: S.view === 'kiosk' ? 'ipad' : 'phone' });
 async function needsWeekReview(emp) {
   if (emp.clocks_in === false) return false;
   try {
@@ -5246,6 +5277,16 @@ const Issues = {
 };
 // What the office can do about each kind of problem
 const ISSUE_HELP = {
+  leave_error: 'Their sick leave request did not go in. Add it for them from Time off → Add for an employee.',
+  approve_error: 'Their hours approval did not save. Ask them to try again when they clock out.',
+  enroll_error: 'Their face was not saved. Have them try again, or use Enroll face on the Employees tab.',
+  web_refused: 'The page would not accept it and told them why. Nothing was sent. Help them fix it, or enter it for them.',
+  web_server: 'Something is wrong with the system, not with them. If it happens more than once, send Claude a picture of this line.',
+  web_offline: 'Weak signal. Ask them to try again on Wi-Fi.',
+  web_left: 'Check whether it came through. If not, ask them to send it again and wait for "Sent".',
+  web_crash: 'The page itself had a problem. Send Claude a picture of this line.',
+  web_form: 'They missed something or a photo or camera didn\'t work. They could try again, so this only matters if you never got it.',
+  web_pin: 'Wrong PIN or wrong last 4 of their SSN. Look up the PIN with Show PINs on the Employees tab. After 5 wrong tries they have to wait an hour.',
   not_recognised: 'If this is the person named, their saved face is weak. Erase it (Employees → Edit → Erase face data) and have them set it up again in good light. If the score is far over the limit, it may be someone who isn\'t set up yet.',
   face_far: 'They stood too far from the iPad. The screen now tells them to step closer.',
   face_close: 'They stood too close to the iPad.',
@@ -5281,15 +5322,17 @@ function issueBadge(fresh) {
   };
   run().catch(() => { });
 }
+const WEB_PAGE = { timeoff: 'Sick leave', ticket: 'Delivery ticket', mytime: 'Approve my hours', newhire: 'New hire sign-up', forms: 'Onboarding / update my info' };
+const WEB_FORM = { w4: 'W-4', g4: 'G-4', i9: 'I-9', documents: 'ID documents', direct_deposit: 'Direct deposit', info_change: 'Address and contact', handbook: 'Handbook' };
 async function tabIssues() {
   if (!A.isFrom) { A.isFrom = ymd(addDays(new Date(), -1)); A.isTo = ymd(new Date()); A.isSite = ''; A.isEmp = ''; }
   $('#page').innerHTML = `<div class="card"><div class="row">
       <div><label>From</label><input type="date" id="is-from" value="${A.isFrom}"></div>
       <div><label>To</label><input type="date" id="is-to" value="${A.isTo}"></div>
-      <div><label>Where</label><select id="is-site"><option value="">Everywhere</option>${S.data.sites.map(x => `<option value="${x.id}" ${A.isSite === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}<option value="phone" ${A.isSite === 'phone' ? 'selected' : ''}>Phones</option></select></div>
+      <div><label>Where</label><select id="is-site"><option value="">Everywhere</option>${S.data.sites.map(x => `<option value="${x.id}" ${A.isSite === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}<option value="phone" ${A.isSite === 'phone' ? 'selected' : ''}>Phone clock</option><option value="web" ${A.isSite === 'web' ? 'selected' : ''}>All employee pages</option>${Object.entries(WEB_PAGE).map(([k, l]) => `<option value="web:${k}" ${A.isSite === 'web:' + k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
       <div><label>Who</label><select id="is-emp"><option value="">Everyone</option>${[...S.data.employees].sort((a, b) => a.name.localeCompare(b.name)).map(e => `<option value="${e.id}" ${A.isEmp === e.id ? 'selected' : ''}>${esc(e.name)}</option>`).join('')}</select></div>
       <span class="grow"></span><div style="align-self:flex-end"><button type="button" class="sec" id="is-ref">Refresh</button></div>
-    </div><p class="muted small" style="margin:6px 0 0">Each time someone tries to clock in or out and can't, the iPad or phone writes down why. Kept for 45 days.</p></div>
+    </div><p class="muted small" style="margin:6px 0 0">Each time someone can't clock in or out, or gets an error on sick leave, delivery tickets, approving hours, onboarding or updating their info, it is written down here with the reason. Kept for 45 days.</p></div>
     <div class="card" style="margin-top:14px"><div id="is-out" class="tablewrap muted">Loading…</div></div>`;
   const reload = () => { A.isFrom = $('#is-from').value; A.isTo = $('#is-to').value; A.isSite = $('#is-site').value; A.isEmp = $('#is-emp').value; tabIssues(); };
   ['#is-from', '#is-to', '#is-site', '#is-emp'].forEach(id => $(id).onchange = reload); $('#is-ref').onclick = reload;
@@ -5298,25 +5341,26 @@ async function tabIssues() {
   const r = await db().from('clock_issues').select('*').gte('at', parseYmd(A.isFrom).toISOString()).lt('at', addDays(parseYmd(A.isTo), 1).toISOString()).order('at', { ascending: false }).limit(1000);
   if (!$('#is-out')) return;
   if (r.error) { out.textContent = errMsg(r.error); return; }
-  const who = i => i.employee_id ? ((empById(i.employee_id) || {}).name || '?') : (i.detail && i.detail.closest ? 'Maybe ' + i.detail.closest : 'Unknown person');
-  let rows = r.data.filter(i => (!A.isSite || (A.isSite === 'phone' ? i.device === 'phone' : i.site_id === A.isSite))
+  const who = i => i.employee_id ? ((empById(i.employee_id) || {}).name || '?') : (i.detail && i.detail.closest ? (i.detail.guess ? 'Probably ' : i.device === 'web' ? '' : 'Maybe ') + i.detail.closest : i.detail && i.detail.typed ? i.detail.typed + ' (name they typed)' : 'Unknown person');
+  const place = i => i.device === 'web' ? (WEB_PAGE[(i.detail || {}).page] || 'Website') + ((i.detail || {}).form ? ': ' + (WEB_FORM[i.detail.form] || i.detail.form) : '') : i.device === 'phone' ? 'Phone' : i.site_id ? siteName(i.site_id) : 'iPad';
+  let rows = r.data.filter(i => (!A.isSite || (A.isSite === 'phone' || A.isSite === 'web' ? i.device === A.isSite : A.isSite.startsWith('web:') ? i.device === 'web' && (i.detail || {}).page === A.isSite.slice(4) : i.site_id === A.isSite))
     && (!A.isEmp || i.employee_id === A.isEmp || (i.detail && i.detail.closest_id === A.isEmp)));
   // fold repeats of the same problem for the same person within 10 minutes into one line
   const folded = [];
   for (const i of rows) {
     const p = folded[folded.length - 1];
-    if (p && p.code === i.code && who(p) === who(i) && p.site_id === i.site_id && new Date(p.first).getTime() - new Date(i.at).getTime() < 600000) { p.n++; p.first = i.at; }
+    if (p && p.code === i.code && who(p) === who(i) && place(p) === place(i) && (i.device !== 'web' || p.message === i.message) && new Date(p.first).getTime() - new Date(i.at).getTime() < 600000) { p.n++; p.first = i.at; }
     else folded.push({ ...i, n: 1, first: i.at });
   }
   out.classList.remove('muted');
   out.innerHTML = folded.length ? `<p style="margin:0 0 8px"><b>${rows.length}</b> problem${rows.length === 1 ? '' : 's'}</p>
     <table><tr><th>When</th><th>Where</th><th>Who</th><th>What happened</th><th>What to do</th></tr>${folded.map(i => `<tr>
       <td style="white-space:nowrap">${fmtDT(i.at)}${i.n > 1 ? `<div class="small muted">${i.n} times since ${fmtTime(i.first)}</div>` : ''}</td>
-      <td>${i.device === 'phone' ? 'Phone' : esc(i.site_id ? siteName(i.site_id) : 'iPad')}</td>
+      <td>${esc(place(i))}</td>
       <td><b>${esc(who(i))}</b></td>
-      <td>${esc(i.message)}${i.detail && i.detail.light != null ? `<div class="small muted">Light ${i.detail.light} of 255${i.detail.light < 60 ? ' (dark)' : ''}${i.detail.guide && i.detail.guide !== 'ok' ? ' · ' + esc(GUIDE_MSG[i.detail.guide] || i.detail.guide) : ''}</div>` : ''}</td>
+      <td>${esc(i.message)}${i.detail && (i.detail.server || i.detail.status) ? `<div class="small muted">${esc([i.detail.status && 'Error ' + i.detail.status, i.detail.server].filter(Boolean).join(': '))}</div>` : ''}${i.detail && i.detail.light != null ? `<div class="small muted">Light ${i.detail.light} of 255${i.detail.light < 60 ? ' (dark)' : ''}${i.detail.guide && i.detail.guide !== 'ok' ? ' · ' + esc(GUIDE_MSG[i.detail.guide] || i.detail.guide) : ''}</div>` : ''}</td>
       <td class="small">${esc(ISSUE_HELP[i.code] || '')}</td></tr>`).join('')}</table>`
-    : `<p class="muted">No clock-in problems for these dates. 👍</p>`;
+    : `<p class="muted">No problems for these dates. 👍</p>`;
 }
 /* ---------- punch review queue ---------- */
 const REVIEW_KINDS = { pin: 'PIN punch', weak: 'Weak face match', away: 'Phone away from site', nojob: 'No job', office: 'Office entry or change' };
@@ -6447,7 +6491,7 @@ async function alertsCard() {
     <div class="row" style="margin:2px 0 6px 28px;align-items:center;gap:8px;flex-wrap:wrap"><span>About to hit overtime at</span><input id="al-on" type="number" min="1" max="100" step="0.5" value="${a.ot_near}" style="width:84px"><span>hours. Over when more than</span><input id="al-oo" type="number" min="0" max="60" step="0.25" value="${a.ot_over}" style="width:84px"><span>hours past ${settings().otWeekly}.</span></div>
     <p class="small muted" style="margin:0 0 6px 28px">Checked every 30 minutes, counting people still on the clock. One email per person for each level each week.</p>`
       : `<p class="small muted">Overtime alert emails: run the database update first (the yellow bar at the top).</p>`}
-    ${a.problems !== undefined ? `<label class="chk"><input type="checkbox" id="al-p" ${a.problems ? 'checked' : ''}> Clock-in problems: email within 10 minutes when someone can't clock in, with the reason</label>` : ''}
+    ${a.problems !== undefined ? `<label class="chk"><input type="checkbox" id="al-p" ${a.problems ? 'checked' : ''}> Problems: email within 10 minutes when someone can't clock in, or gets an error on an employee page, with the reason</label>` : ''}
     <label>From address (optional)</label><input id="al-f" value="${esc(a.from_addr || '')}" placeholder="Waters Mechanical Time Clock <onboarding@resend.dev>">
     <p class="small muted" style="margin-top:4px">Leave this empty until you verify watersmechanical.net in Resend. Until then Resend only delivers to the email you signed up to Resend with.</p>
     <div class="row" style="margin-top:8px"><button type="button" id="al-save">Save email settings</button></div>
