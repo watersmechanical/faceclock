@@ -3188,7 +3188,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.73';
+const APP_VERSION = '2.74';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -4283,7 +4283,7 @@ async function trucksWeek(out, force) {
   const emps = S.data.employees.filter(e => e.active && e.foreman && e.vz_vehicle);
   if (!emps.length) { out.innerHTML = 'No foreman has a truck set yet. Open Employees, edit the foreman, tick Foreman and choose their truck.'; return; }
   const sites = S.data.sites.filter(s => s.active && s.lat != null && s.lng != null);
-  if (!sites.length) { out.innerHTML = 'No site has a location pin yet. Set the location on each site under Sites so the truck can be matched to the job.'; return; }
+  if (!sites.length) { out.innerHTML = 'No site has a location pin yet. Set the location on each site under Jobs and sites so the truck can be matched to the job.'; return; }
   $('#tw-go').disabled = $('#tw-again').disabled = true;
   try {
     out.innerHTML = 'Loading punches…'; const all = await loadPunches(ymd(ws), ymd(addDays(ws, 6))), rows = [], spd = S.dbv < 33 ? { why: 'Run the database update (yellow bar at the top).' } : {};
@@ -4609,7 +4609,7 @@ function flImportDialog() {
         <div class="tablewrap" style="max-height:260px;overflow:auto"><table><tr><th>Field Log name</th><th>Time clock employee</th><th class="num">Days</th><th class="num">Hours</th></tr>
         ${rows.map(p => `<tr class="${p.emp ? '' : 'muted'}"><td>${esc(p.name)}</td><td>${p.emp ? esc(p.emp.name) : p.known ? 'Not active, left out' : 'Not in the time clock, left out'}</td><td class="num">${p.emp ? p.days : ''}</td><td class="num">${p.hours.toFixed(2)}</td></tr>`).join('')}</table></div>
         <p class="muted">Left out: ${[tally.done && `${tally.done} lines already imported`, tally.clock && `${tally.clock} lines on days the person already has time clock punches`, tally.off && `${tally.off} sick or vacation lines (add those under Time off)`, tally.locked && `${tally.locked} lines in approved, locked weeks`, tally.zero && `${tally.zero} lines with no hours`].filter(Boolean).join('; ') || 'nothing else'}.
-        ${noJob.size ? `<br><span class="err">These jobs are not in the time clock, so their time comes in with no job: ${esc([...noJob].join(', '))}. Add them under Jobs first if you want them tied to the job.</span>` : ''}
+        ${noJob.size ? `<br><span class="err">These jobs are not in the time clock, so their time comes in with no job: ${esc([...noJob].join(', '))}. Add them under Jobs and sites first if you want them tied to the job.</span>` : ''}
         ${long.length ? `<br><span class="err">${long.length} day${long.length === 1 ? ' has' : 's have'} more than 16 hours in Field Log, usually the same day entered twice. They come in the way Field Log has them: ${esc(long.join(', '))}.</span>` : ''}
         <br>Imported time is marked "${FL_NOTE}" and is left out of the Foundation timecard file.</p>`;
       $('#fl-go', el).disabled = !punches.length; $('#fl-go', el).textContent = punches.length ? `Import ${days.size} days` : 'Import';
@@ -5522,7 +5522,7 @@ async function weekReviewNeed(emp) {
 const soon = (p, ms) => Promise.race([p, new Promise(r => setTimeout(() => r({ ask: false, must: false }), ms))]);   // a slow connection doesn't hold anyone up either
 
 /* ===================== admin ===================== */
-const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['trucks', 'Trucks'], ['issues', 'Problems'], ['perdiem', 'Per diem'], ['attend', 'Attendance'], ['emp', 'Employees'], ['sites', 'Sites'], ['jobs', 'Jobs'], ['leave', 'Time off'], ['writeups', 'Write-ups'], ['access', 'Access'], ['settings', 'Settings']];
+const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['trucks', 'Trucks'], ['issues', 'Problems'], ['perdiem', 'Per diem'], ['attend', 'Attendance'], ['emp', 'Employees'], ['jobs', 'Jobs and sites'], ['leave', 'Time off'], ['writeups', 'Write-ups'], ['access', 'Access'], ['settings', 'Settings']];
 const A = { tab: 'time', idleT: null };
 function db() { return S.admin.db; }
 
@@ -5540,7 +5540,7 @@ function renderAdmin(tab) {
   else { $('#ad-out').onclick = signOutDevice; $('#ad-kiosk').onclick = chooseKioskSite; }
   armIdle();
   refreshLeaveBadge(); writeupBadge(); reviewBadge(); issueBadge(); checkSchema(); tryReload();
-  ({ time: tabTime, now: tabNow, trucks: tabTrucks, issues: tabProblems, attend: tabAttendance, perdiem: tabPerDiem, leave: tabLeave, writeups: tabWriteups, emp: tabEmployees, sites: tabSites, jobs: tabJobs, access: tabAccess, settings: tabSettings })[A.tab]();
+  ({ time: tabTime, now: tabNow, trucks: tabTrucks, issues: tabProblems, attend: tabAttendance, perdiem: tabPerDiem, leave: tabLeave, writeups: tabWriteups, emp: tabEmployees, jobs: tabPlaces, access: tabAccess, settings: tabSettings })[A.tab]();
 }
 function armIdle() {
   clearTimeout(A.idleT);
@@ -5562,7 +5562,7 @@ async function backToClock() {
 }
 function chooseKioskSite() {
   const sites = S.data.sites.filter(s => s.active);
-  if (!sites.length) { toast('Add a site first (Sites tab)', 'bad'); return; }
+  if (!sites.length) { toast('Add a site first (Jobs and sites tab)', 'bad'); return; }
   const m = openModal(`${modalHead('Use this device as a time clock')}<p class="muted">Pick the site this device is at. To get back to admin, tap Manager and sign in.</p>
     <label>Site</label><select id="ks">${sites.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select>
     <div class="row" style="margin-top:14px"><button type="button" id="ks-go">Start time clock</button></div>`);
@@ -5861,9 +5861,9 @@ const ISSUE_HELP = {
   ipad_location: 'The iPad couldn\'t confirm it is at the site. Check Location Services on the iPad, or the site\'s pin and allowed distance.',
   punch_refused: 'The database refused this punch, so it was NOT saved. If the week is locked, unlock it in Timesheets. Enter the punch from Clock in/out.',
   phone_location: 'Their phone wouldn\'t share its location. They need Location Services on and allowed for this website.',
-  phone_no_site: 'The job they picked has no site location. Set the Job site under Jobs → Edit.',
-  phone_away: 'Their phone was outside the job site\'s allowed distance. Check the site\'s pin and distance under Sites if they really were there.',
-  phone_no_jobs: 'Their phone was close to a site but outside its allowed distance, so no jobs were listed. Check the site\'s pin and distance under Sites.',
+  phone_no_site: 'The job they picked has no site location. Set the Job site under Jobs and sites → Edit.',
+  phone_away: 'Their phone was outside the job site\'s allowed distance. Check the site\'s pin and distance under Jobs and sites if they really were there.',
+  phone_no_jobs: 'Their phone was close to a site but outside its allowed distance, so no jobs were listed. Check the site\'s pin and distance under Jobs and sites.',
   phone_camera: 'Their phone\'s camera didn\'t start. They need to allow the camera for this website.',
   phone_face_load: 'Face check couldn\'t load on their phone, usually weak signal.',
   phone_face: 'Their phone couldn\'t match their face. Poor light is the usual cause. If it keeps happening, erase their face and set it up again.'
@@ -7009,18 +7009,20 @@ function enrollFace(emp) {
 }
 
 /* ---------- sites + jobs ---------- */
+// Jobs on top, sites under them, on one tab.
+function tabPlaces() { $('#page').innerHTML = '<div id="sl-jobs"></div><div id="sl-sites" style="margin-top:22px"></div>'; tabJobs(); tabSites(); }
 function tabSites() { simpleList('sites', 'Sites', [['name', 'Site name'], ['address', 'Job address']], 'Each iPad belongs to one site. Every punch records the site it was made at. Lock a site to its location so its iPad only works at that address (turn on "Require location" in Settings).'); }
 function tabJobs() { simpleList('jobs', 'Jobs', [['code', 'Job / cost code'], ['name', 'Description']], 'Optional. If you add jobs, employees pick one when they clock in, and timesheets show hours per job. Tie a job to a site when several jobs share one iPad: that iPad then asks "Which job?" and only lists its own jobs.'); }
 function simpleList(table, title, fields, help) {
-  const all = S.data[table];
+  const all = S.data[table], box = $('#sl-' + table) || $('#page');
   const show = table === 'jobs' ? (A.jobShow || 'active') : 'all';
   const rows = all.filter(r => show === 'all' || (show === 'active' ? r.active : !r.active));
   const nA = all.filter(r => r.active).length, cdCol = table === 'jobs' && S.dbv >= 29, ceCol = table === 'jobs' && S.dbv >= 30, dShow = v => v ? esc(parseYmd(String(v).slice(0, 10)).toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })) : '<span class="muted">—</span>';   // contract date, and the end date used on change order requests
-  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">${title}</h2><button type="button" id="sl-add">+ Add</button></div>
+  box.innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">${title}</h2><button type="button" id="sl-add-${table}">+ Add ${title.toLowerCase().replace(/s$/, '')}</button></div>
     <p class="muted small">${help}</p>${table === 'jobs' ? `<div style="margin:0 0 10px"><label for="sl-show">Show</label><select id="sl-show" style="width:auto">
       <option value="active" ${show === 'active' ? 'selected' : ''}>Active only (${nA})</option><option value="inactive" ${show === 'inactive' ? 'selected' : ''}>Inactive only (${all.length - nA})</option><option value="all" ${show === 'all' ? 'selected' : ''}>All jobs (${all.length})</option></select></div>` : ''}<table><tr>${fields.map(f => `<th>${f[1]}</th>`).join('')}${cdCol ? '<th>Contract date</th>' : ''}${ceCol ? '<th>Contract end date</th>' : ''}<th>Status</th><th></th></tr>
     ${rows.map(r => `<tr>${fields.map(f => `<td>${esc(r[f[0]])}</td>`).join('')}${cdCol ? `<td>${dShow(r.contract_date)}</td>` : ''}${ceCol ? `<td>${dShow(r.contract_end_date)}</td>` : ''}<td>${r.active ? 'Active' : '<span class="muted">Inactive</span>'}${table === 'jobs' && Array.isArray(r.cost_codes) && r.cost_codes.length ? ` <span class="pill">${r.cost_codes.length} cost code${r.cost_codes.length > 1 ? 's' : ''}</span>` : ''}${table === 'jobs' ? (jobPlace(r) ? ` <span class="pill blue">${esc(siteName(r.site_id))}</span>` : ` <span class="pill warn">No location: phones can't clock in</span>`) : ''}${table === 'sites' && r.lat != null ? ` <span class="pill blue">Location locked · ${Math.round((r.radius_m || 300) * 3.28)} ft</span>` : ''}</td><td><button type="button" class="sm sec" data-id="${r.id}">Edit</button></td></tr>`).join('') || `<tr><td colspan="${fields.length + 2 + (cdCol ? 1 : 0) + (ceCol ? 1 : 0)}" class="muted">None yet.</td></tr>`}</table></div>`;
-  if ($('#sl-show')) $('#sl-show').onchange = () => { A.jobShow = $('#sl-show').value; tabJobs(); };
+  if (table === 'jobs') $('#sl-show').onchange = () => { A.jobShow = $('#sl-show').value; tabJobs(); };
   const form = r => {
     const m = openModal(`${modalHead((r ? 'Edit ' : 'Add ') + title.toLowerCase().replace(/s$/, ''))}${fields.map(f => `<label>${f[1]}</label><input data-f="${f[0]}" value="${esc(r ? r[f[0]] : '')}">`).join('')}
       ${table === 'jobs' ? `<label>Job site (sets where phones can clock in, and which iPad asks for this job)</label><select data-f="site_id"><option value="">No site: any iPad, no phone clock-in</option>${S.data.sites.filter(s => s.active).map(s => `<option value="${s.id}" ${r && r.site_id === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>` : ''}
@@ -7108,11 +7110,11 @@ function simpleList(table, title, fields, help) {
       }
       const q = r ? db().from(table).update(row).eq('id', r.id) : db().from(table).insert(row);
       const { error } = await q; if (error) return $('#sl-err', m.el).textContent = errMsg(error);
-      await refreshData(); m.close(); simpleList(table, title, fields, help); toast('Saved', 'ok');
+      await refreshData(); m.close(); if ($('#sl-jobs')) { tabJobs(); tabSites(); } else simpleList(table, title, fields, help); toast('Saved', 'ok');
     };
   };
-  $('#sl-add').onclick = () => form(null);
-  $$('[data-id]').forEach(b => b.onclick = () => form(S.data[table].find(x => x.id === b.dataset.id)));
+  $('#sl-add-' + table).onclick = () => form(null);
+  $$('[data-id]', box).forEach(b => b.onclick = () => form(S.data[table].find(x => x.id === b.dataset.id)));
 }
 
 /* ---------- access ---------- */
@@ -7134,7 +7136,7 @@ async function tabAccess() {
       if (x.error) return $('#ac-err').textContent = errMsg(x.error);
       toast('Phone clock-in set up', 'ok'); return tabAccess();
     }
-    if (role === 'site' && !$('#ac-s').value) return $('#ac-err').textContent = S.data.sites.length ? 'Choose the site this iPad is at.' : 'Add a site first (Sites tab).';
+    if (role === 'site' && !$('#ac-s').value) return $('#ac-err').textContent = S.data.sites.length ? 'Choose the site this iPad is at.' : 'Add a site first (Jobs and sites tab).';
     const r = await db().rpc('grant_access', { p_email: $('#ac-e').value.trim(), p_role: role, p_site: role === 'site' ? $('#ac-s').value : null });
     if (r.error) return $('#ac-err').textContent = errMsg(r.error);
     toast('Access given', 'ok'); tabAccess();
