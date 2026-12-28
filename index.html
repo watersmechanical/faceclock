@@ -2784,8 +2784,11 @@ end $$;
 revoke all on function public.web_save_face(text, text, jsonb, text, text, text) from public;
 grant execute on function public.web_save_face(text, text, jsonb, text, text, text) to anon, authenticated;
 
+-- The job that sick time, vacation and other time off is charged to (added in version 2.63). Empty = the job the person has been clocking in at.
+alter table public.leave_requests add column if not exists job_id uuid references public.jobs(id) on delete set null;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 34 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 35 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -2794,7 +2797,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.62';
+const APP_VERSION = '2.63';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -4679,7 +4682,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday' };   // employees can only ask for Sick; the office adds the others
-const SCHEMA_VERSION = 34;
+const SCHEMA_VERSION = 35;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -4711,7 +4714,7 @@ function wireLeaveForm(m, emp, db, extra = {}) {
       if ((parseYmd(e) - parseYmd(s)) / 864e5 > 31) return err('Requests can cover up to 31 days. Send two requests for longer.');
       if (!(h > 0 && h <= 24)) return err('Hours per day must be between 1 and 24.');
       $('#lv-go', el).disabled = true;
-      const r = await db.from('leave_requests').insert({ employee_id: emp.id, kind: $('#lv-k', el).value, start_date: s, end_date: e, hours_per_day: h, note: $('#lv-n', el).value.trim() || null, ...extra });
+      const r = await db.from('leave_requests').insert({ employee_id: emp.id, kind: $('#lv-k', el).value, start_date: s, end_date: e, hours_per_day: h, note: $('#lv-n', el).value.trim() || null, ...(typeof extra === 'function' ? extra() : extra) });
       if (r.error) { $('#lv-go', el).disabled = false; return err(isNetErr(r.error) ? 'No internet right now. Try again in a little while.' : errMsg(r.error)); }
       m.close(); toast('Request sent to the office', 'ok', 4000); res(true);
     };
@@ -4731,6 +4734,17 @@ function mobileLeave(emp) {
 }
 
 /* admin: requests tab */
+// The last job each person clocked in at, for showing where time off goes when no job is picked.
+async function lastJobs(ids, days = 60) {
+  const out = {}; if (!ids.length) return out;
+  const p = await fetchAll(() => db().from('punches').select('id,employee_id,job_id,ts').eq('kind', 'in').not('job_id', 'is', null).in('employee_id', ids).gte('ts', addDays(new Date(), -days).toISOString()).order('ts', { ascending: false }).order('id')).catch(() => []);
+  for (const x of p) if (!out[x.employee_id]) out[x.employee_id] = x.job_id;
+  return out;
+}
+function leaveJobOptions(cur, autoJob) {
+  const list = S.data.jobs.filter(j => j.active || j.id === cur).slice().sort((a, b) => String(a.code).localeCompare(String(b.code), undefined, { numeric: true }));
+  return `<option value="">Automatic${autoJob ? ': ' + esc((S.data.jobs.find(j => j.id === autoJob) || {}).code || '?') : ''}</option>${list.map(j => `<option value="${j.id}" ${j.id === cur ? 'selected' : ''}>${esc(j.code)}${j.name ? ' · ' + esc(j.name) : ''}</option>`).join('')}`;
+}
 async function pendingLeaveCount() {
   const r = await db().from('leave_requests').select('id', { count: 'exact', head: true }).eq('status', 'pending');
   return r.error ? 0 : r.count || 0;
@@ -4744,7 +4758,11 @@ async function tabLeave() {
       $('#lv-f', m.el).innerHTML = leaveFormHTML(emp).replace(/^[\s\S]*?<\/div>/, '').replace('Send request', 'Add as approved');
       $$('[data-close]', m.el).forEach(b => b.onclick = () => m.close());
       $('#lv-k', m.el).innerHTML = Object.entries(LEAVE_KIND).filter(([k]) => k !== 'holiday' || S.dbv >= 32).map(([k, l]) => `<option value="${k}">${l}</option>`).join('');   // the office can add every kind; employees only see Sick
-      wireLeaveForm(m, emp, db(), { status: 'approved', decided_at: new Date().toISOString(), decision_note: 'Added by office' }).then(tabLeave);
+      if (S.dbv >= 35) {
+        $('#lv-n', m.el).insertAdjacentHTML('afterend', `<label for="lv-job">Job</label><select id="lv-job">${leaveJobOptions(null)}</select><div class="small muted" style="margin-top:4px">The job this time is charged to in the Foundation file.</div>`);
+        lastJobs([emp.id]).then(l => { const c = $('#lv-job', m.el), j = l[emp.id]; if (!c || c.value || $('#lv-emp', m.el).value !== emp.id) return; c.innerHTML = leaveJobOptions(j && S.data.jobs.some(x => x.id === j && x.active) ? j : null, j); });
+      }
+      wireLeaveForm(m, emp, db(), () => ({ status: 'approved', decided_at: new Date().toISOString(), decision_note: 'Added by office', ...(S.dbv >= 35 ? { job_id: $('#lv-job', m.el).value || null } : {}) })).then(tabLeave);
     };
     $('#lv-emp', m.el).onchange = draw; draw();
   };
@@ -4752,13 +4770,15 @@ async function tabLeave() {
   if (r.error) { $('#lv-list').innerHTML = `<div class="err">${esc(errMsg(r.error))}</div>`; return; }
   const dq = await db().from('leave_docs').select('id,request_id,mime');
   const docs = {}; for (const d of (dq.data || [])) (docs[d.request_id] = docs[d.request_id] || []).push(d);
+  const jobsOn = S.dbv >= 35, last = jobsOn ? await lastJobs([...new Set(r.data.filter(x => !x.job_id).map(x => x.employee_id))]) : {};
+  if (!$('#lv-list')) return;
   const pending = r.data.filter(x => x.status === 'pending'), done = r.data.filter(x => x.status !== 'pending');
-  const row = (x, act) => `<tr><td><b>${esc((empById(x.employee_id) || {}).name || '?')}</b></td><td>${LEAVE_KIND[x.kind]}</td><td>${esc(leaveDates(x))}</td><td class="num">${Number(x.hours_per_day)} h/day</td><td class="small">${esc(x.note || '')}${(docs[x.id] || []).map((d, i) => ` <button type="button" class="sm sec" data-doc="${d.id}">Doctor's note${(docs[x.id].length > 1) ? ' ' + (i + 1) : ''}</button>`).join('')}</td><td class="small muted">${esc(fmtDT(x.created_at))}</td>
+  const row = (x, act) => `<tr><td><b>${esc((empById(x.employee_id) || {}).name || '?')}</b></td><td>${LEAVE_KIND[x.kind]}</td><td>${esc(leaveDates(x))}</td><td class="num">${Number(x.hours_per_day)} h/day</td>${jobsOn ? `<td>${x.status === 'denied' ? '' : `<select data-lvjob="${x.id}" aria-label="Job" style="max-width:220px">${leaveJobOptions(x.job_id, last[x.employee_id])}</select>`}</td>` : ''}<td class="small">${esc(x.note || '')}${(docs[x.id] || []).map((d, i) => ` <button type="button" class="sm sec" data-doc="${d.id}">Doctor's note${(docs[x.id].length > 1) ? ' ' + (i + 1) : ''}</button>`).join('')}</td><td class="small muted">${esc(fmtDT(x.created_at))}</td>
     <td style="white-space:nowrap">${act ? `<button type="button" class="sm ok" data-ap="${x.id}">Approve</button> <button type="button" class="sm danger" data-dn="${x.id}">Deny</button> <button type="button" class="ghost sm" data-lvdel="${x.id}" title="Remove it completely, as if it was never entered">Delete</button>` : `${x.status === 'approved' ? '<span class="pill ok">Approved</span>' : '<span class="pill bad">Denied</span>'} <span class="small muted">${esc(x.decision_note || '')}</span> <button type="button" class="ghost sm" data-undo="${x.id}">Change</button> <button type="button" class="ghost sm" data-lvdel="${x.id}" title="Remove it completely, as if it was never entered">Delete</button>`}</td></tr>`;
   $('#lv-list').classList.remove('muted');
-  $('#lv-list').innerHTML = `<h3>Waiting for you (${pending.length})</h3>${pending.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th>Type</th><th>Dates</th><th class="num">Hours</th><th>Reason</th><th>Sent</th><th></th></tr>${pending.map(x => row(x, true)).join('')}</table></div>` : '<p class="muted">Nothing waiting.</p>'}
-    <h3>Decided (last 4 months)</h3>${done.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th>Type</th><th>Dates</th><th class="num">Hours</th><th>Reason</th><th>Sent</th><th></th></tr>${done.map(x => row(x, false)).join('')}</table></div>` : '<p class="muted">None yet.</p>'}
-    <p class="small muted">Approved time off shows on Timesheets and in the exports as Sick, Vacation, Holiday and Other time off, and is added into Total with time off. Entered one by mistake? Click <b>Delete</b> to remove it completely; nothing shows to the employee. <b>Deny</b> is for a real request you are turning down.</p>`;
+  $('#lv-list').innerHTML = `<h3>Waiting for you (${pending.length})</h3>${pending.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th>Type</th><th>Dates</th><th class="num">Hours</th>${jobsOn ? '<th>Job</th>' : ''}<th>Reason</th><th>Sent</th><th></th></tr>${pending.map(x => row(x, true)).join('')}</table></div>` : '<p class="muted">Nothing waiting.</p>'}
+    <h3>Decided (last 4 months)</h3>${done.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th>Type</th><th>Dates</th><th class="num">Hours</th>${jobsOn ? '<th>Job</th>' : ''}<th>Reason</th><th>Sent</th><th></th></tr>${done.map(x => row(x, false)).join('')}</table></div>` : '<p class="muted">None yet.</p>'}
+    <p class="small muted">Approved time off shows on Timesheets and in the exports as Sick, Vacation, Holiday and Other time off, and is added into Total with time off. Entered one by mistake? Click <b>Delete</b> to remove it completely; nothing shows to the employee. <b>Deny</b> is for a real request you are turning down.${jobsOn ? ' <b>Job</b> is where the time goes in the Foundation file. Automatic uses the job they worked most in the dates you export, or the last one they clocked in at.' : ''}</p>`;
   const decide = async (id, status) => {
     const note = status === 'denied' ? await askNote('Deny request', 'Reason (optional, the employee sees it)') : '';
     if (note === null) return;
@@ -4774,6 +4794,10 @@ async function tabLeave() {
     const bin = atob(q.data.data.split(',')[1]); const arr = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
     w.location.href = URL.createObjectURL(new Blob([arr], { type: q.data.mime }));
   });
+  $$('[data-lvjob]').forEach(c => { let was = c.value; c.onchange = async () => {
+    c.disabled = true; const u = await db().from('leave_requests').update({ job_id: c.value || null }).eq('id', c.dataset.lvjob); c.disabled = false;
+    if (u.error) { c.value = was; return toast(errMsg(u.error), 'bad'); } was = c.value; toast('Job saved', 'ok');
+  }; });
   $$('[data-ap]').forEach(b => b.onclick = () => decide(b.dataset.ap, 'approved'));
   $$('[data-dn]').forEach(b => b.onclick = () => decide(b.dataset.dn, 'denied'));
   $$('[data-lvdel]').forEach(b => b.onclick = async () => {
@@ -5131,24 +5155,26 @@ async function deletedPunches() {
     : '<p class="muted">No deleted punches yet.</p>';
 }
 // One line per employee, day, job, cost code and earn code, ready for Foundation's Enter Timecards → Import.
-// Approved sick time, vacation and holiday pay go in the Foundation file too, on the job the person has been clocking in at:
+// Approved sick time, vacation and holiday pay go in the Foundation file too, on the job picked under Time off. With none picked, on the job the person has been clocking in at:
 // the job they worked most in these dates, or the last job they clocked in at if they were out the whole time.
 async function fdnSickLines(ts, st) {
   const out = [], codes = { sick: st.fdnSick == null ? 'SICK' : String(st.fdnSick).trim(), vacation: st.fdnVac == null ? 'VAC' : String(st.fdnVac).trim(), holiday: st.fdnHol == null ? 'HOL' : String(st.fdnHol).trim() }, kinds = Object.keys(codes).filter(k => codes[k]); if (!kinds.length) return out;
-  const r = await db().from('leave_requests').select('employee_id,kind,start_date,end_date,hours_per_day').eq('status', 'approved').in('kind', kinds).lte('start_date', A.to).gte('end_date', A.from);
+  const r = await db().from('leave_requests').select('employee_id,kind,start_date,end_date,hours_per_day' + (S.dbv >= 35 ? ',job_id' : '')).eq('status', 'approved').in('kind', kinds).lte('start_date', A.to).gte('end_date', A.from);
   if (r.error) throw r.error;
   const lastJob = {};
   for (const x of r.data) {
     const emp = empById(x.employee_id); if (!emp) continue;
-    if (!(x.employee_id in lastJob)) {
+    const key = x.employee_id + '|' + (x.job_id || '');   // with a job picked, only its cost code is looked up
+    if (!(key in lastJob)) {
       const t = ts.find(y => y.emp.id === x.employee_id), by = new Map();
-      for (const s of (t ? t.shifts : [])) { if (!s.job || !s.workMin || ymd(s.in) < A.from || ymd(s.in) > A.to) continue; const k = s.job + '|' + (s.cc || ''); by.set(k, (by.get(k) || 0) + s.workMin); }
+      for (const s of (t ? t.shifts : [])) { if (!s.job || !s.workMin || (x.job_id && s.job !== x.job_id) || ymd(s.in) < A.from || ymd(s.in) > A.to) continue; const k = s.job + '|' + (s.cc || ''); by.set(k, (by.get(k) || 0) + s.workMin); }
       let best = [...by.entries()].sort((a, b) => b[1] - a[1])[0], pick = best ? { job: best[0].split('|')[0], cc: best[0].split('|')[1] } : null;
-      if (!pick) { const q = await db().from('punches').select('job_id,cost_code,ts').eq('employee_id', x.employee_id).eq('kind', 'in').not('job_id', 'is', null).lte('ts', addDays(parseYmd(A.to), 1).toISOString()).order('ts', { ascending: false }).limit(1);
+      if (!pick) { let q = db().from('punches').select('job_id,cost_code,ts').eq('employee_id', x.employee_id).eq('kind', 'in'); q = x.job_id ? q.eq('job_id', x.job_id) : q.not('job_id', 'is', null);
+        q = await q.lte('ts', addDays(parseYmd(A.to), 1).toISOString()).order('ts', { ascending: false }).limit(1);
         if (!q.error && q.data && q.data[0]) pick = { job: q.data[0].job_id, cc: q.data[0].cost_code || '' }; }
-      lastJob[x.employee_id] = pick;
+      lastJob[key] = pick || (x.job_id ? { job: x.job_id, cc: '' } : null);
     }
-    const pick = lastJob[x.employee_id], j = pick ? S.data.jobs.find(y => y.id === pick.job) : null;
+    const pick = lastJob[key], j = pick ? S.data.jobs.find(y => y.id === pick.job) : null;
     const s0 = x.start_date > A.from ? x.start_date : A.from, e0 = x.end_date < A.to ? x.end_date : A.to;
     for (let d = parseYmd(s0); ymd(d) <= e0; d = addDays(d, 1)) out.push({ day: ymd(d), emp, job: j ? j.code : '', cc: (pick && pick.cc) || st.fdnCC || '', earn: codes[x.kind], min: Math.round(Number(x.hours_per_day) * 60) });
   }

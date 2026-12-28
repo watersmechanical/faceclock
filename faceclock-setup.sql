@@ -2676,8 +2676,11 @@ end $$;
 revoke all on function public.web_save_face(text, text, jsonb, text, text, text) from public;
 grant execute on function public.web_save_face(text, text, jsonb, text, text, text) to anon, authenticated;
 
+-- The job that sick time, vacation and other time off is charged to (added in version 2.63). Empty = the job the person has been clocking in at.
+alter table public.leave_requests add column if not exists job_id uuid references public.jobs(id) on delete set null;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 34 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 35 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
