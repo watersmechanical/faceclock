@@ -1733,7 +1733,7 @@ begin
    where i.at > now() - interval '24 hours' and (p_force or i.emailed_at is null) and i.code not in ('web_form', 'web_pin');
   if v_total = 0 and not p_force then return 'nothing new'; end if;
   for r in
-    select i.at, i.device, i.message, e.name as emp, s.name as site, i.detail ->> 'closest' as closest, i.detail ->> 'typed' as typed, i.detail ->> 'guess' as guess,
+    select i.at, i.device, i.message, e.name as emp, s.name as site, i.detail ->> 'closest' as closest, i.detail ->> 'typed' as typed, i.detail ->> 'guess' as guess, i.detail ->> 'maybe' as maybe,
       case i.detail ->> 'page' when 'timeoff' then 'Sick leave' when 'ticket' then 'Delivery ticket' when 'writeup' then 'Write-up' when 'sign' then 'Signing a write-up' when 'mytime' then 'Approve my hours' when 'newhire' then 'New hire sign-up' when 'forms' then 'Onboarding and update my info' end as page
     from public.clock_issues i
     left join public.employees e on e.id = i.employee_id
@@ -1744,7 +1744,7 @@ begin
     n := n + 1;
     v_list := v_list || '<li><b>' || to_char(r.at at time zone tz, 'Dy HH12:MI AM') || '</b> · ' ||
       fc_html(case when r.device = 'web' then coalesce(r.page, 'Website') when r.device = 'phone' then 'Phone' else coalesce(r.site, 'iPad') end) || ' · <b>' ||
-      fc_html(coalesce(r.emp, case when r.closest is not null then case when r.guess = 'true' then 'Probably ' when r.device = 'web' then '' else 'Maybe ' end || r.closest when r.typed is not null then r.typed || ' (name they typed)' else 'Unknown person' end)) || '</b><br>' ||
+      fc_html(coalesce(r.emp, case when r.closest is not null then case when r.maybe = 'true' then 'Maybe ' when r.guess = 'true' then 'Probably ' when r.device = 'web' then '' else 'Maybe ' end || r.closest when r.typed is not null then r.typed || ' (name they typed)' else 'Unknown person' end)) || '</b><br>' ||
       fc_html(r.message) || '</li>';
   end loop;
   if not public.fc_send(
@@ -2899,6 +2899,12 @@ begin
     if v_maybe is null then select (detail ->> 'closest_id')::uuid into v_maybe from public.clock_issues where device = 'web' and code = 'web_pin' and at = now() and detail ? 'signin' limit 1; end if;
   end if;
   insert into public.web_attempts (emp_code, ok, emp_id, fn) values (v_code, emp is not null, coalesce(emp, v_maybe), public.fc_web_fn());
+  if emp is not null then
+    begin
+      insert into public.web_seen (employee_id, ip) select emp, k from (select public.fc_ip_key(public.fc_req_ip()) k) q where k is not null on conflict (employee_id, ip) do update set last_at = now();
+      delete from public.web_seen where last_at < now() - interval '45 days';
+    exception when others then null; end;   -- never stops anyone from signing in
+  end if;
 end $$;
 revoke all on function public.web_check_employee(text, text) from public, anon, authenticated;
 
@@ -2924,7 +2930,7 @@ begin
   if n = 0 and not p_force then return 'nothing new'; end if;
   if not public.fc_send('Time clock: ' || case when n = 0 then 'no sick time requests waiting' when n = 1 then 'a sick time request is waiting' else n || ' sick time requests are waiting' end,
       '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Waiting for you to approve</h3>' || case when n > 0 then '<ul>' || v_list || '</ul>' else '<p>Nothing is waiting.</p>' end ||
-      '<p>Approve or deny it on the <b>Time off</b> tab.</p><p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then return 'email not set up'; end if;
+      '<p>Approve or deny it under <b>Employees</b>, then <b>Time off</b>.</p><p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then return 'email not set up'; end if;
   if not p_force then update public.leave_requests set emailed_at = now() where id = any(v_ids); end if;
   return 'sent';
 end $$;
@@ -3092,7 +3098,7 @@ begin
   if not public.fc_send('Time clock: ' || case when n = 0 and v_signed <> '' then 'an employee answered a write-up' when n = 0 then 'no write-ups waiting' when n = 1 then 'a write-up is waiting' else n || ' write-ups are waiting' end,
       '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Write-ups from foremen</h3>' || case when n > 0 then '<ul>' || v_list || '</ul>' else '<p>Nothing new from a foreman.</p>' end ||
       case when v_signed <> '' then '<h3 style="margin:0 0 6px">Signatures</h3><ul>' || v_signed || '</ul>' else '' end ||
-      '<p>Read and file them on the <b>Write-ups</b> tab.</p><p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then return 'email not set up'; end if;
+      '<p>Read and file them under <b>Employees</b>, then <b>Write-ups</b>.</p><p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then return 'email not set up'; end if;
   if not p_force then update public.writeups set emailed_at = now() where id = any(v_ids); update public.writeups set sign_emailed_at = now() where id = any(v_sids); end if;
   return 'sent';
 end $$;
@@ -3192,8 +3198,55 @@ end $$;
 revoke all on function public.review_issues(uuid[], boolean) from public, anon;
 grant execute on function public.review_issues(uuid[], boolean) to authenticated;
 
+-- ===== Version 2.77: the internet address behind a problem on a web page =====
+-- Each good sign-in remembers the person's internet address for 45 days. When a problem comes in with no name, the address is
+-- compared with those. Only the office can see any of it.
+create table if not exists public.web_seen (
+  employee_id uuid not null references public.employees(id) on delete cascade,
+  ip          text not null,
+  last_at     timestamptz not null default now(),
+  primary key (employee_id, ip)
+);
+create index if not exists web_seen_ip on public.web_seen (ip);
+alter table public.web_seen enable row level security;   -- no policies: nobody reads it directly
+revoke all on public.web_seen from anon, authenticated;
+create or replace function public.fc_req_ip() returns text language plpgsql stable set search_path = public as $$
+declare hd jsonb; a inet;
+begin
+  hd := nullif(current_setting('request.headers', true), '')::jsonb;
+  a := trim(coalesce(nullif(hd ->> 'cf-connecting-ip', ''), nullif(split_part(hd ->> 'x-forwarded-for', ',', 1), ''), nullif(hd ->> 'x-real-ip', '')))::inet;
+  return host(a);
+exception when others then return null; end $$;
+-- Newer addresses change their last half all the time, so only the first half is compared.
+create or replace function public.fc_ip_key(p_ip text) returns text language plpgsql immutable set search_path = public as $$
+begin return case when family(p_ip::inet) = 6 then host(network(set_masklen(p_ip::inet, 64))) else host(p_ip::inet) end; exception when others then return null; end $$;
+create or replace function public.fc_req_phone() returns text language plpgsql stable set search_path = public as $$
+declare ua text;
+begin
+  ua := nullif(current_setting('request.headers', true), '')::jsonb ->> 'user-agent';
+  return case when ua ilike '%iphone%' then 'iPhone' when ua ilike '%ipad%' then 'iPad' when ua ilike '%android%' then 'Android' when ua ilike '%windows%' then 'Windows computer' when ua ilike '%macintosh%' then 'Mac or iPad' end;
+exception when others then return null; end $$;
+create or replace function public.fc_issue_ip() returns trigger language plpgsql security definer set search_path = public as $$
+declare v_ip text; v_who text; v_ids uuid[];
+begin
+  if new.device <> 'web' then return new; end if;
+  v_ip := public.fc_req_ip();
+  new.detail := coalesce(new.detail, '{}'::jsonb) || jsonb_strip_nulls(jsonb_build_object('ip', v_ip, 'phone', public.fc_req_phone()));
+  if v_ip is not null and not (new.detail ? 'closest') and not (new.detail ? 'typed') then
+    select array_agg(id), string_agg(name, ' or ' order by name) into v_ids, v_who from
+      (select e.id, e.name from public.web_seen w join public.employees e on e.id = w.employee_id where w.ip = public.fc_ip_key(v_ip) and e.active and w.last_at > now() - interval '45 days' order by w.last_at desc limit 4) q;
+    if cardinality(v_ids) between 1 and 3 then   -- more than three is a shared connection, like the job site Wi-Fi
+      new.detail := new.detail || jsonb_strip_nulls(jsonb_build_object('closest', left(v_who, 200), 'closest_id', case when cardinality(v_ids) = 1 then v_ids[1] end, 'ids', case when cardinality(v_ids) > 1 then to_jsonb(v_ids) end, 'maybe', true, 'by_ip', true));
+    elsif cardinality(v_ids) > 3 then new.detail := new.detail || '{"shared": true}'; end if;
+  end if;
+  return new;
+exception when others then return new; end $$;
+revoke all on function public.fc_req_ip(), public.fc_ip_key(text), public.fc_req_phone(), public.fc_issue_ip() from public, anon, authenticated;
+drop trigger if exists fc_issue_ip on public.clock_issues;
+create trigger fc_issue_ip before insert on public.clock_issues for each row execute function public.fc_issue_ip();
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 43 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 44 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -3202,7 +3255,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.76';
+const APP_VERSION = '2.77';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5094,7 +5147,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday', smwdp: 'SMWDP' };   // employees can only ask for Sick; the office adds the others
-const SCHEMA_VERSION = 43;
+const SCHEMA_VERSION = 44;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -5162,7 +5215,9 @@ async function pendingLeaveCount() {
   return r.error ? 0 : r.count || 0;
 }
 async function tabLeave() {
-  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Time-off requests</h2><button type="button" class="sec" id="lv-add">+ Add for an employee</button></div><div id="lv-list" class="muted" style="margin-top:10px">Loading…</div></div>`;
+  A.empView = 'leave';
+  $('#page').innerHTML = `${peopleNav()}<div class="card"><div class="row"><h2 class="grow" style="margin:0">Time-off requests</h2><button type="button" class="sec" id="lv-add">+ Add for an employee</button></div><div id="lv-list" class="muted" style="margin-top:10px">Loading…</div></div>`;
+  wirePeopleNav();
   $('#lv-add').onclick = () => {
     const m = openModal(`${modalHead('Add time off')}<label>Employee</label><select id="lv-emp">${S.data.employees.filter(e => e.active).map(e => `<option value="${e.id}">${esc(e.name)}</option>`).join('')}</select><div id="lv-f"></div>`, { sticky: true });
     const draw = () => {
@@ -5231,7 +5286,7 @@ function askNote(title, label) {
 }
 async function refreshLeaveBadge() {
   const n = await pendingLeaveCount();
-  const b = $('[data-tab=leave]'); if (b) b.innerHTML = 'Time off' + (n ? ` <span class="pill warn">${n}</span>` : '');
+  A.nLeave = n; peopleBadge();
 }
 // approved leave hours per employee inside [from, to]
 async function leaveHours(fromYmd, toYmd) {
@@ -5257,17 +5312,19 @@ const WU_COLS = 'id,employee_id,employee_name,wdate,level,offenses,other,descrip
 async function writeupBadge() {
   if ((await dbVersion()) < 40) return;
   const r = await db().from('writeups').select('id', { count: 'exact', head: true }).eq('status', 'review');
-  const b = $('[data-tab=writeups]'); if (b && !r.error) b.innerHTML = 'Write-ups' + (r.count ? ` <span class="pill warn">${r.count}</span>` : '');
+  if (!r.error) { A.nWu = r.count || 0; peopleBadge(); }
 }
 const wuOffText = w => WU_OFF.filter(([k]) => (w.offenses || []).includes(k)).map(([k, l]) => k === 'other' ? 'Other: ' + (w.other || '') : l).join(', ');
 const wuSigned = w => w.refused ? (w.wit_signed_at || w.wit_sig ? 'Refused, witness signed' : w.emp_signed_how === 'refused' ? 'Refused on their phone' : 'Refused, needs a witness') : w.emp_signed_at || w.emp_sig ? (w.emp_signed_how === 'phone' ? 'Signed on their phone' : 'Signed') : w.sign_request_at ? (w.emp_viewed_at ? 'Opened it, not signed yet' : 'Waiting on their phone') : w.level === 'verbal' ? 'Not needed' : 'Not signed';
 async function tabWriteups() {
   A.wuShow = A.wuShow || 'open'; A.wuEmp = A.wuEmp || '';
-  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Write-ups</h2><button type="button" id="wu-new">+ New write-up</button></div>
+  A.empView = 'writeups';
+  $('#page').innerHTML = `${peopleNav()}<div class="card"><div class="row"><h2 class="grow" style="margin:0">Write-ups</h2><button type="button" id="wu-new">+ New write-up</button></div>
     <div class="row" style="margin-top:8px"><div><label>Who</label><select id="wu-emp"><option value="">Everyone</option>${[...S.data.employees].sort((a, b) => a.name.localeCompare(b.name)).map(e => `<option value="${e.id}" ${A.wuEmp === e.id ? 'selected' : ''}>${esc(e.name)}${e.active ? '' : ' (inactive)'}</option>`).join('')}</select></div>
       <div><label>Show</label><select id="wu-show">${[['open', 'All but voided'], ['review', 'New from foremen'], ['draft', 'Not finished'], ['filed', 'Filed'], ['all', 'Everything']].map(([k, l]) => `<option value="${k}" ${A.wuShow === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div></div>
     <p class="small muted">Only office logins can see these. Foremen send them in from <b>${esc(location.host)}/writeup</b> with their last 4 and PIN. They can only write them, not look at anyone's past ones. An employee who was asked to sign on their own phone does it at <b>${esc(location.host)}/sign</b>.</p>
     <div id="wu-out" class="tablewrap muted">Loading…</div></div>`;
+  wirePeopleNav();
   $('#wu-new').onclick = () => writeupForm(null); $('#wu-emp').onchange = () => { A.wuEmp = $('#wu-emp').value; tabWriteups(); }; $('#wu-show').onchange = () => { A.wuShow = $('#wu-show').value; tabWriteups(); };
   const out = $('#wu-out');
   if ((await dbVersion()) < 40) { $('#wu-new').disabled = true; out.textContent = 'Run the database update first (the yellow bar at the top), then come back here.'; return; }
@@ -5345,7 +5402,7 @@ async function writeupForm(w, pre) {
     LS.set('fc.wuMgr', row.manager); $('#wf-go', m.el).disabled = $('#wf-save', m.el).disabled = true;
     const r = w ? await db().from('writeups').update(row).eq('id', w.id).select('id').single() : await db().from('writeups').insert(row).select('id').single();
     if (r.error) { $('#wf-go', m.el).disabled = $('#wf-save', m.el).disabled = false; return err(errMsg(r.error)); }
-    m.close(); tabWriteups(); if (!sign) return toast('Saved. Finish it any time from the Write-ups tab.', 'ok');
+    m.close(); tabWriteups(); if (!sign) return toast('Saved. Finish it any time from Employees → Write-ups.', 'ok');
     const g = await askSign(`${row.manager}, sign here`, { ...row }, false); if (g) { const u = await db().from('writeups').update({ mgr_sig: g.sig }).eq('id', r.data.id); if (u.error) return toast(errMsg(u.error), 'bad'); tabWriteups(); openWriteup(r.data.id); }
   };
   $('#wf-save', m.el).onclick = () => save(false); $('#wf-go', m.el).onclick = () => save(true);
@@ -5536,11 +5593,14 @@ async function weekReviewNeed(emp) {
 const soon = (p, ms) => Promise.race([p, new Promise(r => setTimeout(() => r({ ask: false, must: false }), ms))]);   // a slow connection doesn't hold anyone up either
 
 /* ===================== admin ===================== */
-const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['trucks', 'Trucks'], ['issues', 'Problems'], ['perdiem', 'Per diem'], ['emp', 'Employees'], ['jobs', 'Jobs and sites'], ['leave', 'Time off'], ['writeups', 'Write-ups'], ['access', 'Access'], ['settings', 'Settings']];
+const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['trucks', 'Trucks'], ['issues', 'Problems'], ['emp', 'Employee list / Attendance'], ['jobs', 'Jobs and sites'], ['settings', 'Settings']];
 const A = { tab: 'time', idleT: null };
 function db() { return S.admin.db; }
 
+// Screens that now live inside another tab: [tab, view].
+const INSIDE = { attend: ['emp', 'attend'], leave: ['emp', 'leave'], writeups: ['emp', 'writeups'], perdiem: ['time'], access: ['settings'] };
 function renderAdmin(tab) {
+  if (INSIDE[tab]) { const [t, v] = INSIDE[tab]; tab = t; if (v) A.empView = v; }
   S.view = 'admin'; if (tab) A.tab = tab;
   const st = settings(); const temp = S.admin.temp;
   $('#app').innerHTML = `<div class="topbar"><span class="brand">FaceClock</span><span style="color:#94a3b8">${esc(st.company || '')}</span><span class="grow"></span>
@@ -5554,7 +5614,7 @@ function renderAdmin(tab) {
   else { $('#ad-out').onclick = signOutDevice; $('#ad-kiosk').onclick = chooseKioskSite; }
   armIdle();
   refreshLeaveBadge(); writeupBadge(); reviewBadge(); issueBadge(); checkSchema(); tryReload();
-  ({ time: tabTime, now: tabNow, trucks: tabTrucks, issues: tabProblems, perdiem: tabPerDiem, leave: tabLeave, writeups: tabWriteups, emp: tabPeople, jobs: tabPlaces, access: tabAccess, settings: tabSettings })[A.tab]();
+  ({ time: tabTime, now: tabNow, trucks: tabTrucks, issues: tabProblems, emp: tabPeople, jobs: tabPlaces, settings: tabSettings })[A.tab]();
 }
 function armIdle() {
   clearTimeout(A.idleT);
@@ -5619,7 +5679,9 @@ async function tabTime() {
       <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="t-csv1">Export summary</button><button type="button" class="sec" id="t-csv2">Export shifts</button><button type="button" class="sec" id="t-fdn">Export for Foundation</button><button type="button" class="ghost" id="t-del">Deleted punches</button></div>
     </div><div id="t-lock"></div></div>
     <div id="t-ot"></div>
-    <div class="card" style="margin-top:14px"><div id="t-out" class="tablewrap muted">Loading…</div></div><div id="jh-box"></div>`;
+    <div class="card" style="margin-top:14px"><div id="t-out" class="tablewrap muted">Loading…</div></div><div id="jh-box"></div>
+    <details class="card" id="pd-box" style="margin-top:22px" ${A.pdOpen ? 'open' : ''}><summary style="cursor:pointer"><h2 style="display:inline;margin:0">Per diem</h2> <span class="muted small">days worked by trade</span></summary><div id="pd-in" style="margin-top:12px"></div></details>`;
+  $('#pd-box').ontoggle = () => { A.pdOpen = $('#pd-box').open; if (A.pdOpen && !$('#pd-out')) tabPerDiem(); };
   $('#t-del').onclick = deletedPunches;
   const reload = () => { A.from = $('#t-from').value; A.to = $('#t-to').value; A.site = $('#t-site').value; tabTime(); };
   $('#t-from').onchange = reload; $('#t-to').onchange = reload; $('#t-site').onchange = reload;
@@ -5716,9 +5778,9 @@ async function payrollItems(ts) {
   const noNo = new Map([...names(t => mine(t).some(s => s.workMin) && !t.emp.emp_code), ...offBy(x => !x.emp.emp_code)].map(x => [x.id, x]));
   add([...noNo.values()], 'No employee number', 'Everyone has an employee number', 'Add it under Employees → Edit so Foundation can match them.');
   add(names(t => mine(t).some(s => s.workMin && !s.job)), 'Hours with no job', 'All hours have a job', 'Tap a name to add the job.');
-  const nj = offBy(x => !x.job); if (nj.length) add(nj, 'Time off with no job', '', 'Pick the job on the Time off tab.');
+  const nj = offBy(x => !x.job); if (nj.length) add(nj, 'Time off with no job', '', 'Pick the job under Employees → Time off.');
   const q = await db().from('leave_requests').select('employee_id').eq('status', 'pending').lte('start_date', A.to).gte('end_date', A.from);
-  if (!q.error) add([...new Set(q.data.map(x => x.employee_id))].map(id => ({ id, name: (empById(id) || {}).name || '?' })), 'Sick time waiting for you to approve', 'No time off waiting for approval', 'It is not in the file until you approve it on the Time off tab.');
+  if (!q.error) add([...new Set(q.data.map(x => x.employee_id))].map(id => ({ id, name: (empById(id) || {}).name || '?' })), 'Sick time waiting for you to approve', 'No time off waiting for approval', 'It is not in the file until you approve it under Employees → Time off.');
   return out;
 }
 async function payrollCheck(ts) {
@@ -5937,7 +5999,7 @@ async function tabIssues() {
   const folded = [];
   for (const i of rows) {
     const p = folded[folded.length - 1];
-    if (p && p.code === i.code && !p.reviewed_at === !i.reviewed_at && who(p) === who(i) && place(p) === place(i) && (i.device !== 'web' || p.message === i.message) && new Date(p.first).getTime() - new Date(i.at).getTime() < 600000) { p.n++; p.first = i.at; p.ids.push(i.id); }
+    if (p && p.code === i.code && !p.reviewed_at === !i.reviewed_at && who(p) === who(i) && place(p) === place(i) && (i.device !== 'web' || (p.message === i.message && (p.detail || {}).ip === (i.detail || {}).ip)) && new Date(p.first).getTime() - new Date(i.at).getTime() < 600000) { p.n++; p.first = i.at; p.ids.push(i.id); }
     else folded.push({ ...i, n: 1, first: i.at, ids: [i.id] });
   }
   out.classList.remove('muted');
@@ -5945,7 +6007,7 @@ async function tabIssues() {
     <table><tr><th>When</th><th>Where</th><th>Who</th><th>What happened</th><th>What to do</th>${canRv ? '<th></th>' : ''}</tr>${folded.map((i, k) => `<tr ${i.reviewed_at ? 'style="opacity:.6"' : ''}>
       <td style="white-space:nowrap">${fmtDT(i.at)}${i.n > 1 ? `<div class="small muted">${i.n} times since ${fmtTime(i.first)}</div>` : ''}</td>
       <td>${esc(place(i))}</td>
-      <td><b>${esc(who(i))}</b></td>
+      <td><b>${esc(who(i))}</b>${(d => d.ip ? `<div class="small muted">${d.by_ip ? 'Same internet connection they signed in from before<br>' : d.shared ? 'Shared connection, like job site Wi-Fi<br>' : ''}IP ${esc(d.ip)}${d.phone ? ' · ' + esc(d.phone) : ''}</div>` : '')(i.detail || {})}</td>
       <td>${esc(i.message)}${i.detail && (i.detail.server || i.detail.status) ? `<div class="small muted">${esc([i.detail.status && 'Error ' + i.detail.status, i.detail.server].filter(Boolean).join(': '))}</div>` : ''}${i.detail && i.detail.light != null ? `<div class="small muted">Light ${i.detail.light} of 255${i.detail.light < 60 ? ' (dark)' : ''}${i.detail.guide && i.detail.guide !== 'ok' ? ' · ' + esc(GUIDE_MSG[i.detail.guide] || i.detail.guide) : ''}</div>` : ''}</td>
       <td class="small">${esc(ISSUE_HELP[i.code] || '')}</td>${canRv ? `<td style="white-space:nowrap">${i.reviewed_at ? `<div class="small muted">Reviewed${i.reviewed_by ? ' by ' + esc(i.reviewed_by.split('@')[0]) : ''}</div><button type="button" class="ghost sm" data-isundo="${k}">Undo</button>` : `<button type="button" class="sm ok" data-isok="${k}">Reviewed</button>`}</td>` : ''}</tr>`).join('')}</table>`
     : `<p class="muted">${canRv && r.data.length && !A.isDone ? 'Nothing left to review for these choices. 👍' : 'No problems for these dates. 👍'}</p>`;
@@ -6112,7 +6174,7 @@ async function openEmpFile(id) {
   const e = empById(id); if (!e) return;
   if (A.tab !== 'emp') renderAdmin('emp');
   const v = await dbVersion(), yest = ymd(addDays(new Date(), -1)), from = ymd(addDays(new Date(), -90)), yr = new Date().getFullYear(), box = (k, t, x = '') => `<div class="card" style="margin:0"><div class="row"><h3 class="grow" style="margin:0">${t}</h3>${x}</div><div id="ef-${k}" class="muted" style="margin-top:8px">Loading…</div></div>`;
-  $('#page').innerHTML = `<div id="ef-page"><button type="button" class="ghost noprint" id="ef-back">← ${A.empView === 'attend' ? 'Attendance' : 'All employees'}</button>
+  $('#page').innerHTML = `<div id="ef-page"><button type="button" class="ghost noprint" id="ef-back">← ${{ attend: 'Attendance', leave: 'Time off', writeups: 'Write-ups' }[A.empView] || 'All employees'}</button>
     <div class="card" style="margin-top:6px"><div class="row"><div class="grow"><h2 style="margin:0">${esc(e.name)}</h2><div class="muted">${[e.emp_code && 'Employee # ' + e.emp_code, e.trade, e.pending ? 'New sign-up' : e.active ? '' : 'Inactive'].filter(Boolean).map(esc).join(' · ')}</div><div class="small" id="ef-con"></div>
       <div style="margin-top:6px">${e.foreman ? '<span class="pill blue">Foreman</span> ' : ''}${e.clocks_in === false ? '<span class="pill">Doesn\'t clock in</span> ' : ''}<span class="pill ${e.has_pin ? 'ok' : 'warn'}">${e.has_pin ? 'PIN set' : 'No PIN'}</span> <span class="pill ${e.face_descriptors && e.face_descriptors.length ? 'ok' : 'warn'}">${e.face_descriptors && e.face_descriptors.length ? 'Face set up' : 'No face'}</span> ${e.has_ssn4 ? '' : '<span class="pill warn">No last 4 of SSN</span>'}</div></div>
       <div class="noprint row"><button type="button" class="sec" id="ef-print">Print</button><button type="button" id="ef-edit">Edit</button></div></div></div>
@@ -6665,9 +6727,11 @@ function pastShift(emp, done) {
 /* ---------- per diem report ---------- */
 async function tabPerDiem() {
   const st = settings();
-  if (!A.pdFrom) { const ws = weekStartOf(addDays(new Date(), -7), st.weekStart); A.pdFrom = ymd(ws); A.pdTo = ymd(addDays(ws, 6)); A.pdTrade = 'Sheet metal worker'; A.pdSite = ''; }
+  if (A.pdTrade === undefined) { A.pdTrade = 'Sheet metal worker'; A.pdSite = ''; }
+  if (A.pdSync !== A.from + A.to || !A.pdFrom) { A.pdSync = A.from + A.to; A.pdFrom = A.from; A.pdTo = A.to; }   // follows the Timesheets dates until you pick others here
+  const box = $('#pd-in'); if (!box) return;
   const trades = [...new Set(TRADES.concat(S.data.employees.map(e => e.trade).filter(Boolean)))];
-  $('#page').innerHTML = `<div class="card"><div class="row">
+  box.innerHTML = `<div class="row">
       <div><label>From</label><input type="date" id="pd-from" value="${A.pdFrom}"></div>
       <div><label>To</label><input type="date" id="pd-to" value="${A.pdTo}"></div>
       <div><label>Trade</label><select id="pd-tr">${trades.map(t => `<option ${A.pdTrade === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}<option value="" ${!A.pdTrade ? 'selected' : ''}>Everyone</option></select></div>
@@ -6675,8 +6739,8 @@ async function tabPerDiem() {
       <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="pd-prev">◀ Week</button><button type="button" class="sec" id="pd-next">Week ▶</button></div>
       <span class="grow"></span>
       <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="pd-csv">Export</button><button type="button" id="pd-print">Print report</button></div>
-    </div><p class="muted small" style="margin:6px 0 0">Days worked and hours for each person in the trade, from their time clock punches. Set each person's trade under Employees → Edit.</p></div>
-    <div class="card" style="margin-top:14px"><div id="pd-out" class="tablewrap muted">Loading…</div></div>`;
+    </div><p class="muted small" style="margin:6px 0 0">Days worked and hours for each person in the trade, from their time clock punches. It follows the Timesheets dates above unless you change them here. Set trades with "Who clocks in, trades…" on the Clock in/out tab.</p>
+    <div id="pd-out" class="tablewrap muted" style="margin-top:12px">Loading…</div>`;
   const reload = () => { A.pdFrom = $('#pd-from').value; A.pdTo = $('#pd-to').value; A.pdTrade = $('#pd-tr').value; A.pdSite = $('#pd-site').value; tabPerDiem(); };
   ['#pd-from', '#pd-to', '#pd-tr', '#pd-site'].forEach(id => $(id).onchange = reload);
   const shift = n => { A.pdFrom = ymd(addDays(parseYmd(A.pdFrom), n)); A.pdTo = ymd(addDays(parseYmd(A.pdTo), n)); tabPerDiem(); };
@@ -6684,6 +6748,7 @@ async function tabPerDiem() {
   const from = parseYmd(A.pdFrom), to = parseYmd(A.pdTo);
   const emps = S.data.employees.filter(e => !A.pdTrade || e.trade === A.pdTrade);
   const r = await db().from('punches').select('id,employee_id,site_id,kind,ts,job_id').gte('ts', weekStartOf(from, st.weekStart).toISOString()).lt('ts', addDays(to, 1).toISOString()).in('employee_id', emps.length ? emps.map(e => e.id) : ['00000000-0000-0000-0000-000000000000']).order('ts');
+  if (!$('#pd-out')) return;
   if (r.error) { $('#pd-out').textContent = errMsg(r.error); return; }
   const people = computeTimesheet(r.data, emps, st, from, to).map(t => {
     const days = {};
@@ -6796,10 +6861,14 @@ async function fillPins(list) {
   const got = new Map((r.data || []).map(x => [x.employee_id, x.pin]));
   $$('[data-pin]').forEach(c => { const p = got.get(c.dataset.pin); if (p) { c.textContent = p; c.style.cssText = 'font-size:16px;font-weight:700;letter-spacing:2px'; } else c.textContent = 'Set, too old to show'; });
 }
-// The Employees tab has two views: the list, and attendance.
-function tabPeople() { return A.empView === 'attend' ? tabAttendance() : tabEmployees(); }
-function peopleNav() { const b = (k, l) => `<button type="button" class="${A.empView === k ? '' : 'sec'}" data-pv="${k}" aria-pressed="${A.empView === k}">${l}</button>`; return `<div class="row" style="margin-bottom:12px">${b('list', 'Employee list')}${b('attend', 'Attendance')}</div>`; }
-function wirePeopleNav() { $$('[data-pv]').forEach(b => b.onclick = () => { A.empView = b.dataset.pv; tabPeople(); }); }
+// The Employees tab has four views: the list, attendance, time off and write-ups.
+function tabPeople() { return ({ attend: tabAttendance, leave: tabLeave, writeups: tabWriteups }[A.empView] || tabEmployees)(); }
+function peopleBadge() {   // sick requests and write-ups waiting for the office
+  const l = A.nLeave || 0, w = A.nWu || 0, pill = n => n ? ` <span class="pill warn">${n}</span>` : '', b = $('[data-tab=emp]'), x = $('[data-pv=leave]'), y = $('[data-pv=writeups]');
+  if (b) b.innerHTML = 'Employee list / Attendance' + (l + w ? ` <span class="pill warn" title="${l} time off, ${w} write-up${w === 1 ? '' : 's'}">${l + w}</span>` : ''); if (x) x.innerHTML = 'Time off' + pill(l); if (y) y.innerHTML = 'Write-ups' + pill(w);
+}
+function peopleNav() { const b = (k, l) => `<button type="button" class="${A.empView === k ? '' : 'sec'}" data-pv="${k}" aria-pressed="${A.empView === k}">${l}</button>`; return `<div class="row" style="margin-bottom:12px">${b('list', 'Employee list')}${b('attend', 'Attendance')}${b('leave', 'Time off')}${b('writeups', 'Write-ups')}</div>`; }
+function wirePeopleNav() { $$('[data-pv]').forEach(b => b.onclick = () => { A.empView = b.dataset.pv; tabPeople(); }); peopleBadge(); }
 function tabEmployees() {
   if (S.dbv >= 26 && !VZ.vehicles) vzVehicles().then(() => { if (S.view === 'admin' && A.tab === 'emp' && A.empView === 'list' && !$('#ef-page') && $('#page') && !$('.modal-bg')) tabEmployees(); });
   const list = S.data.employees;
@@ -7157,7 +7226,8 @@ function simpleList(table, title, fields, help) {
 
 /* ---------- access ---------- */
 async function tabAccess() {
-  $('#page').innerHTML = `<div class="card"><h2>Site iPads and admins</h2>
+  const box = $('#ac-box'); if (!box) return;
+  box.innerHTML = `<div class="card" style="margin-top:14px"><h2>Site iPads and admins</h2>
     <p class="muted small">To add a login: first create it in <b>Supabase → Authentication → Users → Add user</b> (tick <b>Auto Confirm User</b>), for example <i>north-ipad@yourcompany.com</i>. Then give it access here. A site iPad login can only clock people in and out at its site. A phone clock-in login belongs to one employee (for example a service tech) and can only clock that person in and out, with their face and location checked. An admin can see and change everything.</p>
     <div class="row" style="align-items:flex-end"><div class="grow"><label>Login email</label><input id="ac-e" type="email" autocapitalize="off" autocorrect="off"></div>
       <div><label>Access</label><select id="ac-r"><option value="site">Site iPad</option><option value="mobile">Phone clock-in (one employee)</option><option value="admin">Admin</option></select></div>
@@ -7180,6 +7250,7 @@ async function tabAccess() {
     toast('Access given', 'ok'); tabAccess();
   };
   const r = await db().from('app_users').select('*').order('role').order('email');
+  if (!$('#ac-list')) return;
   if (r.error) return $('#ac-list').innerHTML = `<div class="err">${esc(errMsg(r.error))}</div>`;
   $('#ac-list').classList.remove('muted');
   $('#ac-list').innerHTML = `<table><tr><th>Login</th><th>Access</th><th>Site / employee</th><th></th></tr>${r.data.map(u => `<tr><td>${esc(u.email)}</td><td>${u.role === 'admin' ? '<span class="pill blue">Admin</span>' : u.role === 'mobile' ? '<span class="pill warn">Phone clock-in</span>' : 'Site iPad'}</td><td>${u.role === 'site' ? esc(siteName(u.site_id)) : u.role === 'mobile' ? esc((empById(u.employee_id) || {}).name || '?') : ''}</td>
@@ -7279,7 +7350,8 @@ function tabSettings() {
 
     <div class="card" style="margin-top:14px"><h2>Data</h2>
     <div class="row"><button type="button" class="sec" id="s-backup">Download full backup (JSON)</button><button type="button" class="sec" id="s-fl">Import past time from Field Log…</button><button type="button" class="sec" id="s-purge">Delete old photos now</button><button type="button" class="sec" id="s-sql">Copy database setup script</button></div>
-    <p class="muted small">All data lives in your Supabase database. Supabase also keeps daily backups on paid plans. FaceClock ${APP_VERSION}.</p></div>`;
+    <p class="muted small">All data lives in your Supabase database. Supabase also keeps daily backups on paid plans. FaceClock ${APP_VERSION}.</p></div><div id="ac-box"></div>`;
+  tabAccess();
   $('#s-copy').onclick = () => copyText(setupLink());
   alertsCard(); vzCard(); $('#s-fl').onclick = flImportDialog;
   $('#s-consent-std').onclick = () => { $('#s-consent').value = DEFAULT_CONSENT; };

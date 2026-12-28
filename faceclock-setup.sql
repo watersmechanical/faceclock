@@ -1625,7 +1625,7 @@ begin
    where i.at > now() - interval '24 hours' and (p_force or i.emailed_at is null) and i.code not in ('web_form', 'web_pin');
   if v_total = 0 and not p_force then return 'nothing new'; end if;
   for r in
-    select i.at, i.device, i.message, e.name as emp, s.name as site, i.detail ->> 'closest' as closest, i.detail ->> 'typed' as typed, i.detail ->> 'guess' as guess,
+    select i.at, i.device, i.message, e.name as emp, s.name as site, i.detail ->> 'closest' as closest, i.detail ->> 'typed' as typed, i.detail ->> 'guess' as guess, i.detail ->> 'maybe' as maybe,
       case i.detail ->> 'page' when 'timeoff' then 'Sick leave' when 'ticket' then 'Delivery ticket' when 'writeup' then 'Write-up' when 'sign' then 'Signing a write-up' when 'mytime' then 'Approve my hours' when 'newhire' then 'New hire sign-up' when 'forms' then 'Onboarding and update my info' end as page
     from public.clock_issues i
     left join public.employees e on e.id = i.employee_id
@@ -1636,7 +1636,7 @@ begin
     n := n + 1;
     v_list := v_list || '<li><b>' || to_char(r.at at time zone tz, 'Dy HH12:MI AM') || '</b> · ' ||
       fc_html(case when r.device = 'web' then coalesce(r.page, 'Website') when r.device = 'phone' then 'Phone' else coalesce(r.site, 'iPad') end) || ' · <b>' ||
-      fc_html(coalesce(r.emp, case when r.closest is not null then case when r.guess = 'true' then 'Probably ' when r.device = 'web' then '' else 'Maybe ' end || r.closest when r.typed is not null then r.typed || ' (name they typed)' else 'Unknown person' end)) || '</b><br>' ||
+      fc_html(coalesce(r.emp, case when r.closest is not null then case when r.maybe = 'true' then 'Maybe ' when r.guess = 'true' then 'Probably ' when r.device = 'web' then '' else 'Maybe ' end || r.closest when r.typed is not null then r.typed || ' (name they typed)' else 'Unknown person' end)) || '</b><br>' ||
       fc_html(r.message) || '</li>';
   end loop;
   if not public.fc_send(
@@ -2791,6 +2791,12 @@ begin
     if v_maybe is null then select (detail ->> 'closest_id')::uuid into v_maybe from public.clock_issues where device = 'web' and code = 'web_pin' and at = now() and detail ? 'signin' limit 1; end if;
   end if;
   insert into public.web_attempts (emp_code, ok, emp_id, fn) values (v_code, emp is not null, coalesce(emp, v_maybe), public.fc_web_fn());
+  if emp is not null then
+    begin
+      insert into public.web_seen (employee_id, ip) select emp, k from (select public.fc_ip_key(public.fc_req_ip()) k) q where k is not null on conflict (employee_id, ip) do update set last_at = now();
+      delete from public.web_seen where last_at < now() - interval '45 days';
+    exception when others then null; end;   -- never stops anyone from signing in
+  end if;
 end $$;
 revoke all on function public.web_check_employee(text, text) from public, anon, authenticated;
 
@@ -2816,7 +2822,7 @@ begin
   if n = 0 and not p_force then return 'nothing new'; end if;
   if not public.fc_send('Time clock: ' || case when n = 0 then 'no sick time requests waiting' when n = 1 then 'a sick time request is waiting' else n || ' sick time requests are waiting' end,
       '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Waiting for you to approve</h3>' || case when n > 0 then '<ul>' || v_list || '</ul>' else '<p>Nothing is waiting.</p>' end ||
-      '<p>Approve or deny it on the <b>Time off</b> tab.</p><p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then return 'email not set up'; end if;
+      '<p>Approve or deny it under <b>Employees</b>, then <b>Time off</b>.</p><p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then return 'email not set up'; end if;
   if not p_force then update public.leave_requests set emailed_at = now() where id = any(v_ids); end if;
   return 'sent';
 end $$;
@@ -2984,7 +2990,7 @@ begin
   if not public.fc_send('Time clock: ' || case when n = 0 and v_signed <> '' then 'an employee answered a write-up' when n = 0 then 'no write-ups waiting' when n = 1 then 'a write-up is waiting' else n || ' write-ups are waiting' end,
       '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Write-ups from foremen</h3>' || case when n > 0 then '<ul>' || v_list || '</ul>' else '<p>Nothing new from a foreman.</p>' end ||
       case when v_signed <> '' then '<h3 style="margin:0 0 6px">Signatures</h3><ul>' || v_signed || '</ul>' else '' end ||
-      '<p>Read and file them on the <b>Write-ups</b> tab.</p><p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then return 'email not set up'; end if;
+      '<p>Read and file them under <b>Employees</b>, then <b>Write-ups</b>.</p><p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then return 'email not set up'; end if;
   if not p_force then update public.writeups set emailed_at = now() where id = any(v_ids); update public.writeups set sign_emailed_at = now() where id = any(v_sids); end if;
   return 'sent';
 end $$;
@@ -3084,8 +3090,55 @@ end $$;
 revoke all on function public.review_issues(uuid[], boolean) from public, anon;
 grant execute on function public.review_issues(uuid[], boolean) to authenticated;
 
+-- ===== Version 2.77: the internet address behind a problem on a web page =====
+-- Each good sign-in remembers the person's internet address for 45 days. When a problem comes in with no name, the address is
+-- compared with those. Only the office can see any of it.
+create table if not exists public.web_seen (
+  employee_id uuid not null references public.employees(id) on delete cascade,
+  ip          text not null,
+  last_at     timestamptz not null default now(),
+  primary key (employee_id, ip)
+);
+create index if not exists web_seen_ip on public.web_seen (ip);
+alter table public.web_seen enable row level security;   -- no policies: nobody reads it directly
+revoke all on public.web_seen from anon, authenticated;
+create or replace function public.fc_req_ip() returns text language plpgsql stable set search_path = public as $$
+declare hd jsonb; a inet;
+begin
+  hd := nullif(current_setting('request.headers', true), '')::jsonb;
+  a := trim(coalesce(nullif(hd ->> 'cf-connecting-ip', ''), nullif(split_part(hd ->> 'x-forwarded-for', ',', 1), ''), nullif(hd ->> 'x-real-ip', '')))::inet;
+  return host(a);
+exception when others then return null; end $$;
+-- Newer addresses change their last half all the time, so only the first half is compared.
+create or replace function public.fc_ip_key(p_ip text) returns text language plpgsql immutable set search_path = public as $$
+begin return case when family(p_ip::inet) = 6 then host(network(set_masklen(p_ip::inet, 64))) else host(p_ip::inet) end; exception when others then return null; end $$;
+create or replace function public.fc_req_phone() returns text language plpgsql stable set search_path = public as $$
+declare ua text;
+begin
+  ua := nullif(current_setting('request.headers', true), '')::jsonb ->> 'user-agent';
+  return case when ua ilike '%iphone%' then 'iPhone' when ua ilike '%ipad%' then 'iPad' when ua ilike '%android%' then 'Android' when ua ilike '%windows%' then 'Windows computer' when ua ilike '%macintosh%' then 'Mac or iPad' end;
+exception when others then return null; end $$;
+create or replace function public.fc_issue_ip() returns trigger language plpgsql security definer set search_path = public as $$
+declare v_ip text; v_who text; v_ids uuid[];
+begin
+  if new.device <> 'web' then return new; end if;
+  v_ip := public.fc_req_ip();
+  new.detail := coalesce(new.detail, '{}'::jsonb) || jsonb_strip_nulls(jsonb_build_object('ip', v_ip, 'phone', public.fc_req_phone()));
+  if v_ip is not null and not (new.detail ? 'closest') and not (new.detail ? 'typed') then
+    select array_agg(id), string_agg(name, ' or ' order by name) into v_ids, v_who from
+      (select e.id, e.name from public.web_seen w join public.employees e on e.id = w.employee_id where w.ip = public.fc_ip_key(v_ip) and e.active and w.last_at > now() - interval '45 days' order by w.last_at desc limit 4) q;
+    if cardinality(v_ids) between 1 and 3 then   -- more than three is a shared connection, like the job site Wi-Fi
+      new.detail := new.detail || jsonb_strip_nulls(jsonb_build_object('closest', left(v_who, 200), 'closest_id', case when cardinality(v_ids) = 1 then v_ids[1] end, 'ids', case when cardinality(v_ids) > 1 then to_jsonb(v_ids) end, 'maybe', true, 'by_ip', true));
+    elsif cardinality(v_ids) > 3 then new.detail := new.detail || '{"shared": true}'; end if;
+  end if;
+  return new;
+exception when others then return new; end $$;
+revoke all on function public.fc_req_ip(), public.fc_ip_key(text), public.fc_req_phone(), public.fc_issue_ip() from public, anon, authenticated;
+drop trigger if exists fc_issue_ip on public.clock_issues;
+create trigger fc_issue_ip before insert on public.clock_issues for each row execute function public.fc_issue_ip();
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 43 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 44 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
