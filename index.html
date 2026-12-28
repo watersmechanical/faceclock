@@ -2794,7 +2794,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.59';
+const APP_VERSION = '2.60';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -6024,6 +6024,7 @@ function tabEmployees() {
   if (list.some(e => e.pending)) db().from('employee_contacts').select('*').then(r => { for (const c of r.data || []) { const a = $(`[data-ph="${c.employee_id}"]`), b = $(`[data-em="${c.employee_id}"]`); if (a) a.textContent = c.phone ? c.phone.replace(/(\d{3})(\d{3})(\d{4})/, '($1) $2-$3') : ''; if (b) b.textContent = c.email || ''; } });
   $$('[data-appr]').forEach(b => b.onclick = async () => {
     const e = empById(b.dataset.appr);
+    if (!(e.face_descriptors && e.face_descriptors.length) && !confirm(`${e.name} hasn't scanned their face yet. Approve anyway? They would have to set up their face at the iPad.`)) return;
     const code = await askNote('Approve ' + e.name, 'Foundation employee # (you can add it later)');
     if (code === null) return;
     const u = await db().from('employees').update({ pending: false, ...(code ? { emp_code: code } : {}) }).eq('id', e.id);

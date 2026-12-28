@@ -38,7 +38,7 @@
 <main>
   <div class="card" id="formcard">
     <h1>Welcome! Sign up</h1>
-    <p class="muted small" style="margin:0">Do this once, before your first day. You'll get your time clock PIN, then you can fill out your onboarding forms. You need the company code from the office.</p>
+    <p class="muted small" style="margin:0">Do this once, before your first day. You'll get your time clock PIN and scan your face, then you can fill out your onboarding forms. You need the company code from the office.</p>
     <form id="f" autocomplete="off">
       <label for="code">Company code</label><input id="code" autocapitalize="characters" required>
       <div class="row">
@@ -71,13 +71,15 @@
   <div class="card" id="face" hidden>
     <div id="fc-ask"><h2>Set up face clock-in</h2>
       <p style="margin:0">Scan your face now so the job site iPad knows you on your first day. It takes about a minute.</p>
-      <button type="button" id="fc-start">Scan my face</button><button type="button" class="link" id="fc-skip">I'd rather not. I'll use my PIN</button></div>
+      <button type="button" id="fc-start">Scan my face</button>
+      <p class="muted small" style="margin:12px 0 0">You need to do this before your forms. Can't do a face scan? Call the office at <a href="tel:+19126542829">912-654-2829</a>.</p></div>
     <div id="fc-consent" hidden><h2>Read and sign</h2>
       <div class="notice" id="fc-text"></div>
       <label for="fc-name">Type your full name</label><input id="fc-name" autocomplete="off">
       <label>Sign with your finger</label><canvas id="fc-sig" style="width:100%;height:150px;border:2px dashed #94a3b8;border-radius:12px;background:#fff;touch-action:none;display:block"></canvas>
       <button type="button" class="link" id="fc-clear">Clear signature</button><div class="err" id="fc-cerr"></div>
-      <button type="button" id="fc-agree">I agree. Start the camera</button><button type="button" class="link" id="fc-no">I'd rather not. I'll use my PIN</button></div>
+      <button type="button" id="fc-agree">I agree. Start the camera</button>
+      <p class="muted small" style="margin:12px 0 0">Questions, or can't do a face scan? Call the office at <a href="tel:+19126542829">912-654-2829</a>.</p></div>
     <div id="fc-cam" hidden><h2>Take off your hat and glasses</h2>
       <p class="muted small">Hold the phone at eye level, in good light, and follow the words on the picture.</p>
       <div class="cam"><video id="fc-v" playsinline muted></video><div class="cammsg" id="fc-msg">Starting…</div></div><div class="bar"><div id="fc-bar"></div></div></div>
@@ -239,10 +241,9 @@ Your choice: You may clock in with a PIN instead. You may withdraw this consent 
 
 By signing below, I confirm that I have read this notice, and I voluntarily consent to {company} collecting, storing and using my face template and punch photos as described above.`;
 let who = null, notice = null, scanning = false, stream = null, pad = null, signed = null;
-rpc('web_face_notice', {}).then(r => { notice = r || {}; $('again').hidden = false; if (who) $('face').hidden = false; }).catch(() => { });   // no notice = the database isn't ready, so the scan isn't offered
+rpc('web_face_notice', {}).then(r => { notice = r || {}; $('again').hidden = false; if (who && $('face').hidden) { $('face').hidden = false; $('next').hidden = true; } }).catch(() => { });   // no notice = the database isn't ready, so the scan isn't offered
 const show = id => { for (const x of ['fc-ask', 'fc-consent', 'fc-cam', 'fc-ok']) $(x).hidden = x !== id; };
-const finish = t => { $('fc-err').textContent = ''; $('fc-retry').hidden = true; $('fc-oktext').textContent = t; show('fc-ok'); };
-$('fc-skip').onclick = $('fc-no').onclick = () => finish("That's fine. You'll clock in with your PIN.");
+const finish = t => { $('fc-err').textContent = ''; $('fc-retry').hidden = true; $('fc-oktext').textContent = t; show('fc-ok'); $('next').hidden = false; $('face').scrollIntoView(); };   // the forms open once the face is saved
 function stopCam() { scanning = false; if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; }
 $('fc-start').onclick = () => {
   Face.load().catch(() => { });   // start loading while they read
@@ -269,7 +270,7 @@ async function scan() {
   if (s.some((x, i) => faceScore(x, s.filter((_, j) => j !== i)) > 0.45)) return fail('The scan came out unclear. Move to better light, hold still, and try again.');
   $('fc-msg').textContent = 'Saving…';
   try { await rpc('web_save_face', { p_emp_code: who.ssn, p_pin: who.pin, p_descriptors: s, ...signed }); finish('Your face is saved. Once the office approves you, just look at the iPad to clock in.'); }
-  catch (e) { fail(e.message); }
+  catch (e) { if (/already (saved|finished)/.test(e.message)) { stopCam(); finish(e.message); } else fail(e.message); }
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden && scanning) { stopCam(); $('fc-err').textContent = 'The scan stopped because you left the page.'; $('fc-retry').hidden = false; } });
 $('again').onclick = () => { $('formcard').hidden = true; $('signin').hidden = false; };
@@ -277,7 +278,7 @@ $('si-back').onclick = () => { $('signin').hidden = true; $('formcard').hidden =
 $('si-go').onclick = () => {
   const pin = $('si-pin').value.trim(), ssn = $('si-ssn').value.trim();
   if (!/^\d{4,6}$/.test(pin) || !/^\d{4}$/.test(ssn)) return $('si-err').textContent = 'Enter your PIN and the last 4 digits of your SSN.';
-  who = { pin, ssn }; $('signin').hidden = true; $('face').hidden = false; $('next').hidden = false;
+  who = { pin, ssn }; $('signin').hidden = true; $('face').hidden = false;
 };
 $('f').addEventListener('submit', async ev => {
   ev.preventDefault(); $('err').textContent = ''; $('go').disabled = true;
@@ -289,7 +290,7 @@ $('f').addEventListener('submit', async ev => {
     if (!/^\d{4}$/.test(ssn)) throw new Error('Enter the last 4 digits of your SSN.');
     const r = await rpc('web_new_hire', { p_code: $('code').value, p_name: first + ' ' + last, p_phone: $('phone').value, p_email: email, p_ssn4: ssn });
     $('hi').textContent = `You're signed up, ${first}!`; $('pin').textContent = r.pin;
-    who = { pin: r.pin, ssn }; $('ssn').value = ''; $('fc-name').value = ''; $('formcard').hidden = true; $('done').hidden = false; $('next').hidden = false; $('face').hidden = !notice; window.scrollTo(0, 0);
+    who = { pin: r.pin, ssn }; $('ssn').value = ''; $('fc-name').value = ''; $('formcard').hidden = true; $('done').hidden = false; $('next').hidden = !!notice; $('face').hidden = !notice; window.scrollTo(0, 0);
   } catch (e) { $('err').textContent = e.message; } finally { $('go').disabled = false; }
 });
 </script>
