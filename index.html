@@ -2744,8 +2744,48 @@ end $$;
 revoke all on function public.vz_speed_day(text, date, timestamptz, timestamptz, boolean) from public, anon;
 grant execute on function public.vz_speed_day(text, date, timestamptz, timestamptz, boolean) to authenticated;
 
+-- New hires can sign the face consent and scan their face on their own phone when they sign up online (added in version 2.59).
+-- Only while they are waiting for approval. The time clock does not use the face until the office approves them.
+alter table public.employee_consents drop constraint if exists employee_consents_method_check;
+alter table public.employee_consents add constraint employee_consents_method_check check (method in ('manager','kiosk','online'));
+
+create or replace function public.web_face_notice() returns jsonb
+language sql stable security definer set search_path = public as $$
+  select jsonb_build_object('company', nullif(trim(data->>'company'), ''), 'consent', nullif(trim(data->>'consentText'), '')) from public.settings where id = 1
+$$;
+revoke all on function public.web_face_notice() from public;
+grant execute on function public.web_face_notice() to anon, authenticated;
+
+create or replace function public.web_save_face(p_emp_code text, p_pin text, p_descriptors jsonb, p_signed_name text, p_signature text, p_consent_text text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare c record; e record; d jsonb;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  select name, pending, face_descriptors into e from public.employees where id = c.emp for update;
+  if not e.pending then return jsonb_build_object('error', 'Your setup is already finished. Set up your face at the job site iPad with your PIN.'); end if;
+  if jsonb_array_length(coalesce(e.face_descriptors, '[]'::jsonb)) > 0 then return jsonb_build_object('error', 'Your face is already saved. Ask the office if it needs to be redone.'); end if;
+  if coalesce(length(trim(p_signed_name)), 0) not between 2 and 80 then return jsonb_build_object('error', 'Type your full name.'); end if;
+  if p_signature is null or p_signature not like 'data:image/png;base64,%' or length(p_signature) > 300000 then return jsonb_build_object('error', 'Please sign with your finger.'); end if;
+  if coalesce(length(p_consent_text), 0) not between 200 and 20000 then return jsonb_build_object('error', 'The consent notice did not load. Refresh the page and try again.'); end if;
+  if p_descriptors is null or jsonb_typeof(p_descriptors) <> 'array' or jsonb_array_length(p_descriptors) not between 3 and 10 then
+    return jsonb_build_object('error', 'Face scan incomplete. Try again.');
+  end if;
+  for d in select * from jsonb_array_elements(p_descriptors) loop
+    if jsonb_typeof(d) <> 'array' or jsonb_array_length(d) <> 128 or exists (select 1 from jsonb_array_elements(d) x where jsonb_typeof(x) <> 'number') then
+      return jsonb_build_object('error', 'Face scan incomplete. Try again.');
+    end if;
+  end loop;
+  insert into public.employee_consents (employee_id, signed_name, signature, consent_text, method)
+  values (c.emp, trim(p_signed_name), p_signature, p_consent_text, 'online');
+  update public.employees set face_descriptors = p_descriptors, face_consent_at = now() where id = c.emp;
+  return jsonb_build_object('ok', true);
+end $$;
+revoke all on function public.web_save_face(text, text, jsonb, text, text, text) from public;
+grant execute on function public.web_save_face(text, text, jsonb, text, text, text) to anon, authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 33 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 34 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -2754,7 +2794,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.58';
+const APP_VERSION = '2.59';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -3253,7 +3293,7 @@ const FACE_GAP = 0.05;   // the best match must beat the next person by at least
 function bestMatch(desc, exceptId) {
   let best = null, next = null;
   for (const e of S.data.employees) {
-    if (!e.active || e.id === exceptId || !Array.isArray(e.face_descriptors) || !e.face_descriptors.length) continue;
+    if (!e.active || e.pending || e.id === exceptId || !Array.isArray(e.face_descriptors) || !e.face_descriptors.length) continue;   // new hires don't count until approved
     const m = { emp: e, dist: faceScore(desc, e.face_descriptors) };
     if (!best || m.dist < best.dist) { next = best; best = m; } else if (!next || m.dist < next.dist) next = m;
   }
@@ -4378,7 +4418,7 @@ async function showConsents(emp) {
   const r = await db().from('employee_consents').select('*').eq('employee_id', emp.id).order('signed_at', { ascending: false });
   if (r.error) return toast(errMsg(r.error), 'bad');
   const m = openModal(`${modalHead('Signed consent · ' + emp.name)}${r.data.length ? r.data.map((c, i) => `<div class="card" style="margin-bottom:10px">
-      <div class="row"><b class="grow">Signed ${esc(fmtDT(c.signed_at))}</b><span class="pill">${c.method === 'kiosk' ? 'at the time clock' : 'with a manager'}${c.site_id ? ' · ' + esc(siteName(c.site_id)) : ''}</span><button type="button" class="sm sec" data-print="${i}">Print / save PDF</button></div>
+      <div class="row"><b class="grow">Signed ${esc(fmtDT(c.signed_at))}</b><span class="pill">${c.method === 'kiosk' ? 'at the time clock' : c.method === 'online' ? 'on their phone at sign-up' : 'with a manager'}${c.site_id ? ' · ' + esc(siteName(c.site_id)) : ''}</span><button type="button" class="sm sec" data-print="${i}">Print / save PDF</button></div>
       <div class="small muted">Typed name: ${esc(c.signed_name)}</div><img src="${esc(c.signature)}" style="max-width:300px;border-bottom:1px solid #94a3b8;margin-top:6px"></div>`).join('')
     : '<p class="muted">No signed consent on file. Faces enrolled before version 2.1 used a checkbox instead of a signature.</p>'}`, { wide: true });
   $$('[data-print]', m.el).forEach(b => b.onclick = () => printConsent(emp, r.data[Number(b.dataset.print)]));
@@ -4621,7 +4661,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday' };   // employees can only ask for Sick; the office adds the others
-const SCHEMA_VERSION = 33;
+const SCHEMA_VERSION = 34;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -5959,7 +5999,7 @@ function tabEmployees() {
   $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Employees</h2><button type="button" class="sec" id="e-pins">PIN slips…</button><button type="button" class="sec" id="e-imp">Import from file</button><button type="button" id="e-add">+ Add employee</button></div>
     ${(p => p.length ? `<div class="card" style="border-left:4px solid var(--warn);margin:10px 0"><h3 style="margin-top:0">New hire sign-ups waiting for you (${p.length})</h3>
       <p class="small muted">They signed themselves up online and can fill out onboarding forms. They can't clock in until you approve them. Add their Foundation employee # when you approve.</p>
-      <div class="tablewrap"><table><tr><th>Name</th><th>Phone</th><th>Email</th><th>Signed up</th><th></th></tr>${p.map(e => `<tr><td><b>${esc(e.name)}</b></td><td data-ph="${e.id}"></td><td data-em="${e.id}"></td><td>${fmtDT(e.created_at)}</td>
+      <div class="tablewrap"><table><tr><th>Name</th><th>Phone</th><th>Email</th><th>Signed up</th><th>Face</th><th></th></tr>${p.map(e => `<tr><td><b>${esc(e.name)}</b></td><td data-ph="${e.id}"></td><td data-em="${e.id}"></td><td>${fmtDT(e.created_at)}</td><td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Scanned</span>' : '<span class="pill">Not yet</span>'}</td>
       <td style="white-space:nowrap"><button type="button" class="sm ok" data-appr="${e.id}">Approve</button> <button type="button" class="sm sec" data-edit="${e.id}">Edit</button></td></tr>`).join('')}</table></div></div>` : '')(list.filter(e => e.pending))}
     ${(f => f.pairs.length || f.poor.length ? `<div class="card" id="e-mix" style="border-left:4px solid var(--warn);margin:10px 0"><h3 style="margin-top:0">Faces the clock could mix up</h3>
       <p class="small muted">Tap Re-enroll for these people. Do it close to the camera in good light, without a hat or glasses. If two people still look alike, have them use a PIN.</p>

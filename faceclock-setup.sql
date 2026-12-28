@@ -2636,8 +2636,48 @@ end $$;
 revoke all on function public.vz_speed_day(text, date, timestamptz, timestamptz, boolean) from public, anon;
 grant execute on function public.vz_speed_day(text, date, timestamptz, timestamptz, boolean) to authenticated;
 
+-- New hires can sign the face consent and scan their face on their own phone when they sign up online (added in version 2.59).
+-- Only while they are waiting for approval. The time clock does not use the face until the office approves them.
+alter table public.employee_consents drop constraint if exists employee_consents_method_check;
+alter table public.employee_consents add constraint employee_consents_method_check check (method in ('manager','kiosk','online'));
+
+create or replace function public.web_face_notice() returns jsonb
+language sql stable security definer set search_path = public as $$
+  select jsonb_build_object('company', nullif(trim(data->>'company'), ''), 'consent', nullif(trim(data->>'consentText'), '')) from public.settings where id = 1
+$$;
+revoke all on function public.web_face_notice() from public;
+grant execute on function public.web_face_notice() to anon, authenticated;
+
+create or replace function public.web_save_face(p_emp_code text, p_pin text, p_descriptors jsonb, p_signed_name text, p_signature text, p_consent_text text)
+returns jsonb language plpgsql security definer set search_path = public as $$
+declare c record; e record; d jsonb;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  select name, pending, face_descriptors into e from public.employees where id = c.emp for update;
+  if not e.pending then return jsonb_build_object('error', 'Your setup is already finished. Set up your face at the job site iPad with your PIN.'); end if;
+  if jsonb_array_length(coalesce(e.face_descriptors, '[]'::jsonb)) > 0 then return jsonb_build_object('error', 'Your face is already saved. Ask the office if it needs to be redone.'); end if;
+  if coalesce(length(trim(p_signed_name)), 0) not between 2 and 80 then return jsonb_build_object('error', 'Type your full name.'); end if;
+  if p_signature is null or p_signature not like 'data:image/png;base64,%' or length(p_signature) > 300000 then return jsonb_build_object('error', 'Please sign with your finger.'); end if;
+  if coalesce(length(p_consent_text), 0) not between 200 and 20000 then return jsonb_build_object('error', 'The consent notice did not load. Refresh the page and try again.'); end if;
+  if p_descriptors is null or jsonb_typeof(p_descriptors) <> 'array' or jsonb_array_length(p_descriptors) not between 3 and 10 then
+    return jsonb_build_object('error', 'Face scan incomplete. Try again.');
+  end if;
+  for d in select * from jsonb_array_elements(p_descriptors) loop
+    if jsonb_typeof(d) <> 'array' or jsonb_array_length(d) <> 128 or exists (select 1 from jsonb_array_elements(d) x where jsonb_typeof(x) <> 'number') then
+      return jsonb_build_object('error', 'Face scan incomplete. Try again.');
+    end if;
+  end loop;
+  insert into public.employee_consents (employee_id, signed_name, signature, consent_text, method)
+  values (c.emp, trim(p_signed_name), p_signature, p_consent_text, 'online');
+  update public.employees set face_descriptors = p_descriptors, face_consent_at = now() where id = c.emp;
+  return jsonb_build_object('ok', true);
+end $$;
+revoke all on function public.web_save_face(text, text, jsonb, text, text, text) from public;
+grant execute on function public.web_save_face(text, text, jsonb, text, text, text) to anon, authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 33 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 34 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

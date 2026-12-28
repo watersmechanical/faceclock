@@ -22,6 +22,14 @@
   .muted { color:var(--muted); } .small { font-size:14px; }
   .err { color:var(--bad); font-weight:600; margin-top:10px; min-height:1em; }
   .pin { font-size:44px; font-weight:800; letter-spacing:10px; text-align:center; background:#f8fafc; border:2px dashed #94a3b8; border-radius:12px; padding:10px; margin:12px 0; }
+  .link { background:none; color:var(--brand); padding:8px; margin-top:6px; }
+  .notice { white-space:pre-wrap; font-size:14px; line-height:1.45; max-height:40vh; overflow:auto; border:1px solid var(--line); border-radius:10px; padding:12px; background:#f8fafc; }
+  .cam { position:relative; border-radius:14px; overflow:hidden; background:#000; aspect-ratio:3/4; max-height:70vh; margin:0 auto; }
+  .cam video { width:100%; height:100%; object-fit:cover; transform:scaleX(-1); }
+  .cammsg { position:absolute; left:0; right:0; bottom:0; padding:28px 12px 14px; color:#fff; font-weight:700; font-size:22px; text-align:center; background:linear-gradient(transparent,rgba(0,0,0,.75)); }
+  .bar { height:10px; background:#e2e8f0; border-radius:5px; margin-top:12px; } .bar div { height:10px; width:0; background:var(--ok); border-radius:5px; transition:width .3s; }
+  .fbox { position:absolute; border:4px solid #22c55e; border-radius:18px; pointer-events:none; } .fbox.far { border-color:#3b82f6; } .fbox.warn { border-color:#f59e0b; }
+  .oktext { color:var(--ok); font-weight:700; font-size:18px; margin:0; }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -44,12 +52,40 @@
       <div class="err" id="err"></div>
       <button type="submit" id="go">Sign up</button>
     </form>
+    <button type="button" class="link" id="again" hidden>Already signed up? Scan your face</button>
+  </div>
+  <div class="card" id="signin" hidden>
+    <h2>Scan your face</h2>
+    <p class="muted small" style="margin:0">Use the PIN you got when you signed up.</p>
+    <label for="si-pin">Time clock PIN</label><input id="si-pin" type="password" inputmode="numeric" maxlength="6">
+    <label for="si-ssn">Last 4 of your SSN</label><input id="si-ssn" type="password" inputmode="numeric" maxlength="4">
+    <div class="err" id="si-err"></div>
+    <button type="button" id="si-go">Continue</button><button type="button" class="link" id="si-back">Back</button>
   </div>
   <div class="card" id="done" hidden>
     <h2 id="hi"></h2>
     <p style="margin:0">This is your time clock PIN. <b>Write it down or save it in your phone now.</b> It won't be shown again.</p>
     <div class="pin" id="pin"></div>
-    <p class="small muted" style="margin:0">You'll use it with the last 4 of your SSN on our employee pages, and on the job site iPad the first time, to set up face clock-in. You can't clock in until the office finishes your setup.</p>
+    <p class="small muted" style="margin:0">You'll use it with the last 4 of your SSN on our employee pages, and on the job site iPad. You can't clock in until the office finishes your setup.</p>
+  </div>
+  <div class="card" id="face" hidden>
+    <div id="fc-ask"><h2>Set up face clock-in</h2>
+      <p style="margin:0">Scan your face now so the job site iPad knows you on your first day. It takes about a minute.</p>
+      <button type="button" id="fc-start">Scan my face</button><button type="button" class="link" id="fc-skip">I'd rather not. I'll use my PIN</button></div>
+    <div id="fc-consent" hidden><h2>Read and sign</h2>
+      <div class="notice" id="fc-text"></div>
+      <label for="fc-name">Type your full name</label><input id="fc-name" autocomplete="off">
+      <label>Sign with your finger</label><canvas id="fc-sig" style="width:100%;height:150px;border:2px dashed #94a3b8;border-radius:12px;background:#fff;touch-action:none;display:block"></canvas>
+      <button type="button" class="link" id="fc-clear">Clear signature</button><div class="err" id="fc-cerr"></div>
+      <button type="button" id="fc-agree">I agree. Start the camera</button><button type="button" class="link" id="fc-no">I'd rather not. I'll use my PIN</button></div>
+    <div id="fc-cam" hidden><h2>Take off your hat and glasses</h2>
+      <p class="muted small">Hold the phone at eye level, in good light, and follow the words on the picture.</p>
+      <div class="cam"><video id="fc-v" playsinline muted></video><div class="cammsg" id="fc-msg">Starting…</div></div><div class="bar"><div id="fc-bar"></div></div></div>
+    <div class="err" id="fc-err"></div><button type="button" id="fc-retry" hidden>Try again</button>
+    <div id="fc-ok" hidden><p class="oktext" id="fc-oktext"></p></div>
+  </div>
+  <div class="card" id="next" hidden>
+    <h2>Next: your forms</h2>
     <a class="btn" href="https://watersmechanical.net/employees/onboarding/" target="_blank" rel="noopener">Start onboarding</a>
     <a class="btn sec" href="forms.html">Tax forms, direct deposit &amp; address</a>
     <a class="btn sec" href="faq.html">Questions? Read the FAQ</a>
@@ -66,6 +102,183 @@ async function rpc(fn, args) {
   if (j && j.error) throw new Error(j.error);
   return j;
 }
+/* ---------- face scan (same code as the time clock) ---------- */
+const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
+const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
+function dist(a, b) { let s = 0; for (let i = 0; i < a.length; i++) { const d = a[i] - b[i]; s += d * d; } return Math.sqrt(s); }
+function loadScript(src) {
+  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('Could not load ' + src)); document.head.appendChild(s); });
+}
+const Face = {
+  ready: false, loading: null,
+  load() {
+    if (this.ready) return Promise.resolve();
+    if (!this.loading) {
+      this.loading = (async () => {
+        if (!window.faceapi) await loadScript(FACE_API_URL);
+        try { await faceapi.tf.setBackend('webgl'); } catch (e) { }
+        await faceapi.tf.ready();
+        await Promise.all([
+          faceapi.nets.tinyFaceDetector.loadFromUri(FACE_MODEL_URL),
+          faceapi.nets.faceLandmark68Net.loadFromUri(FACE_MODEL_URL),
+          faceapi.nets.faceRecognitionNet.loadFromUri(FACE_MODEL_URL)
+        ]);
+        this.ready = true;
+      })().catch(e => { this.loading = null; throw e; });
+    }
+    return this.loading;
+  },
+  eyes(img) { return faceapi.detectSingleFace(img, new faceapi.TinyFaceDetectorOptions({ inputSize: 320, scoreThreshold: 0.4 })).withFaceLandmarks(); },   // no matching, so about twice as fast
+  detect(video, inputSize = 320) {
+    return faceapi.detectSingleFace(video, new faceapi.TinyFaceDetectorOptions({ inputSize, scoreThreshold: 0.5 })).withFaceLandmarks().withFaceDescriptor();
+  }
+};
+const GUIDE_MSG = { far: 'Step closer', close: 'Step back a little', side: 'Move to the middle of the picture', dark: 'Too dark. Turn on a light or face the light.', backlit: 'The light is behind you. Turn to face the light.', none: 'Look at the camera' };
+function faceLuma(video, box, vw, vh) {
+  try {
+    const c = faceLuma.c || (faceLuma.c = document.createElement('canvas')); c.width = 64; c.height = 48;
+    const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(video, 0, 0, 64, 48);
+    const d = x.getImageData(0, 0, 64, 48).data; let all = 0, face = 0, n = 0;
+    const bx0 = box ? box.x / vw * 64 : 0, bx1 = box ? (box.x + box.width) / vw * 64 : 0, by0 = box ? box.y / vh * 48 : 0, by1 = box ? (box.y + box.height) / vh * 48 : 0;
+    for (let yy = 0; yy < 48; yy++) for (let xx = 0; xx < 64; xx++) {
+      const i = (yy * 64 + xx) * 4, l = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      all += l; if (box && xx >= bx0 && xx < bx1 && yy >= by0 && yy < by1) { face += l; n++; }
+    }
+    return { all: all / (64 * 48), face: n ? face / n : null };
+  } catch (e) { return { all: 128, face: null }; }
+}
+function faceGuide(det, video, minH = 0.2) {
+  const vw = (det && det.detection.imageWidth) || video.videoWidth, vh = (det && det.detection.imageHeight) || video.videoHeight;
+  if (!vw || !vh) return { state: 'none', msg: GUIDE_MSG.none };
+  const b = det ? det.detection.box : null, L = faceLuma(video, b, vw, vh);
+  const g = k => ({ state: k, msg: GUIDE_MSG[k] || '', light: Math.round(L.all), faceLight: L.face == null ? null : Math.round(L.face) });
+  if (!det) return g(L.all < 45 ? 'dark' : 'none');
+  const cx = (b.x + b.width / 2) / vw, cy = (b.y + b.height / 2) / vh;
+  if (b.height / vh > 0.85 || b.width / vw > 0.85) return g('close');
+  if (b.height / Math.min(vw, vh) < minH) return g('far');
+  if (cx < 0.2 || cx > 0.8 || cy < 0.15 || cy > 0.85 || b.x < -0.03 * vw || b.y < -0.03 * vh || b.x + b.width > 1.03 * vw || b.y + b.height > 1.03 * vh) return g('side');
+  if (L.face != null && L.face < 60 && L.all > L.face * 1.7) return g('backlit');
+  if (L.all < 45) return g('dark');
+  return g('ok');
+}
+function faceBox(video, det, state) {
+  const host = video && video.parentElement; if (!host) return;
+  let el = host.querySelector('.fbox');
+  if (!det) { if (el) el.style.display = 'none'; return; }
+  if (!el) { el = document.createElement('div'); host.appendChild(el); }
+  const vw = det.detection.imageWidth || video.videoWidth, vh = det.detection.imageHeight || video.videoHeight; if (!vw || !vh) return;
+  const r = video.getBoundingClientRect(), hr = host.getBoundingClientRect(), b = det.detection.box;
+  const sc = Math.max(r.width / vw, r.height / vh), ox = (r.width - vw * sc) / 2, oy = (r.height - vh * sc) / 2;
+  el.className = 'fbox ' + (state === 'ok' ? '' : state === 'far' ? 'far' : 'warn');
+  el.style.display = 'block';
+  el.style.left = (r.left - hr.left + r.width - (ox + (b.x + b.width) * sc)) + 'px';   // mirrored
+  el.style.top = (r.top - hr.top + oy + b.y * sc) + 'px';
+  el.style.width = (b.width * sc) + 'px'; el.style.height = (b.height * sc) + 'px';
+}
+function faceScore(desc, scans) {
+  const d = scans.map(x => dist(desc, x)).sort((a, b) => a - b).slice(0, 3);
+  return d.reduce((a, b) => a + b, 0) / d.length;
+}
+const ENROLL_PROMPTS = ['Look straight at the camera', 'Turn your head slightly left', 'Turn your head slightly right', 'Tilt your chin up a little', 'Tilt your chin down a little', 'Look straight again'];
+async function captureSamples(video, isRunning, onMsg, onProgress, n = 6) {
+  const samples = []; let lastAt = 0, hint = '';
+  while (isRunning() && samples.length < n) {
+    onMsg(hint || ENROLL_PROMPTS[samples.length] || 'Hold still');
+    if (Date.now() - lastAt < 900) { await new Promise(r => setTimeout(r, 150)); continue; }
+    let d = null; try { d = video.readyState >= 2 ? await Face.detect(video, 416) : null; } catch (e) { }
+    if (!isRunning()) break;
+    const guide = faceGuide(d, video, 0.26); faceBox(video, d, guide.state);
+    hint = guide.state === 'ok' || guide.state === 'none' ? '' : guide.msg;     // a good first scan needs a close, centred, well-lit face
+    if (hint) { await new Promise(r => setTimeout(r, 150)); continue; }
+    if (d && d.detection.score > 0.6) { samples.push(Array.from(d.descriptor, x => Math.round(x * 1e5) / 1e5)); lastAt = Date.now(); onProgress(samples.length); }
+    else await new Promise(r => setTimeout(r, 150));
+  }
+  return samples;
+}
+async function startCamera(video) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('This browser cannot use the camera. Open this page in Safari or Chrome.');
+  const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 960 } }, audio: false });
+  video.srcObject = stream; video.muted = true; video.setAttribute('playsinline', ''); await video.play().catch(() => { });
+  return stream;
+}
+function sigPad(canvas) {
+  const dpr = window.devicePixelRatio || 1;
+  const fit = () => { const r = canvas.getBoundingClientRect(); canvas.width = Math.max(1, r.width * dpr); canvas.height = Math.max(1, r.height * dpr); const c = canvas.getContext('2d'); c.scale(dpr, dpr); c.lineWidth = 2.5; c.lineCap = 'round'; c.lineJoin = 'round'; c.strokeStyle = '#0f172a'; };
+  fit();
+  const ctx = canvas.getContext('2d'); let down = false, last = null, ink = 0;
+  const pt = e => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  canvas.addEventListener('pointerdown', e => { e.preventDefault(); down = true; last = pt(e); try { canvas.setPointerCapture(e.pointerId); } catch (x) { } });
+  canvas.addEventListener('pointermove', e => { if (!down) return; const p = pt(e); ctx.beginPath(); ctx.moveTo(last.x, last.y); ctx.lineTo(p.x, p.y); ctx.stroke(); ink += Math.hypot(p.x - last.x, p.y - last.y); last = p; });
+  const up = () => { down = false; };
+  canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up); canvas.addEventListener('pointerleave', up);
+  return {
+    clear() { ctx.clearRect(0, 0, canvas.width, canvas.height); ink = 0; },
+    signed() { return ink > 60; },
+    png() { // white background, max 600px wide
+      const w = Math.min(600, canvas.width), h = Math.round(canvas.height * w / canvas.width);
+      const c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d');
+      x.fillStyle = '#fff'; x.fillRect(0, 0, w, h); x.drawImage(canvas, 0, 0, w, h); return c.toDataURL('image/png');
+    }
+  };
+}
+const DEFAULT_CONSENT = `NOTICE AND CONSENT FOR USE OF FACIAL RECOGNITION FOR TIMEKEEPING
+
+{company} ("the Company") uses a facial recognition time clock (FaceClock) to record when employees clock in, clock out and take breaks.
+
+What is collected: When you set up face clock-in, the iPad camera takes several pictures of your face and converts them into a mathematical "face template" (a list of numbers). The pictures used to make the template are not kept. A small photo may also be taken each time you punch, so managers can check punches.
+
+Why: Only to identify you at the time clock, prevent one employee from clocking in for another, and keep accurate time and payroll records.
+
+Sharing: The Company will not sell, lease, trade or otherwise profit from your face data. It will not share it with anyone except the service providers that store it for the Company, or when required by law.
+
+How long it is kept: Your face template is permanently deleted when you stop working for the Company or when it is no longer needed for timekeeping, and in any case within 3 years of your last interaction with the Company, or sooner if the law requires. Punch photos are deleted automatically after a set number of days.
+
+Security: Face data is stored in a secured database with access limited to authorized managers, using at least the same care the Company uses for other confidential employee information.
+
+Your choice: You may clock in with a PIN instead. You may withdraw this consent at any time by telling a manager, and your face data will be deleted.
+
+By signing below, I confirm that I have read this notice, and I voluntarily consent to {company} collecting, storing and using my face template and punch photos as described above.`;
+let who = null, notice = null, scanning = false, stream = null, pad = null, signed = null;
+rpc('web_face_notice', {}).then(r => { notice = r || {}; $('again').hidden = false; if (who) $('face').hidden = false; }).catch(() => { });   // no notice = the database isn't ready, so the scan isn't offered
+const show = id => { for (const x of ['fc-ask', 'fc-consent', 'fc-cam', 'fc-ok']) $(x).hidden = x !== id; };
+const finish = t => { $('fc-err').textContent = ''; $('fc-retry').hidden = true; $('fc-oktext').textContent = t; show('fc-ok'); };
+$('fc-skip').onclick = $('fc-no').onclick = () => finish("That's fine. You'll clock in with your PIN.");
+function stopCam() { scanning = false; if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; }
+$('fc-start').onclick = () => {
+  Face.load().catch(() => { });   // start loading while they read
+  $('fc-text').textContent = (notice.consent || DEFAULT_CONSENT.replace('the iPad camera takes', "your phone's camera takes")).replace(/\{company\}/g, notice.company || 'Waters Mechanical');
+  show('fc-consent'); if (!pad) { pad = sigPad($('fc-sig')); $('fc-clear').onclick = () => pad.clear(); } $('face').scrollIntoView();
+};
+$('fc-agree').onclick = () => {
+  const name = $('fc-name').value.trim();
+  if (name.length < 2) return $('fc-cerr').textContent = 'Type your full name.';
+  if (!pad.signed()) return $('fc-cerr').textContent = 'Please sign in the box with your finger.';
+  $('fc-cerr').textContent = ''; signed = { p_signed_name: name, p_signature: pad.png(), p_consent_text: $('fc-text').textContent }; scan();
+};
+$('fc-retry').onclick = () => scan();
+async function scan() {
+  const fail = t => { stopCam(); $('fc-err').textContent = t; $('fc-retry').hidden = false; };
+  $('fc-err').textContent = ''; $('fc-retry').hidden = true; $('fc-bar').style.width = '0'; $('fc-msg').textContent = 'Starting…'; show('fc-cam'); $('face').scrollIntoView();
+  try { stream = await startCamera($('fc-v')); } catch (e) { return fail(e.name === 'NotAllowedError' ? 'The camera is blocked. Allow the camera for this page in your browser settings, then try again.' : 'The camera could not start. Close other apps that use it, then try again.'); }
+  $('fc-msg').textContent = 'Loading…';
+  try { await Face.load(); } catch (e) { return fail('The face scan could not load. Check your internet and try again.'); }
+  scanning = true;
+  const s = await captureSamples($('fc-v'), () => scanning, t => { $('fc-msg').textContent = t; }, k => { $('fc-bar').style.width = (k / 6 * 100) + '%'; });
+  if (!scanning) return;
+  stopCam();
+  if (s.some((x, i) => faceScore(x, s.filter((_, j) => j !== i)) > 0.45)) return fail('The scan came out unclear. Move to better light, hold still, and try again.');
+  $('fc-msg').textContent = 'Saving…';
+  try { await rpc('web_save_face', { p_emp_code: who.ssn, p_pin: who.pin, p_descriptors: s, ...signed }); finish('Your face is saved. Once the office approves you, just look at the iPad to clock in.'); }
+  catch (e) { fail(e.message); }
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden && scanning) { stopCam(); $('fc-err').textContent = 'The scan stopped because you left the page.'; $('fc-retry').hidden = false; } });
+$('again').onclick = () => { $('formcard').hidden = true; $('signin').hidden = false; };
+$('si-back').onclick = () => { $('signin').hidden = true; $('formcard').hidden = false; };
+$('si-go').onclick = () => {
+  const pin = $('si-pin').value.trim(), ssn = $('si-ssn').value.trim();
+  if (!/^\d{4,6}$/.test(pin) || !/^\d{4}$/.test(ssn)) return $('si-err').textContent = 'Enter your PIN and the last 4 digits of your SSN.';
+  who = { pin, ssn }; $('signin').hidden = true; $('face').hidden = false; $('next').hidden = false;
+};
 $('f').addEventListener('submit', async ev => {
   ev.preventDefault(); $('err').textContent = ''; $('go').disabled = true;
   try {
@@ -76,7 +289,7 @@ $('f').addEventListener('submit', async ev => {
     if (!/^\d{4}$/.test(ssn)) throw new Error('Enter the last 4 digits of your SSN.');
     const r = await rpc('web_new_hire', { p_code: $('code').value, p_name: first + ' ' + last, p_phone: $('phone').value, p_email: email, p_ssn4: ssn });
     $('hi').textContent = `You're signed up, ${first}!`; $('pin').textContent = r.pin;
-    $('formcard').hidden = true; $('done').hidden = false; window.scrollTo(0, 0);
+    who = { pin: r.pin, ssn }; $('ssn').value = ''; $('fc-name').value = ''; $('formcard').hidden = true; $('done').hidden = false; $('next').hidden = false; $('face').hidden = !notice; window.scrollTo(0, 0);
   } catch (e) { $('err').textContent = e.message; } finally { $('go').disabled = false; }
 });
 </script>
