@@ -2845,7 +2845,7 @@ declare v_cut boolean := false; v_fn text := public.fc_web_fn(); v_page text; v_
 begin
   if (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 minute') >= 40
      or (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 day') >= 600 then return; end if;
-  v_page := case when v_fn in ('web_request_leave', 'web_my_requests', 'web_add_doc') then 'timeoff' when v_fn in ('web_ticket_open', 'web_add_ticket') then 'ticket' when v_fn in ('web_writeup_open', 'web_add_writeup') then 'writeup' when v_fn in ('web_writeup_mine', 'web_writeup_sign') then 'sign'
+  v_page := case when v_fn in ('web_request_leave', 'web_my_requests', 'web_add_doc') then 'timeoff' when v_fn in ('web_ticket_open', 'web_add_ticket') then 'ticket' when v_fn in ('web_writeup_open', 'web_add_writeup') then 'writeup' when v_fn in ('web_writeup_mine', 'web_writeup_sign', 'web_writeup_refuse') then 'sign'
                  when v_fn in ('web_my_week', 'web_approve_week') then 'mytime' when v_fn = 'web_save_face' then 'newhire'
                  when v_fn in ('web_forms_login', 'web_submit_form') then 'forms' end;
   if p_locked then
@@ -2974,6 +2974,7 @@ alter table public.writeups add column if not exists sign_request_at timestamptz
 alter table public.writeups add column if not exists emp_viewed_at   timestamptz;
 alter table public.writeups add column if not exists emp_signed_how  text;
 alter table public.writeups add column if not exists sign_emailed_at timestamptz;
+alter table public.writeups add column if not exists refused_at      timestamptz;   -- they refused on their own phone
 alter table public.writeups enable row level security;
 revoke all on public.writeups from anon, authenticated;
 grant select, insert, update, delete on public.writeups to authenticated;
@@ -3082,13 +3083,13 @@ begin
     n := n + 1; v_ids := v_ids || r.id;
     v_list := v_list || '<li><b>' || fc_html(r.employee_name) || '</b>: ' || r.level || ' warning from ' || fc_html(r.created_by) || '</li>';
   end loop;
-  for r in select id, employee_name from public.writeups where emp_signed_how = 'phone' and status <> 'void' and sign_emailed_at is null order by emp_signed_at limit 40 loop
-    v_sids := v_sids || r.id; v_signed := v_signed || '<li><b>' || fc_html(r.employee_name) || '</b> signed on their phone</li>';
+  for r in select id, employee_name, emp_signed_how from public.writeups where emp_signed_how in ('phone', 'refused') and status <> 'void' and sign_emailed_at is null order by coalesce(emp_signed_at, refused_at) limit 40 loop
+    v_sids := v_sids || r.id; v_signed := v_signed || '<li><b>' || fc_html(r.employee_name) || '</b> ' || case when r.emp_signed_how = 'refused' then '<b style="color:#b91c1c">refused to sign</b>' else 'signed on their phone' end || '</li>';
   end loop;
   if n = 0 and v_signed = '' and not p_force then return 'nothing new'; end if;
-  if not public.fc_send('Time clock: ' || case when n = 0 and v_signed <> '' then 'a write-up was signed' when n = 0 then 'no write-ups waiting' when n = 1 then 'a write-up is waiting' else n || ' write-ups are waiting' end,
+  if not public.fc_send('Time clock: ' || case when n = 0 and v_signed <> '' then 'an employee answered a write-up' when n = 0 then 'no write-ups waiting' when n = 1 then 'a write-up is waiting' else n || ' write-ups are waiting' end,
       '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Write-ups from foremen</h3>' || case when n > 0 then '<ul>' || v_list || '</ul>' else '<p>Nothing new from a foreman.</p>' end ||
-      case when v_signed <> '' then '<h3 style="margin:0 0 6px">Signed</h3><ul>' || v_signed || '</ul>' else '' end ||
+      case when v_signed <> '' then '<h3 style="margin:0 0 6px">Signatures</h3><ul>' || v_signed || '</ul>' else '' end ||
       '<p>Read and file them on the <b>Write-ups</b> tab.</p><p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then return 'email not set up'; end if;
   if not p_force then update public.writeups set emailed_at = now() where id = any(v_ids); update public.writeups set sign_emailed_at = now() where id = any(v_sids); end if;
   return 'sent';
@@ -3127,6 +3128,21 @@ begin
   update public.writeups set emp_sig = p_sig, emp_signed_how = 'phone' where id = w.id;
   return jsonb_build_object('ok', true);
 end $$;
+-- They can also say they refuse to sign. A witness can still sign for it in the office.
+create or replace function public.web_writeup_refuse(p_emp_code text, p_pin text, p_id uuid) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare c record; w public.writeups;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  select * into w from public.writeups where id = p_id and employee_id = c.emp for update;
+  if w.id is not null and w.refused then return jsonb_build_object('ok', true); end if;
+  if w.id is null or w.status = 'void' or w.sign_request_at is null or w.mgr_sig is null or w.emp_sig is not null then return jsonb_build_object('error', 'This write-up is not waiting for you to sign. Call the office.'); end if;
+  update public.writeups set refused = true, refused_at = now(), emp_signed_how = 'refused' where id = w.id;
+  return jsonb_build_object('ok', true);
+end $$;
+revoke all on function public.web_writeup_refuse(text, text, uuid) from public;
+grant execute on function public.web_writeup_refuse(text, text, uuid) to anon, authenticated;
 revoke all on function public.web_writeup_mine(text, text) from public;
 revoke all on function public.web_writeup_sign(text, text, uuid, text) from public;
 grant execute on function public.web_writeup_mine(text, text) to anon, authenticated;
@@ -5200,7 +5216,7 @@ async function writeupBadge() {
   const b = $('[data-tab=writeups]'); if (b && !r.error) b.innerHTML = 'Write-ups' + (r.count ? ` <span class="pill warn">${r.count}</span>` : '');
 }
 const wuOffText = w => WU_OFF.filter(([k]) => (w.offenses || []).includes(k)).map(([k, l]) => k === 'other' ? 'Other: ' + (w.other || '') : l).join(', ');
-const wuSigned = w => w.refused ? (w.wit_signed_at || w.wit_sig ? 'Refused, witness signed' : 'Refused, needs a witness') : w.emp_signed_at || w.emp_sig ? (w.emp_signed_how === 'phone' ? 'Signed on their phone' : 'Signed') : w.sign_request_at ? (w.emp_viewed_at ? 'Opened it, not signed yet' : 'Waiting on their phone') : w.level === 'verbal' ? 'Not needed' : 'Not signed';
+const wuSigned = w => w.refused ? (w.wit_signed_at || w.wit_sig ? 'Refused, witness signed' : w.emp_signed_how === 'refused' ? 'Refused on their phone' : 'Refused, needs a witness') : w.emp_signed_at || w.emp_sig ? (w.emp_signed_how === 'phone' ? 'Signed on their phone' : 'Signed') : w.sign_request_at ? (w.emp_viewed_at ? 'Opened it, not signed yet' : 'Waiting on their phone') : w.level === 'verbal' ? 'Not needed' : 'Not signed';
 async function tabWriteups() {
   A.wuShow = A.wuShow || 'open'; A.wuEmp = A.wuEmp || '';
   $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Write-ups</h2><button type="button" id="wu-new">+ New write-up</button></div>
@@ -5222,19 +5238,20 @@ async function tabWriteups() {
 async function openWriteup(id) {
   const r = await db().from('writeups').select('*').eq('id', id).single(); if (r.error) return toast(errMsg(r.error), 'bad');
   const w = r.data; if (w.status === 'draft' && !w.emp_sig && !w.mgr_sig && !w.wit_sig) return writeupForm(w);
-  const needEmp = !w.emp_sig && !(w.refused && w.wit_sig) && w.status !== 'void', done = w.mgr_sig && (w.level === 'verbal' || w.emp_sig || (w.refused && w.wit_sig));
+  const needEmp = !w.emp_sig && !(w.refused && w.wit_sig) && w.status !== 'void', done = w.mgr_sig && (w.level === 'verbal' || w.emp_sig || (w.refused && (w.wit_sig || w.emp_signed_how === 'refused')));
   const m = openModal(`${modalHead('Write-up · ' + w.employee_name)}<div style="margin:-4px 0 10px"><span class="pill ${WU_STATUS[w.status][0]}">${WU_STATUS[w.status][1]}</span> <span class="small muted">${w.source === 'foreman' ? 'Sent in by ' + esc(w.created_by) : 'Entered by ' + esc(String(w.created_by || '').split('@')[0])} ${esc(fmtDT(w.created_at))}</span>${w.void_reason ? `<div class="small">Voided: ${esc(w.void_reason)}</div>` : ''}</div>
     <div id="wu-prior"></div>
     <div style="border:1px solid #cbd5e1;border-radius:8px;padding:14px;background:#fff;overflow:auto">${writeupHTML(w)}</div>
     <div class="err" id="wu-err"></div>
     <div class="row" style="margin-top:14px;justify-content:flex-end">${w.status !== 'void' ? '<button type="button" class="ghost" style="color:var(--bad)" id="wu-void">Void…</button>' : ''}<span class="grow"></span>
-      <button type="button" class="sec" id="wu-print">Print / save PDF</button>${w.status !== 'void' && !w.mgr_sig ? '<button type="button" class="sec" id="wu-mgr">Manager signs</button>' : ''}${needEmp ? '<button type="button" class="sec" id="wu-emp1">Employee signs here</button>' : ''}${needEmp && w.mgr_sig && w.employee_id && S.dbv >= 41 ? `<button type="button" class="sec" id="wu-ph">${w.sign_request_at ? 'Waiting on their phone…' : 'Sign on their phone'}</button>` : ''}${['draft', 'review'].includes(w.status) ? `<button type="button" class="ok" id="wu-file">File it</button>` : ''}</div>`, { wide: true });
+      <button type="button" class="sec" id="wu-print">Print / save PDF</button>${w.status !== 'void' && !w.mgr_sig ? '<button type="button" class="sec" id="wu-mgr">Manager signs</button>' : ''}${needEmp ? '<button type="button" class="sec" id="wu-emp1">Employee signs here</button>' : ''}${needEmp ? `<button type="button" class="sec" id="wu-ref">${w.refused ? 'Witness signs' : 'Refused to sign'}</button>` : ''}${needEmp && !w.refused && w.mgr_sig && w.employee_id && S.dbv >= 41 ? `<button type="button" class="sec" id="wu-ph">${w.sign_request_at ? 'Waiting on their phone…' : 'Sign on their phone'}</button>` : ''}${['draft', 'review'].includes(w.status) ? `<button type="button" class="ok" id="wu-file">File it</button>` : ''}</div>`, { wide: true });
   const err = t => $('#wu-err', m.el).textContent = t, again = () => { m.close(); tabWriteups(); writeupBadge(); };
   const save = async (row, msg) => { const u = await db().from('writeups').update(row).eq('id', w.id).select('id'); if (u.error) return err(errMsg(u.error)); if (!u.data || !u.data.length) return err('Not saved. Refresh and try again.'); toast(msg, 'ok'); again(); if (!row.status) openWriteup(w.id); };
   writeupPrior(w.employee_id, w.id, w.wdate).then(t => { const d = $('#wu-prior', m.el); if (d) d.innerHTML = t; });
   $('#wu-print', m.el).onclick = () => printWriteup(w);
   if ($('#wu-mgr', m.el)) $('#wu-mgr', m.el).onclick = async () => { const g = await askSign(`${w.manager}, sign here`, w, false); if (g) save({ mgr_sig: g.sig }, 'Signature saved'); };
-  if ($('#wu-emp1', m.el)) $('#wu-emp1', m.el).onclick = async () => { const g = await askSign(`${w.employee_name}, read this and sign`, w, true); if (g) save(g.refused ? { refused: true, wit_name: g.name, wit_sig: g.sig } : { emp_sig: g.sig, refused: false }, 'Signature saved'); };
+  const empSign = async ref => { const g = await askSign(ref ? 'Refused to sign' : `${w.employee_name}, read this and sign`, w, true, ref); if (g) save(g.refused ? { refused: true, wit_name: g.name, wit_sig: g.sig } : { emp_sig: g.sig, refused: false, ...(w.emp_signed_how ? { emp_signed_how: null } : {}) }, 'Signature saved'); };
+  if ($('#wu-emp1', m.el)) $('#wu-emp1', m.el).onclick = () => empSign(false); if ($('#wu-ref', m.el)) $('#wu-ref', m.el).onclick = () => empSign(true);
   if ($('#wu-ph', m.el)) $('#wu-ph', m.el).onclick = async () => {
     if (!w.sign_request_at) { const u = await db().from('writeups').update({ sign_request_at: new Date().toISOString() }).eq('id', w.id).select('id'); if (u.error) return err(errMsg(u.error)); if (!u.data || !u.data.length) return err('Not saved. Refresh and try again.'); }
     const msg = `${w.employee_name.split(' ')[0]}, the office has a form for you to read and sign: https://${location.host}/sign\nUse the last 4 of your Social Security number and your time clock PIN.`;
@@ -5246,7 +5263,7 @@ async function openWriteup(id) {
     if ($('#wp-stop', x.el)) $('#wp-stop', x.el).onclick = async () => { const u = await db().from('writeups').update({ sign_request_at: null }).eq('id', w.id); if (u.error) return toast(errMsg(u.error), 'bad'); x.close(); toast('They can no longer see it', 'ok'); tabWriteups(); };
   };
   if ($('#wu-file', m.el)) $('#wu-file', m.el).onclick = async () => {
-    if (!done && !(await confirmBox('File without a signature?', `${!w.mgr_sig ? 'The manager has not signed. ' : ''}${w.level !== 'verbal' && !w.emp_sig && !w.wit_sig ? 'The employee has not signed. ' : ''}You can still add signatures after it is filed, but the words can't be changed.`, 'File it'))) return;
+    if (!done && !(await confirmBox('File without a signature?', `${!w.mgr_sig ? 'The manager has not signed. ' : ''}${w.level !== 'verbal' && !w.emp_sig && !w.wit_sig && w.emp_signed_how !== 'refused' ? 'The employee has not signed. ' : ''}You can still add signatures after it is filed, but the words can't be changed.`, 'File it'))) return;
     save({ status: 'filed' }, 'Filed');
   };
   if ($('#wu-void', m.el)) $('#wu-void', m.el).onclick = async () => { const n = await askNote('Void this write-up', 'Why? It stays on record, marked as voided.'); if (n === null) return; if (!n) return err('Say why it is being voided.'); save({ status: 'void', void_reason: n }, 'Voided'); };
@@ -5291,7 +5308,7 @@ async function writeupForm(w) {
   if ($('#wf-del', m.el)) $('#wf-del', m.el).onclick = async () => { if (!(await confirmBox('Delete write-up', `Delete this unfinished write-up for ${w.employee_name}?`, 'Delete', true))) return; const r = await db().from('writeups').delete().eq('id', w.id); if (r.error) return err(errMsg(r.error)); m.close(); toast('Deleted', 'ok'); tabWriteups(); };
 }
 // Shows the notice and takes a signature. For the employee it also handles "refuses to sign" with a witness.
-function askSign(title, w, emp) {
+function askSign(title, w, emp, refusing) {
   return new Promise(res => {
     let out = null;
     const m = openModal(`${modalHead(title)}${emp ? `<div style="border:1px solid #cbd5e1;border-radius:8px;padding:12px;max-height:40vh;overflow:auto;background:#fff">${writeupHTML(w)}</div>` : ''}
@@ -5300,6 +5317,7 @@ function askSign(title, w, emp) {
       <div class="err" id="sg-err"></div><div class="row" style="margin-top:12px"><button type="button" class="ghost" id="sg-clear">Clear</button><span class="grow"></span><button type="button" class="sec" data-close>Not now</button><button type="button" id="sg-ok">Save signature</button></div>`, { wide: true, sticky: true, onClose: () => res(out) });
     const pad = sigPad($('#sg-c', m.el)), ref = $('#sg-ref', m.el); $('#sg-clear', m.el).onclick = () => pad.clear();
     if (ref) ref.onchange = () => { $('#sg-w', m.el).hidden = !ref.checked; $('#sg-l', m.el).textContent = ref.checked ? 'Witness signs here' : 'Sign with a finger or the mouse'; pad.clear(); };
+    if (ref && refusing) { ref.checked = true; ref.onchange(); }
     $('#sg-ok', m.el).onclick = () => { const refused = !!(ref && ref.checked), name = refused ? $('#sg-name', m.el).value.trim() : null; if (refused && name.length < 2) return $('#sg-err', m.el).textContent = 'Type the witness\'s name.'; if (!pad.signed()) return $('#sg-err', m.el).textContent = 'Sign in the box first.'; out = { sig: pad.png(), refused, name }; m.close(); };
   });
 }
@@ -5319,7 +5337,7 @@ function writeupHTML(w) {
     ${bar('Type of Offenses')}<div style="${g}">${['tardy', 'absent', 'policy', 'work', 'safety', 'rude'].map(k => box(has(k), L[k])).join('')}</div>${box(has('other'), `Other: <span style="border-bottom:1px solid #333;display:inline-block;min-width:300px">${esc(w.other || '') || '&nbsp;'}</span>`)}
     ${bar('Details')}${text('Description of Infraction', w.description)}${text('Plan for Improvement', w.plan)}${text('Consequences of Further Infractions', w.consequences)}
     ${bar('Acknowledgment of Receipt of Warnings')}<p style="margin:0">${esc(w.ack_text || WU_ACK)}</p>
-    ${sig('Employee Signature' + (w.emp_signed_how === 'phone' ? ' (signed on their own phone)' : ''), w.emp_sig, w.emp_signed_at, w.refused ? '<i>Refused to sign</i>' : '')}${sig('Manager Signature', w.mgr_sig, w.mgr_signed_at)}${sig('Witness Signature (if employee understands warning but refuses to sign)' + (w.wit_name ? ': ' + esc(w.wit_name) : ''), w.wit_sig, w.wit_signed_at)}</div>`;
+    ${sig('Employee Signature' + (w.emp_signed_how === 'phone' ? ' (signed on their own phone)' : ''), w.emp_sig, w.emp_signed_at, w.refused ? `<i>Refused to sign${w.refused_at ? ' (on their own phone, ' + esc(new Date(w.refused_at).toLocaleDateString()) + ')' : ''}</i>` : '')}${sig('Manager Signature', w.mgr_sig, w.mgr_signed_at)}${sig('Witness Signature (if employee understands warning but refuses to sign)' + (w.wit_name ? ': ' + esc(w.wit_name) : ''), w.wit_sig, w.wit_signed_at)}</div>`;
 }
 function printWriteup(w) {
   const p = window.open('', '_blank'); if (!p) return toast('Allow pop-ups to print', 'bad');

@@ -2737,7 +2737,7 @@ declare v_cut boolean := false; v_fn text := public.fc_web_fn(); v_page text; v_
 begin
   if (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 minute') >= 40
      or (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 day') >= 600 then return; end if;
-  v_page := case when v_fn in ('web_request_leave', 'web_my_requests', 'web_add_doc') then 'timeoff' when v_fn in ('web_ticket_open', 'web_add_ticket') then 'ticket' when v_fn in ('web_writeup_open', 'web_add_writeup') then 'writeup' when v_fn in ('web_writeup_mine', 'web_writeup_sign') then 'sign'
+  v_page := case when v_fn in ('web_request_leave', 'web_my_requests', 'web_add_doc') then 'timeoff' when v_fn in ('web_ticket_open', 'web_add_ticket') then 'ticket' when v_fn in ('web_writeup_open', 'web_add_writeup') then 'writeup' when v_fn in ('web_writeup_mine', 'web_writeup_sign', 'web_writeup_refuse') then 'sign'
                  when v_fn in ('web_my_week', 'web_approve_week') then 'mytime' when v_fn = 'web_save_face' then 'newhire'
                  when v_fn in ('web_forms_login', 'web_submit_form') then 'forms' end;
   if p_locked then
@@ -2866,6 +2866,7 @@ alter table public.writeups add column if not exists sign_request_at timestamptz
 alter table public.writeups add column if not exists emp_viewed_at   timestamptz;
 alter table public.writeups add column if not exists emp_signed_how  text;
 alter table public.writeups add column if not exists sign_emailed_at timestamptz;
+alter table public.writeups add column if not exists refused_at      timestamptz;   -- they refused on their own phone
 alter table public.writeups enable row level security;
 revoke all on public.writeups from anon, authenticated;
 grant select, insert, update, delete on public.writeups to authenticated;
@@ -2974,13 +2975,13 @@ begin
     n := n + 1; v_ids := v_ids || r.id;
     v_list := v_list || '<li><b>' || fc_html(r.employee_name) || '</b>: ' || r.level || ' warning from ' || fc_html(r.created_by) || '</li>';
   end loop;
-  for r in select id, employee_name from public.writeups where emp_signed_how = 'phone' and status <> 'void' and sign_emailed_at is null order by emp_signed_at limit 40 loop
-    v_sids := v_sids || r.id; v_signed := v_signed || '<li><b>' || fc_html(r.employee_name) || '</b> signed on their phone</li>';
+  for r in select id, employee_name, emp_signed_how from public.writeups where emp_signed_how in ('phone', 'refused') and status <> 'void' and sign_emailed_at is null order by coalesce(emp_signed_at, refused_at) limit 40 loop
+    v_sids := v_sids || r.id; v_signed := v_signed || '<li><b>' || fc_html(r.employee_name) || '</b> ' || case when r.emp_signed_how = 'refused' then '<b style="color:#b91c1c">refused to sign</b>' else 'signed on their phone' end || '</li>';
   end loop;
   if n = 0 and v_signed = '' and not p_force then return 'nothing new'; end if;
-  if not public.fc_send('Time clock: ' || case when n = 0 and v_signed <> '' then 'a write-up was signed' when n = 0 then 'no write-ups waiting' when n = 1 then 'a write-up is waiting' else n || ' write-ups are waiting' end,
+  if not public.fc_send('Time clock: ' || case when n = 0 and v_signed <> '' then 'an employee answered a write-up' when n = 0 then 'no write-ups waiting' when n = 1 then 'a write-up is waiting' else n || ' write-ups are waiting' end,
       '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Write-ups from foremen</h3>' || case when n > 0 then '<ul>' || v_list || '</ul>' else '<p>Nothing new from a foreman.</p>' end ||
-      case when v_signed <> '' then '<h3 style="margin:0 0 6px">Signed</h3><ul>' || v_signed || '</ul>' else '' end ||
+      case when v_signed <> '' then '<h3 style="margin:0 0 6px">Signatures</h3><ul>' || v_signed || '</ul>' else '' end ||
       '<p>Read and file them on the <b>Write-ups</b> tab.</p><p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then return 'email not set up'; end if;
   if not p_force then update public.writeups set emailed_at = now() where id = any(v_ids); update public.writeups set sign_emailed_at = now() where id = any(v_sids); end if;
   return 'sent';
@@ -3019,6 +3020,21 @@ begin
   update public.writeups set emp_sig = p_sig, emp_signed_how = 'phone' where id = w.id;
   return jsonb_build_object('ok', true);
 end $$;
+-- They can also say they refuse to sign. A witness can still sign for it in the office.
+create or replace function public.web_writeup_refuse(p_emp_code text, p_pin text, p_id uuid) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare c record; w public.writeups;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  select * into w from public.writeups where id = p_id and employee_id = c.emp for update;
+  if w.id is not null and w.refused then return jsonb_build_object('ok', true); end if;
+  if w.id is null or w.status = 'void' or w.sign_request_at is null or w.mgr_sig is null or w.emp_sig is not null then return jsonb_build_object('error', 'This write-up is not waiting for you to sign. Call the office.'); end if;
+  update public.writeups set refused = true, refused_at = now(), emp_signed_how = 'refused' where id = w.id;
+  return jsonb_build_object('ok', true);
+end $$;
+revoke all on function public.web_writeup_refuse(text, text, uuid) from public;
+grant execute on function public.web_writeup_refuse(text, text, uuid) to anon, authenticated;
 revoke all on function public.web_writeup_mine(text, text) from public;
 revoke all on function public.web_writeup_sign(text, text, uuid, text) from public;
 grant execute on function public.web_writeup_mine(text, text) to anon, authenticated;

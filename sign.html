@@ -57,7 +57,9 @@
     <h2>Employee Warning Notice</h2>
     <div id="notice"></div>
     <div class="ack" id="ack"></div>
-    <label>Sign here with your finger</label><canvas id="esig"></canvas><button type="button" class="link" id="clear">Clear</button>
+    <div id="sbox"><label>Sign here with your finger</label><canvas id="esig"></canvas><button type="button" class="link" id="clear">Clear</button></div>
+    <label class="opt"><input type="checkbox" id="refuse"> I refuse to sign</label>
+    <p class="muted small" id="rnote" style="margin:8px 0 0" hidden>The office will be told you read this and refused to sign. The write-up still goes in your file.</p>
     <div class="err" id="ferr"></div>
     <button type="button" id="send">Sign and send</button>
     <p class="muted small" style="margin:12px 0 0">Questions, or something isn't right? Don't sign yet. Call the office at <a href="tel:+19126542829">912-654-2829</a>.</p>
@@ -122,18 +124,22 @@ $('lf').addEventListener('submit', ev => { ev.preventDefault(); busy($('lgo'), $
   creds = { p_emp_code: code, p_pin: pin }; list = r.list || []; next();
 }); });
 function next(signed) {
+  if (!list.length && signed === 'refused') { $('oktitle').textContent = 'Sent'; $('oktext').textContent = 'The office was told you refused to sign. If you want to talk about it, call them at 912-654-2829.'; return show('ok'); }
   if (!list.length) { $('oktitle').textContent = signed ? 'Signed' : 'Nothing to sign'; $('oktext').textContent = signed ? 'Your signature went to the office. Ask them if you want a copy.' : 'There is nothing waiting for you to sign. If you were told there is, call the office at 912-654-2829.'; return show('ok'); }
   const w = list[0], row = (l, v) => v ? `<p style="margin:10px 0 0"><b>${l}</b><br><span style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(v)}</span></p>` : '';
   $('count').hidden = list.length < 2; $('count').textContent = `${list.length} to sign`;
   $('notice').innerHTML = row('Employee', w.employee_name) + row('Date', new Date(w.wdate + 'T12:00:00').toLocaleDateString()) + row('Job', w.department) + row('Manager', w.manager) + row('Type of warning', LEVEL[w.level])
     + row('Type of offense', OFF.filter(([k]) => (w.offenses || []).includes(k)).map(([k, l]) => k === 'other' ? 'Other: ' + (w.other || '') : l).join(', ')) + row('Description of infraction', w.description) + row('Plan for improvement', w.plan) + row('Consequences of further infractions', w.consequences);
-  $('ack').textContent = w.ack_text || ''; $('ferr').textContent = ''; show('form');
+  $('ack').textContent = w.ack_text || ''; $('ferr').textContent = ''; $('refuse').checked = false; refusing(); show('form');
   const c = $('esig').cloneNode(false); $('esig').replaceWith(c); pad = sigPad(c);   // a clean signature box for each one
 }
+function refusing() { const r = $('refuse').checked; $('sbox').hidden = r; $('rnote').hidden = !r; $('send').textContent = r ? 'Send without signing' : 'Sign and send'; }
+$('refuse').onchange = refusing;
 $('clear').onclick = () => pad.clear();
 $('send').onclick = () => busy($('send'), $('ferr'), async () => {
+  if ($('refuse').checked) { $('send').textContent = 'Sending…'; await rpc('web_writeup_refuse', { ...creds, p_id: list[0].id }); list.shift(); setTimeout(() => next('refused'), 0); return; }
   if (!pad.signed()) throw new Error('Sign in the box first.');
-  $('send').textContent = 'Sending…'; await rpc('web_writeup_sign', { ...creds, p_id: list[0].id, p_sig: pad.png() }); list.shift(); next(true);
+  $('send').textContent = 'Sending…'; await rpc('web_writeup_sign', { ...creds, p_id: list[0].id, p_sig: pad.png() }); list.shift(); setTimeout(() => next(true), 0);
 });
 function signOut() { creds = null; list = []; $('notice').innerHTML = ''; $('code').value = ''; $('pin').value = ''; show('login'); }
 $('signout').onclick = $('signout2').onclick = signOut;
