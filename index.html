@@ -2754,7 +2754,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.57';
+const APP_VERSION = '2.58';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -3244,13 +3244,34 @@ function faceBox(video, det, state) {
   el.style.width = (b.width * sc) + 'px'; el.style.height = (b.height * sc) + 'px';
 }
 function dist(a, b) { let s = 0; for (let i = 0; i < a.length; i++) { const d = a[i] - b[i]; s += d * d; } return Math.sqrt(s); }
+// How far a face is from a person: the average of their 3 closest scans, so one poor scan can't pull in other people.
+function faceScore(desc, scans) {
+  const d = scans.map(x => dist(desc, x)).sort((a, b) => a - b).slice(0, 3);
+  return d.reduce((a, b) => a + b, 0) / d.length;
+}
+const FACE_GAP = 0.05;   // the best match must beat the next person by at least this much
 function bestMatch(desc, exceptId) {
-  let best = null;
+  let best = null, next = null;
   for (const e of S.data.employees) {
-    if (!e.active || e.id === exceptId || !Array.isArray(e.face_descriptors)) continue;
-    for (const d of e.face_descriptors) { const x = dist(desc, d); if (!best || x < best.dist) best = { emp: e, dist: x }; }
+    if (!e.active || e.id === exceptId || !Array.isArray(e.face_descriptors) || !e.face_descriptors.length) continue;
+    const m = { emp: e, dist: faceScore(desc, e.face_descriptors) };
+    if (!best || m.dist < best.dist) { next = best; best = m; } else if (!next || m.dist < next.dist) next = m;
   }
+  if (best) { best.next = next; best.unsure = !!next && next.dist - best.dist < FACE_GAP; }
   return best;
+}
+// People the clock could mix up, and face scans that don't agree with each other.
+function faceProblems() {
+  const lim = settings().matchThreshold, F = S.data.employees.filter(e => e.active && Array.isArray(e.face_descriptors) && e.face_descriptors.length), pairs = [], poor = [];
+  F.forEach((a, i) => {
+    const d = a.face_descriptors;
+    if (d.length > 2 && d.some((x, k) => faceScore(x, d.filter((_, n) => n !== k)) > lim)) poor.push(a);
+    for (const b of F.slice(i + 1)) {
+      const s = Math.min(...d.map(x => faceScore(x, b.face_descriptors)), ...b.face_descriptors.map(x => faceScore(x, d)));
+      if (s < lim + 0.03) pairs.push({ a, b, s });
+    }
+  });
+  return { pairs: pairs.sort((x, y) => x.s - y.s), poor };
 }
 // Blink check. The face model's eye outline hardly moves when the eyes shut, so this compares the picture of each eye with how it looked a
 // moment ago: the eyes change while the nose stays the same, then go back. A photo being moved around keeps the same eyes.
@@ -3507,6 +3528,14 @@ function handleDetection(det, frame) {
   }
   const m = bestMatch(det.descriptor), stay = sameSpot(det.detection.box);
   if (st.blinkCheck && K.cand && K.blink && !K.blink.done && stay) blinkStep(K.blink, eyePatches(frame, det.landmarks), Date.now());   // shut eyes can spoil the match, so look at them first
+  if (m && m.dist < st.matchThreshold && (m.unsure || (K.notMe && K.notMe.id === m.emp.id && Date.now() < K.notMe.until))) {
+    // Too close between two people, or they just said "Not me": never guess, send them to the PIN.
+    if (m.unsure && K.cand && Date.now() - K.cand.seen < graceMs) return;
+    K.cand = null; K.blink = null; K.gbad = null; setRing('seen');
+    setMsg(m.unsure && ++K.unknown < 4 ? 'Hold still…' : 'Not sure who you are. Please use your PIN.');
+    if (m.unsure && K.unknown === 6) Issues.log('face_mixup', `The clock could not tell ${m.emp.name} and ${m.next.emp.name} apart, so it asked for a PIN.`, { detail: { closest: m.emp.name, closest_id: m.emp.id, score: Math.round(m.dist * 100) / 100, next: m.next.emp.name, next_score: Math.round(m.next.dist * 100) / 100, limit: st.matchThreshold, guide: guide.state } });
+    return;
+  }
   if (!m || m.dist >= st.matchThreshold) {
     if (K.cand && Date.now() - K.cand.seen < graceMs) return;
     K.cand = null; setRing('seen');
@@ -3531,7 +3560,7 @@ function handleDetection(det, frame) {
   setRing('match');
   const first = m.emp.name.split(' ')[0];
   if (st.blinkCheck && !K.blink.done) { if (!K.blink.ref) blinkStep(K.blink, eyePatches(frame, det.landmarks), Date.now()); blinkMsg(guide); return; }
-  if (K.cand.n < 2) { setMsg(`Hi ${first}…`); return; }
+  if (K.cand.n < (m.dist > 0.4 ? 3 : 2)) { setMsg(`Hi ${first}…`); return; }   // a weaker match needs one more look
   const cd = K.cooldown[m.emp.id];
   if (cd && Date.now() - cd < st.cooldownSec * 1000) {
     const s = empStatus(m.emp.id);
@@ -3567,14 +3596,18 @@ function openActionPanel(emp, method, photo) {
   const lastJob = s.job || (LS.get('fc.lastJob', {})[emp.id]) || '';
   const lj0 = siteJobs.length === 1 ? siteJobs[0].id : jobs.some(j => j.id === lastJob) ? lastJob : '';
   const jobSel = s.state === 'off' && jobs.length ? `<label style="${mustPick ? 'font-size:18px' : ''}">${mustPick ? 'Which job are you working on?' : 'Job'}</label><select id="ap-job" style="${mustPick ? 'font-size:18px' : ''}"><option value="">${mustPick ? 'Choose your job…' : '— No job —'}</option>${jobs.map(j => `<option value="${j.id}" ${j.id === lj0 ? 'selected' : ''}>${esc(j.code)}${j.name ? ' · ' + esc(j.name) : ''}</option>`).join('')}</select><div class="err" id="ap-joberr"></div>` : '';
-  K.panel = openModal(`<div class="row"><div class="grow"><div class="muted small">${method === 'pin' ? 'PIN' : 'Face'} match</div><div class="act-name">${esc(emp.name)}</div><div class="muted">${esc(status)}</div></div>
+  K.panel = openModal(`<div class="row"><div class="grow"><div class="muted small">${method === 'pin' ? 'PIN match' : 'Is this you?'}</div><div class="act-name">${esc(emp.name)}</div><div class="muted">${esc(status)}</div></div>
     ${photo && st.savePhotos ? `<img src="${photo}" style="width:96px;border-radius:12px;transform:scaleX(-1)">` : ''}</div>
     ${emp.clocks_in === false ? '' : warnStale + recentWarn + jobSel + (jobSel ? ccField('ap-cc', lj0, (LS.get('fc.lastCC', {})[emp.id]) || '', mustPick) : '')}
     <div id="ap-wk"></div><div id="ap-leave"></div>
-    <div class="act-btns">${btns}<button type="button" class="sec" id="ap-to">Request sick time</button><button type="button" class="sec" data-close>Not me · Cancel <span id="ap-cd"></span></button></div>`,
+    <div class="act-btns">${btns}<button type="button" class="sec" id="ap-to">Request sick time</button><button type="button" class="sec" data-close id="ap-notme">${method === 'pin' ? 'Cancel' : `I'm not ${esc(emp.name.split(' ')[0])}`} <span id="ap-cd"></span></button></div>`,
     { sticky: true, onClose: () => { clearInterval(K.panelT); K.panel = null; K.cand = null; } });
   const panelRef = K.panel;
   $('#ap-to', K.panel.el).onclick = () => kioskLeave(emp);
+  if (method === 'face') $('#ap-notme', K.panel.el).addEventListener('click', () => {
+    K.notMe = { id: emp.id, until: Date.now() + 20000 };   // don't offer the same name straight away
+    Issues.log('face_wrong', `The clock showed ${emp.name}, and the person tapped "I'm not ${emp.name.split(' ')[0]}".`, { detail: { closest: emp.name, closest_id: emp.id, score: K.lastMatch ? Math.round(K.lastMatch.dist * 100) / 100 : null, limit: st.matchThreshold } });
+  });
   needsWeekReview(emp).then(need => {
     const d = K.panel === panelRef && $('#ap-wk', panelRef.el); if (!need || !d) return;
     d.innerHTML = `<div class="pill warn" style="display:flex;gap:10px;align-items:center;margin-top:8px;padding:10px 12px"><span class="grow" style="font-size:16px">Please check and approve your hours. ${esc(dueText(reviewWeekStart(settings().weekStart)))}.</span><button type="button" class="sm" id="ap-wkgo">Review my hours</button></div>`;
@@ -4403,7 +4436,7 @@ function kioskSelfEnroll(emp, pin) {
     $('#se-msg', el).textContent = 'Saving…';
     const r = await S.sb.rpc('self_enroll', { p_pin: pin, p_descriptors: samples, p_signed_name: c.signed_name, p_signature: c.signature, p_consent_text: c.consent_text, p_site: K.siteId });
     if (r.error) { $('#se-err2', el).textContent = isNetErr(r.error) ? 'No internet right now. Try again later, or use your PIN.' : errMsg(r.error); $('#se-msg', el).textContent = 'Not saved'; return; }
-    if (clash && clash.dist < settings().matchThreshold) console.warn('Enrolled face is similar to', clash.emp.name);
+    if (clash && clash.dist < settings().matchThreshold + 0.03) Issues.log('face_mixup', `${emp.name}'s new face scan looks very similar to ${clash.emp.name}.`, { emp: emp.id, detail: { closest: clash.emp.name, closest_id: clash.emp.id, score: Math.round(clash.dist * 100) / 100, limit: settings().matchThreshold } });
     await loadData(S.sb).catch(() => { });
     const p = K.panel; p.close();
     toast('Face clock-in is set up. Next time, just look at the camera.', 'ok', 5000);
@@ -5134,6 +5167,8 @@ const ISSUE_HELP = {
   face_side: 'Their face was at the edge of the picture. Check the iPad is aimed at where people stand.',
   face_dark: 'It was too dark at the iPad. Add a light in front of where people stand.',
   face_backlit: 'There was bright light behind them (a window or door). Turn the iPad so the light is behind it instead.',
+  face_mixup: 'Two people look alike to the clock, so it asked for a PIN instead of guessing. Re-enroll both in good light, close to the camera, without hats or glasses.',
+  face_wrong: 'The clock showed the wrong name and the person said so. Nothing was punched. Re-enroll the person whose name came up.',
   no_blink: 'They were recognised, but the blink check didn\'t see their eyes close and open. Common with dark safety glasses, dim light or standing too far back. If it keeps happening, turn off "Require a blink" in Settings.',
   camera: 'The iPad\'s camera didn\'t start. On the iPad: Settings → Apps → Safari → Camera → Allow, then reopen the time clock.',
   face_load: 'Face recognition couldn\'t load. Check the iPad\'s internet, then reopen the time clock.',
@@ -5926,6 +5961,10 @@ function tabEmployees() {
       <p class="small muted">They signed themselves up online and can fill out onboarding forms. They can't clock in until you approve them. Add their Foundation employee # when you approve.</p>
       <div class="tablewrap"><table><tr><th>Name</th><th>Phone</th><th>Email</th><th>Signed up</th><th></th></tr>${p.map(e => `<tr><td><b>${esc(e.name)}</b></td><td data-ph="${e.id}"></td><td data-em="${e.id}"></td><td>${fmtDT(e.created_at)}</td>
       <td style="white-space:nowrap"><button type="button" class="sm ok" data-appr="${e.id}">Approve</button> <button type="button" class="sm sec" data-edit="${e.id}">Edit</button></td></tr>`).join('')}</table></div></div>` : '')(list.filter(e => e.pending))}
+    ${(f => f.pairs.length || f.poor.length ? `<div class="card" id="e-mix" style="border-left:4px solid var(--warn);margin:10px 0"><h3 style="margin-top:0">Faces the clock could mix up</h3>
+      <p class="small muted">Tap Re-enroll for these people. Do it close to the camera in good light, without a hat or glasses. If two people still look alike, have them use a PIN.</p>
+      ${f.pairs.slice(0, 12).map(x => `<div>• <b>${esc(x.a.name)}</b> and <b>${esc(x.b.name)}</b> look alike</div>`).join('')}${f.pairs.length > 12 ? `<div class="muted small">and ${f.pairs.length - 12} more</div>` : ''}
+      ${f.poor.map(e => `<div>• <b>${esc(e.name)}</b>: the face scans don't match each other well</div>`).join('')}</div>` : '')(faceProblems())}
     <p class="muted small">Employees with a PIN can set up their own face at any site iPad. The first time they use their PIN, the iPad asks them to sign the consent and scans their face.</p>
     <div class="row" style="margin-top:10px;align-items:flex-end"><div><label for="e-show">Show</label><select id="e-show">
       <option value="active" ${A.empShow === 'active' ? 'selected' : ''}>Active only (${nAct})</option>
@@ -6136,7 +6175,7 @@ function enrollFace(emp) {
     msg('Done ✓'); $('#en-retry', el).disabled = false; $('#en-save', el).disabled = false;
     let worst = null;
     for (const s of samples) { const b = bestMatch(s, emp.id); if (b && (!worst || b.dist < worst.dist)) worst = b; }
-    if (worst && worst.dist < settings().matchThreshold) $('#en-warn', el).innerHTML = `<p class="pill warn" style="display:block;margin-top:10px;white-space:normal">This face looks very similar to <b>${esc(worst.emp.name)}</b>. They could be mixed up. Consider making matching stricter in Settings, or have one of them use a PIN.</p>`;
+    if (worst && worst.dist < settings().matchThreshold + 0.03) $('#en-warn', el).innerHTML = `<p class="pill warn" style="display:block;margin-top:10px;white-space:normal">This face looks very similar to <b>${esc(worst.emp.name)}</b>. They could be mixed up. Consider making matching stricter in Settings, or have one of them use a PIN.</p>`;
   }
   function update(n) { $('#en-n', el).textContent = `${n} / 6`; $('#en-bar', el).style.width = (n / 6 * 100) + '%'; }
   $('#en-retry', el).onclick = capture;
