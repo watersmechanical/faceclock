@@ -3269,7 +3269,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.78';
+const APP_VERSION = '2.79';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5619,12 +5619,12 @@ function renderAdmin(tab) {
   const st = settings(); const temp = S.admin.temp;
   $('#app').innerHTML = `<div class="topbar"><span class="brand">FaceClock</span><span style="color:#94a3b8">${esc(st.company || '')}</span><span class="grow"></span>
     <span class="small hide-sm" style="color:#94a3b8">${esc(S.admin.email || '')}</span>
-    ${temp ? `<button type="button" class="sm" id="ad-back">Back to clock</button>` : `<a class="toplink po" href="po.html">Purchase orders</a><a class="toplink co" href="po.html#gc">Change orders</a><a class="toplink rfi" href="po.html#rfi">RFIs</a><a class="toplink forms" href="forms-admin.html">Employee forms</a><button type="button" class="sec sm" id="ad-kiosk">Use as time clock</button><button type="button" class="sec sm" id="ad-out">Sign out</button>`}
+    ${temp ? `${ownKiosk() ? '<button type="button" class="sec sm" id="ad-unkiosk">Stop using as time clock</button>' : ''}<button type="button" class="sm" id="ad-back">Back to clock</button>` : `<a class="toplink po" href="po.html">Purchase orders</a><a class="toplink co" href="po.html#gc">Change orders</a><a class="toplink rfi" href="po.html#rfi">RFIs</a><a class="toplink forms" href="forms-admin.html">Employee forms</a><button type="button" class="sec sm" id="ad-kiosk">Use as time clock</button><button type="button" class="sec sm" id="ad-out">Sign out</button>`}
   </div>
   <div class="tabs">${TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${k === A.tab ? 'on' : ''}">${l}</button>`).join('')}</div>
   <div class="page" id="page"></div>`;
   $$('[data-tab]').forEach(b => b.onclick = () => renderAdmin(b.dataset.tab));
-  if (temp) $('#ad-back').onclick = backToClock;
+  if (temp) { $('#ad-back').onclick = backToClock; if ($('#ad-unkiosk')) $('#ad-unkiosk').onclick = stopOwnKiosk; }
   else { $('#ad-out').onclick = signOutDevice; $('#ad-kiosk').onclick = chooseKioskSite; }
   armIdle();
   refreshLeaveBadge(); writeupBadge(); reviewBadge(); issueBadge(); checkSchema(); tryReload();
@@ -5648,10 +5648,18 @@ async function backToClock() {
   try { await loadData(S.sb); } catch (e) { }
   if (site) startKiosk(site); else boot();
 }
+// An office computer turned into a time clock with "Use as time clock" stays one every time it opens, until it is turned off here
+const ownKiosk = () => !!(S.me && S.me.role === 'admin' && LS.get('fc.adminKioskSite', null));
+async function stopOwnKiosk() {
+  if (!(await confirmBox('Stop using as time clock', 'This device will open to the manager screens from now on. Do not do this on a job site iPad: anyone who picks it up would be in the manager screens.', 'Stop using as time clock'))) return;
+  clearTimeout(A.idleT); LS.del('fc.adminKioskSite');
+  try { await S.admin.db.auth.signOut({ scope: 'local' }); } catch (e) { }
+  S.admin = null; boot();
+}
 function chooseKioskSite() {
   const sites = S.data.sites.filter(s => s.active);
   if (!sites.length) { toast('Add a site first (Jobs and sites tab)', 'bad'); return; }
-  const m = openModal(`${modalHead('Use this device as a time clock')}<p class="muted">Pick the site this device is at. To get back to admin, tap Manager and sign in.</p>
+  const m = openModal(`${modalHead('Use this device as a time clock')}<p class="muted">This is for a job site iPad, not your own computer. This device will open to the time clock every time, until a manager turns it off. To turn it off, tap <b>Manager</b>, sign in, then tap <b>Stop using as time clock</b>.</p>
     <label>Site</label><select id="ks">${sites.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join('')}</select>
     <div class="row" style="margin-top:14px"><button type="button" id="ks-go">Start time clock</button></div>`);
   $('#ks-go', m.el).onclick = () => { const id = $('#ks', m.el).value; LS.set('fc.adminKioskSite', id); m.close(); S.admin = null; startKiosk(id); };
