@@ -4550,7 +4550,7 @@ async function tabTrucks() {
       <div><label>Day</label><input type="date" id="tk-day" value="${A.tkDay}" max="${ymd(new Date())}"></div>
       <div><label>Flag differences over (minutes)</label><input id="tk-lim" inputmode="numeric" style="width:90px" value="${limit}"></div>
       ${vzMphBox}<button type="button" id="tk-go">Check trucks</button><button type="button" class="sec" id="tk-again">Read from Verizon again</button><span class="grow"></span></div>
-    <p class="muted small">For each employee with a truck: when they clocked in and out, next to when the truck reached the job site and left it, from Verizon Connect. Foremen are left off here and are on the Foremen page. Set each person's truck under Employees.</p>
+    <p class="muted small">For each employee with a truck: when they clocked in and out, next to when the truck reached the job site and left it, from Verizon Connect. Foremen are left off here and are on the Foremen page. Set each person's truck under Employee list.</p>
     <div id="tk-out" class="muted"></div></div>`;
   const out = $('#tk-out'); wire();
   const run = async force => {
@@ -5416,7 +5416,7 @@ async function writeupForm(w, pre) {
     LS.set('fc.wuMgr', row.manager); $('#wf-go', m.el).disabled = $('#wf-save', m.el).disabled = true;
     const r = w ? await db().from('writeups').update(row).eq('id', w.id).select('id').single() : await db().from('writeups').insert(row).select('id').single();
     if (r.error) { $('#wf-go', m.el).disabled = $('#wf-save', m.el).disabled = false; return err(errMsg(r.error)); }
-    m.close(); tabWriteups(); if (!sign) return toast('Saved. Finish it any time from Employees → Write-ups.', 'ok');
+    m.close(); tabWriteups(); if (!sign) return toast('Saved. Finish it any time from Employee list / Attendance → Write-ups.', 'ok');
     const g = await askSign(`${row.manager}, sign here`, { ...row }, false); if (g) { const u = await db().from('writeups').update({ mgr_sig: g.sig }).eq('id', r.data.id); if (u.error) return toast(errMsg(u.error), 'bad'); tabWriteups(); openWriteup(r.data.id); }
   };
   $('#wf-save', m.el).onclick = () => save(false); $('#wf-go', m.el).onclick = () => save(true);
@@ -5726,7 +5726,7 @@ async function tabTime() {
   if (ts.some(t => t.sites.none)) siteCols.push({ id: 'none', name: 'Phone / no site' });
   const smw = ts.some(t => ((A.leave || {})[t.emp.id] || {}).smwdp);   // this column only shows when someone has it
   $('#t-out').classList.remove('muted');
-  $('#t-out').innerHTML = !ts.length ? '<p class="muted">No employees yet. Add them in the Employees tab.</p>' : `<table>
+  $('#t-out').innerHTML = !ts.length ? '<p class="muted">No employees yet. Add them in the Employee list / Attendance tab.</p>' : `<table>
     <tr><th>Employee</th><th class="num">Regular</th><th class="num">Overtime</th><th class="num">Worked</th><th class="num">Sick</th><th class="num">Vacation</th><th class="num">Holiday</th>${smw ? '<th class="num">SMWDP</th>' : ''}<th class="num">Other time off</th><th class="num" title="Hours worked plus sick, vacation, holiday and other time off">Total with time off</th>${siteCols.map(s => `<th class="num hide-sm">${esc(s.name)}</th>`).join('')}<th>Employee OK'd</th><th>Flags</th></tr>
     ${ts.map(t => `<tr class="click" data-emp="${t.emp.id}"><td><b>${esc(t.emp.name)}</b>${t.emp.active ? '' : ' <span class="pill">inactive</span>'}<div class="small muted">${esc(t.emp.trade || '')}</div></td>
       <td class="num">${hrs(t.regMin)}</td><td class="num">${t.otMin ? '<b>' + hrs(t.otMin) + '</b>' : '0.00'}</td><td class="num">${hrs(t.workMin)}</td><td class="num">${lv(t, 'sick')}</td><td class="num">${lv(t, 'vacation')}</td><td class="num">${lv(t, 'holiday')}</td>${smw ? `<td class="num">${lv(t, 'smwdp')}</td>` : ''}<td class="num">${lv(t, 'other')}</td><td class="num"><b>${paidTotal(t)}</b></td>
@@ -5790,11 +5790,11 @@ async function payrollItems(ts) {
   } else out.push({ who: [{ name: '' }], title: 'Could not read the hours approvals', text: '' });
   const off = await fdnSickLines(ts, st), offBy = (f) => [...new Map(off.filter(f).map(x => [x.emp.id, { id: x.emp.id, name: x.emp.name }])).values()];
   const noNo = new Map([...names(t => mine(t).some(s => s.workMin) && !t.emp.emp_code), ...offBy(x => !x.emp.emp_code)].map(x => [x.id, x]));
-  add([...noNo.values()], 'No employee number', 'Everyone has an employee number', 'Add it under Employees → Edit so Foundation can match them.');
+  add([...noNo.values()], 'No employee number', 'Everyone has an employee number', 'Add it under Employee list → Edit so Foundation can match them.');
   add(names(t => mine(t).some(s => s.workMin && !s.job)), 'Hours with no job', 'All hours have a job', 'Tap a name to add the job.');
-  const nj = offBy(x => !x.job); if (nj.length) add(nj, 'Time off with no job', '', 'Pick the job under Employees → Time off.');
+  const nj = offBy(x => !x.job); if (nj.length) add(nj, 'Time off with no job', '', 'Pick the job under Employee list / Attendance → Time off.');
   const q = await db().from('leave_requests').select('employee_id').eq('status', 'pending').lte('start_date', A.to).gte('end_date', A.from);
-  if (!q.error) add([...new Set(q.data.map(x => x.employee_id))].map(id => ({ id, name: (empById(id) || {}).name || '?' })), 'Sick time waiting for you to approve', 'No time off waiting for approval', 'It is not in the file until you approve it under Employees → Time off.');
+  if (!q.error) add([...new Set(q.data.map(x => x.employee_id))].map(id => ({ id, name: (empById(id) || {}).name || '?' })), 'Sick time waiting for you to approve', 'No time off waiting for approval', 'It is not in the file until you approve it under Employee list / Attendance → Time off.');
   return out;
 }
 /* ---------- per diem pay: a flat amount for each day worked on certain jobs ---------- */
@@ -5945,7 +5945,7 @@ async function exportFoundation(ts) {
   for (const L of [...lines.values()].sort((a, b) => a.name.localeCompare(b.name) || a.date.localeCompare(b.date))) rows.push([L.date, L.emp, L.job, L.cc, L.earn, (L.min / 60).toFixed(2), L.name]);
   download(`foundation-timecards-${A.from}-to-${A.to}.csv`, csv(rows));
   const warn = [];
-  if (noCode.size) warn.push(`No Employee # for: ${[...noCode].join(', ')}. Add it under Employees → Edit so Foundation can match them.`);
+  if (noCode.size) warn.push(`No Employee # for: ${[...noCode].join(', ')}. Add it under Employee list → Edit so Foundation can match them.`);
   if (noJob.size) warn.push(`Time off for ${[...noJob].join(', ')} has no job number, because they have never clocked in on a job. Type the job on those lines before importing.`);
   if (warn.length) toast(warn.join(' '), 'bad', 9000); else toast('Saved the Foundation file', 'ok');
   return true;
@@ -5980,15 +5980,15 @@ const Issues = {
 const ISSUE_HELP = {
   leave_error: 'Their sick leave request did not go in. Add it for them from Time off → Add for an employee.',
   approve_error: 'Their hours approval did not save. Ask them to try again when they clock out.',
-  enroll_error: 'Their face was not saved. Have them try again, or use Enroll face on the Employees tab.',
+  enroll_error: 'Their face was not saved. Have them try again, or use Enroll face on the Employee list / Attendance tab.',
   web_refused: 'The page would not accept it and told them why. Nothing was sent. Help them fix it, or enter it for them.',
   web_server: 'Something is wrong with the system, not with them. If it happens more than once, send Claude a picture of this line.',
   web_offline: 'Weak signal. Ask them to try again on Wi-Fi.',
   web_left: 'Check whether it came through. If not, ask them to send it again and wait for "Sent".',
   web_crash: 'The page itself had a problem. Send Claude a picture of this line.',
   web_form: 'They missed something or a photo or camera didn\'t work. They could try again, so this only matters if you never got it.',
-  web_pin: 'Look up their PIN with Show PINs on the Employees tab. If the last 4 of the SSN is wrong or missing, fix it under Employees → Edit. After 5 wrong tries they have to wait an hour.',
-  not_recognised: 'If this is the person named, their saved face is weak. Erase it (Employees → Edit → Erase face data) and have them set it up again in good light. If the score is far over the limit, it may be someone who isn\'t set up yet.',
+  web_pin: 'Look up their PIN with Show PINs on the Employee list / Attendance tab. If the last 4 of the SSN is wrong or missing, fix it under Employee list → Edit. After 5 wrong tries they have to wait an hour.',
+  not_recognised: 'If this is the person named, their saved face is weak. Erase it (Employee list → Edit → Erase face data) and have them set it up again in good light. If the score is far over the limit, it may be someone who isn\'t set up yet.',
   face_far: 'They stood too far from the iPad. The screen now tells them to step closer.',
   face_close: 'They stood too close to the iPad.',
   face_side: 'Their face was at the edge of the picture. Check the iPad is aimed at where people stand.',
@@ -5999,7 +5999,7 @@ const ISSUE_HELP = {
   no_blink: 'They were recognised, but the blink check didn\'t see their eyes close and open. Common with dark safety glasses, dim light or standing too far back. If it keeps happening, turn off "Require a blink" in Settings.',
   camera: 'The iPad\'s camera didn\'t start. On the iPad: Settings → Apps → Safari → Camera → Allow, then reopen the time clock.',
   face_load: 'Face recognition couldn\'t load. Check the iPad\'s internet, then reopen the time clock.',
-  pin_wrong: 'Someone typed a PIN that isn\'t on file. Reprint their slip from Employees → PIN slips.',
+  pin_wrong: 'Someone typed a PIN that isn\'t on file. Reprint their slip from Employee list → PIN slips.',
   pin_blocked: 'A PIN alone isn\'t accepted while "Require face to clock in" is on. If it really was them, re-enroll their face in good light, or tick "May clock in with PIN instead of face" on the employee.',
   pin_error: 'The PIN couldn\'t be checked, usually because the iPad was offline.',
   ipad_location: 'The iPad couldn\'t confirm it is at the site. Check Location Services on the iPad, or the site\'s pin and allowed distance.',
@@ -6839,7 +6839,7 @@ async function tabPerDiem() {
   const totalDays = people.reduce((a, p) => a + p.days.length, 0);
   $('#pd-out').classList.remove('muted');
   $('#pd-out').innerHTML = people.length ? `<p style="margin:0"><b>${esc(tradeLbl)}</b> · ${esc(siteLbl)} · ${range}: <b>${people.length}</b> people, <b>${totalDays}</b> days worked</p>${tableHtml}`
-    : `<p class="muted">No one ${A.pdTrade ? 'with the trade "' + esc(A.pdTrade) + '" ' : ''}worked ${range}. ${A.pdTrade && !S.data.employees.some(e => e.trade === A.pdTrade) ? 'Set trades under Employees → Edit.' : ''}</p>`;
+    : `<p class="muted">No one ${A.pdTrade ? 'with the trade "' + esc(A.pdTrade) + '" ' : ''}worked ${range}. ${A.pdTrade && !S.data.employees.some(e => e.trade === A.pdTrade) ? 'Set trades under Employee list → Edit.' : ''}</p>`;
   $('#pd-print').onclick = () => {
     if (!people.length) return toast('Nothing to print for these dates', 'bad');
     const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000);
@@ -6929,7 +6929,7 @@ async function fillPins(list) {
   const got = new Map((r.data || []).map(x => [x.employee_id, x.pin]));
   $$('[data-pin]').forEach(c => { const p = got.get(c.dataset.pin); if (p) { c.textContent = p; c.style.cssText = 'font-size:16px;font-weight:700;letter-spacing:2px'; } else c.textContent = 'Set, too old to show'; });
 }
-// The Employees tab has four views: the list, attendance, time off and write-ups.
+// The Employee list / Attendance tab has four views: the list, attendance, time off and write-ups.
 function tabPeople() { return ({ attend: tabAttendance, leave: tabLeave, writeups: tabWriteups }[A.empView] || tabEmployees)(); }
 function peopleBadge() {   // sick requests and write-ups waiting for the office
   const l = A.nLeave || 0, w = A.nWu || 0, pill = n => n ? ` <span class="pill warn">${n}</span>` : '', b = $('[data-tab=emp]'), x = $('[data-pv=leave]'), y = $('[data-pv=writeups]');
@@ -7141,7 +7141,7 @@ function empForm(e) {
 function enrollFace(emp) {
   let stream = null, running = false, samples = [], consent = null;
   const m = openModal(`${modalHead('Enroll face · ' + emp.name)}
-    <div id="en-consent">${consentFormHTML(emp, 'Hand the device to ' + esc(emp.name) + '. They read the notice, type their name and sign with a finger. The signed copy is saved, and you can print it from the Employees tab.')}
+    <div id="en-consent">${consentFormHTML(emp, 'Hand the device to ' + esc(emp.name) + '. They read the notice, type their name and sign with a finger. The signed copy is saved, and you can print it from the Employee list / Attendance tab.')}
       <div class="err" id="en-cerr"></div>
       <div class="row" style="margin-top:12px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" class="ok" id="en-start">Signed · Start camera</button></div></div>
     <div id="en-cam" class="hidden"><div style="position:relative;border-radius:14px;overflow:hidden;background:#000;aspect-ratio:4/3"><video id="en-v" playsinline muted style="width:100%;height:100%;object-fit:cover;transform:scaleX(-1)"></video>
@@ -7394,7 +7394,7 @@ function tabSettings() {
     <div class="row"><label style="margin:0">Keep photos for</label><input id="s-pd" type="number" min="1" style="width:90px" value="${st.photoDays}"><span class="muted">days</span></div>
     <label class="chk"><input type="checkbox" id="s-gps" ${st.gps ? 'checked' : ''}> Record GPS location with punches</label>
     <label>New hire sign-up code</label><input id="s-nhc" value="${esc(st.newHireCode || '')}" maxlength="30" placeholder="Leave empty to turn online sign-up off">
-    <p class="small muted" style="margin-top:4px">Give this code to new hires with the link <b>${esc(location.host)}/newhire</b>. They sign up, get a PIN, and can do onboarding. They show under Employees for you to approve before they can clock in.</p>
+    <p class="small muted" style="margin-top:4px">Give this code to new hires with the link <b>${esc(location.host)}/newhire</b>. They sign up, get a PIN, and can do onboarding. They show under Employee list for you to approve before they can clock in.</p>
     <label class="chk"><input type="checkbox" id="s-reqface" ${st.requireFace ? 'checked' : ''}> Require face to clock in. PINs only work the first time (to set up their face), and for employees you mark as an exception. Stops people clocking in for each other.</label>
     <label class="chk"><input type="checkbox" id="s-reqloc" ${st.requireLocation ? 'checked' : ''}> Require location: block clock-ins when the iPad's Location Services are off, or when it's away from a site that has a location lock</label>
     <h3>Face recognition consent</h3>
