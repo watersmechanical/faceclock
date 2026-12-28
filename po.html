@@ -286,7 +286,7 @@ function viewEdit() {
   $('#view').innerHTML = `<div class="card">
     <div class="row" style="align-items:center"><button type="button" class="sec sm" id="back">← All POs</button><h1 style="margin:0">${po.kind === 'sub' ? 'Subcontract' : 'Purchase order'} ${isNew ? '(new)' : '· PO no. ' + esc(po.po_no)}</h1>${isNew ? '<span class="small muted">The PO number is given when you click Save.</span>' : S().printPrefix ? `<span class="small muted">Prints as ${esc(S().printPrefix + po.po_no)}</span>` : ''}${isNew ? '' : pill(po)}<span class="grow"></span>
       ${locked ? '' : '<button type="button" class="sm" id="ai-read" title="Reads a quote (PDF, scan or photo) and fills in this PO for you to check">Fill in from a quote</button><input type="file" id="ai-file" accept="application/pdf,image/*,.pdf" hidden>'}
-      ${isNew ? '' : '<button type="button" class="sec sm" id="print">Print / PDF</button>'}</div>
+      ${isNew ? '' : '<button type="button" class="sec sm" id="print">Print</button> <button type="button" class="sec sm" id="dl-pdf">Download PDF</button>'}</div>
     <div id="ai-box">${locked ? '' : aiBanner(E)}</div>
     ${po.exported_at ? '<p class="small muted" style="margin:8px 0 0">This PO has been sent to Foundation, so it can\'t be edited here. Use a change order to change it.</p>' : locked ? `<p class="small muted" style="margin:8px 0 0">This PO is ${STATUS[po.status][0].toLowerCase()}. Reopen it as a draft to edit it.</p>` : ''}
     <div class="grid">
@@ -395,7 +395,7 @@ function viewEdit() {
   if ($('#void')) $('#void').onclick = async () => { if (await confirmBox('Void this PO', po.exported_at ? 'This PO is already in Foundation. Voiding it here does not change Foundation, so cancel it there too.' : 'Void this PO? Its number stays used.', 'Void', true)) setStatus('void', 'PO voided'); };
   if ($('#delete')) $('#delete').onclick = async () => { if (!await confirmBox('Delete draft', 'Delete this draft for good? Its number will not be reused.', 'Delete', true)) return; try { const paths = D.files.filter(f => f.po_id === po.id).map(f => f.path); if (paths.length) await sb.storage.from(BUCKET).remove(paths);
       must(await sb.from('pos').delete().eq('id', po.id)); A.edit = null; await refresh(); toast('Draft deleted', 'ok'); } catch (e) { err(errMsg(e)); } };
-  if ($('#print')) $('#print').onclick = () => printDoc(po.id, 0);
+  if ($('#print')) { $('#print').onclick = () => printDoc(po.id, 0); $('#dl-pdf').onclick = ev => downloadPdf(ev.currentTarget, po.id, 0); }
   if (!isNew) wireDocs(po, 0);
   $$('[data-co]').forEach(tr => tr.onclick = () => openPo(po.id, Number(tr.dataset.co)));
   if ($('#add-co')) $('#add-co').onclick = async () => {
@@ -411,7 +411,7 @@ function viewCo() {
   const before = r2(t.orig + t.cos.filter(c => c.status === 'approved' && c.co_no < co.co_no).reduce((a, c) => a + sum(linesOf(po.id, c.co_no)), 0));
   $('#view').innerHTML = `<div class="card">
     <div class="row" style="align-items:center"><button type="button" class="sec sm" id="back">← PO ${esc(po.po_no)}</button><h1 style="margin:0">Change order ${co.co_no} to ${po.kind === 'sub' ? 'subcontract' : 'PO'} ${esc(po.po_no)}</h1>
-      <span class="pill ${co.status === 'approved' ? 'ok' : co.status === 'void' ? 'bad' : 'warn'}">${co.status[0].toUpperCase() + co.status.slice(1)}</span>${co.exported_at ? '<span class="pill blue">In Foundation</span>' : ''}<span class="grow"></span><button type="button" class="sec sm" id="print">Print / PDF</button></div>
+      <span class="pill ${co.status === 'approved' ? 'ok' : co.status === 'void' ? 'bad' : 'warn'}">${co.status[0].toUpperCase() + co.status.slice(1)}</span>${co.exported_at ? '<span class="pill blue">In Foundation</span>' : ''}<span class="grow"></span><button type="button" class="sec sm" id="print">Print</button> <button type="button" class="sec sm" id="dl-pdf">Download PDF</button></div>
     <p class="muted" style="margin:6px 0 0">${esc(vendor(po.vendor_id).name || '')} · ${esc(jobLabel(po.job_id))}</p>
     ${co.exported_at ? '<p class="small muted">This change order has been sent to Foundation, so it can\'t be edited. Add another change order instead.</p>' : ''}
     <div class="grid"><div><label>Date</label><input type="date" id="c-date" value="${esc(co.co_date || '')}" ${locked ? 'disabled' : ''}></div>
@@ -433,7 +433,7 @@ function viewCo() {
   drawLines();
   const err = t => { $('#e-err').textContent = t || ''; };
   $('#back').onclick = () => openPo(po.id);
-  $('#print').onclick = () => printDoc(po.id, co.co_no);
+  $('#print').onclick = () => printDoc(po.id, co.co_no); $('#dl-pdf').onclick = ev => downloadPdf(ev.currentTarget, po.id, co.co_no);
   wireDocs(po, co.co_no);
   const save = async approve => {
     err(); const lines = cleanLines(E.lines);
@@ -658,6 +658,67 @@ async function printDoc(poId, coNo) {
     <table class="top sig"><tr><td style="width:48%">Authorized by: ______________________________<br><span style="font-size:11px">${nl(s.company.split('\n')[0])}</span></td><td style="width:4%"></td><td style="width:48%">${co || po.kind === 'sub' ? 'Accepted by: ______________________________<br><span style="font-size:11px">' + esc(v.name || '') + '</span>' : ''}</td></tr></table>
     <script>setTimeout(function(){print()},350)<\/script></body></html>`);
   w.document.close();
+}
+
+// The same PO as a PDF file, for people who want to save or email it instead of printing
+let PDFLIB = null;
+function pdfLib() {
+  const add = src => new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => { s.remove(); no(new Error('Could not load the PDF maker. Check the internet and try again.')); }; document.head.appendChild(s); });
+  if (!PDFLIB) PDFLIB = add('https://cdn.jsdelivr.net/npm/jspdf@4.2.1/dist/jspdf.umd.min.js').then(() => add('https://cdn.jsdelivr.net/npm/jspdf-autotable@5.0.9/dist/jspdf.plugin.autotable.min.js')).catch(e => { PDFLIB = null; throw e; });
+  return PDFLIB;
+}
+// The built-in PDF letters only cover ordinary characters, so curly quotes, inch marks and the like are swapped for plain ones
+const pdfText = x => String(x == null ? '' : x).replace(/\r/g, '').replace(/\t/g, ' ').replace(/[\u2018\u2019\u2032]/g, "'").replace(/[\u201C\u201D\u2033]/g, '"').replace(/[\u2010-\u2015\u2212]/g, '-').replace(/\u2026/g, '...').replace(/\u2022/g, '-').replace(/\u2300/g, '\u00D8').replace(/\u2264/g, '<=').replace(/\u2265/g, '>=').replace(/\u2122/g, '(TM)').replace(/[\u2000-\u200A\u202F]/g, ' ').replace(/[\u200B-\u200D\uFEFF]/g, '').replace(/[^\n\x20-\x7E\u00A0-\u00FF]/g, c => c.normalize('NFKD').replace(/\u2044/g, '/').replace(/[^\x20-\x7E]/g, '') || '?');
+async function pdfDoc(poId, coNo) {
+  const po = D.pos.find(p => p.id === poId), v = vendor(po.vendor_id), s = S(), co = coNo ? D.changes.find(c => c.po_id === poId && c.co_no === coNo) : null;
+  const lines = linesOf(poId, coNo), sub = sum(lines), tax = coNo ? 0 : r2(sum(lines.filter(l => l.taxable)) * Number(po.tax_pct || 0) / 100);
+  const t = totals(po), before = co ? r2(t.orig + t.cos.filter(c => c.status === 'approved' && c.co_no < coNo).reduce((a, c) => a + sum(linesOf(poId, c.co_no)), 0)) : 0;
+  await pdfLib();
+  const doc = new window.jspdf.jsPDF({ unit: 'pt', format: 'letter' }), W = 612, H = 792, M = 40, R = W - M, no = S().printPrefix + po.po_no, blue = [26, 71, 128];
+  const title = co ? `CHANGE ORDER ${coNo}` : po.kind === 'sub' ? 'SUBCONTRACT' : 'PURCHASE ORDER', co1 = s.company.split('\n')[0], logo = s.printLogo ? await logoData() : '';
+  let y = M;
+  const room = n => { if (y + n > H - M) { doc.addPage(); y = M; } };
+  const font = (size, bold, color) => { doc.setFont('helvetica', bold ? 'bold' : 'normal'); doc.setFontSize(size); doc.setTextColor(...(color || [0, 0, 0])); };
+  const para = (text, size, bold, color) => { font(size, bold, color); for (const ln of doc.splitTextToSize(pdfText(text), R - M)) { room(size * 1.3); y += size * 1.3; doc.text(ln, M, y); } };
+  // Top: company on the left, PO number on the right
+  let ly = y, ry = y;
+  if (logo) { try { const p = doc.getImageProperties(logo), k = Math.min(48 / p.height, 230 / p.width); doc.addImage(logo, 'PNG', M, ly, p.width * k, p.height * k); ly += p.height * k + 4; } catch (e) { /* the PO still downloads without the logo */ } }
+  font(logo ? 10 : 14, true, logo ? null : blue); ly += logo ? 11 : 15; doc.text(pdfText(co1), M, ly);
+  font(9.5); for (const ln of s.company.split('\n').slice(1)) { ly += 12; doc.text(pdfText(ln), M, ly); }
+  const right = (text, size, bold, color) => { font(size, bold, color); ry += size * 1.3; doc.text(pdfText(text), R, ry, { align: 'right' }); };
+  right(title, 17, true, blue); right(`${co ? 'To ' + (po.kind === 'sub' ? 'subcontract, PO' : 'PO') + ' no. ' : 'PO No. '}${no}`, 12, true); right('Date: ' + mdy(co ? co.co_date : po.po_date), 9.5);
+  if (!co && po.delivery_date) right('Needed by: ' + mdy(po.delivery_date), 9.5);
+  if ((co ? co.status : po.status) === 'void') right('VOID', 22, true, [185, 28, 28]); else if (co ? co.status === 'pending' : po.status === 'draft') right('DRAFT, NOT ISSUED', 10, true, [180, 83, 9]);
+  y = Math.max(ly, ry) + 14;
+  // Vendor and ship-to boxes. Each line is [text, bold]
+  const card = isCard(v) && String(po.description || '').includes(' - '), BW = (R - M - 12) / 2;
+  const left = card ? [[splitCardDesc(po.description)[0], 1], [`Paid with the ${v.name || ''} card`]] : [[v.name || '', 1], ...[v.address1, v.address2, [v.city, v.state].filter(Boolean).join(', ') + (v.zip ? ' ' + v.zip : '')].filter(x => x && x.trim()).map(x => [x]), ...(v.contact ? [['Attn: ' + v.contact]] : []), ...(v.phone ? [[v.phone]] : [])];
+  const ship = [...(String(po.ship_to || '').trim() ? po.ship_to.split('\n').map(x => [x]) : []), ...(po.job_id ? [['Job ' + jobLabel(po.job_id), 1]] : []), ...(!co && po.terms ? [['Terms: ' + po.terms]] : [])];
+  const wrap = a => a.flatMap(([x, b]) => { font(9.5, b); return doc.splitTextToSize(pdfText(x), BW - 16).map(q => [q, b]); }), A1 = wrap(left), A2 = wrap(ship), bh = Math.max(64, 24 + 12 * Math.max(A1.length, A2.length));
+  [[M, 'VENDOR', A1], [M + BW + 12, co && !String(po.ship_to || '').trim() ? 'JOB' : 'SHIP TO', A2]].forEach(([x, lbl, a]) => { doc.setDrawColor(150); doc.setLineWidth(.6); doc.rect(x, y, BW, bh); font(7.5, false, [85, 85, 85]); doc.text(lbl, x + 8, y + 12); a.forEach(([q, b], i) => { font(9.5, b); doc.text(q, x + 8, y + 25 + i * 12); }); });
+  y += bh + 6;
+  if (co) para('Change: ' + (co.description || ''), 10, true); else if (po.description) para(po.description, 10, true);
+  doc.autoTable({ startY: y + 10, margin: { left: M, right: M, top: M, bottom: M + 12 }, theme: 'plain', rowPageBreak: 'avoid', styles: { font: 'helvetica', fontSize: 9, cellPadding: 4, textColor: 0, valign: 'top', overflow: 'linebreak' }, headStyles: { fillColor: blue, textColor: 255, fontStyle: 'bold', fontSize: 8.5 }, bodyStyles: { lineWidth: { bottom: .5 }, lineColor: 200 },
+    columnStyles: { 0: { cellWidth: 24 }, 1: { cellWidth: 62 }, 3: { cellWidth: 44, halign: 'right' }, 4: { cellWidth: 38 }, 5: { cellWidth: 68, halign: 'right' }, 6: { cellWidth: 76, halign: 'right' } }, didParseCell: d => { if (d.section === 'head' && [3, 5, 6].includes(d.column.index)) d.cell.styles.halign = 'right'; },
+    head: [['#', 'Item', 'Description', 'Qty', 'Unit', 'Unit cost', 'Amount']], body: lines.map((l, i) => [String(i + 1), pdfText(l.item_no), pdfText(l.description), String(Number(l.qty)), pdfText(l.um), money(Number(l.unit_cost)), money(Number(l.amount))]) });
+  y = doc.lastAutoTable.finalY + 6;
+  const tot = co ? [['Total before this change', money(before)], ['This change order', money(sub)], ['New total', money(before + sub), 1]] : [['Subtotal', money(sub)], ...(tax ? [[`Sales tax (${Number(po.tax_pct)}%)`, money(tax)]] : []), ['Total', money(sub + tax), 1], ...(po.kind === 'sub' && Number(po.retainage_pct) ? [['Retainage', Number(po.retainage_pct) + '%']] : [])];
+  room(tot.length * 15); for (const [a, b, bold] of tot) { y += 15; font(10, bold); doc.text(a, R - 210, y); doc.text(b, R - 4, y, { align: 'right' }); }
+  y += 8;
+  if (!co && po.instructions) { y += 6; para('Instructions:', 9.5, true); para(po.instructions, 9.5); }
+  if (s.notes) { y += 6; para(s.notes, 9, false, [51, 51, 51]); }
+  room(62); y += 44; font(9.5);
+  const sign = (x, lbl, who) => { font(9.5); doc.text(lbl, x, y); doc.setDrawColor(0); doc.line(x + doc.getTextWidth(lbl) + 4, y + 1, x + BW, y + 1); font(8.5); doc.text(doc.splitTextToSize(pdfText(who), BW)[0] || '', x, y + 13); };
+  sign(M, 'Authorized by:', co1); if (co || po.kind === 'sub') sign(M + BW + 12, 'Accepted by:', v.name || '');
+  const pages = doc.getNumberOfPages(); if (pages > 1) for (let i = 1; i <= pages; i++) { doc.setPage(i); font(8, false, [85, 85, 85]); doc.text(pdfText(`${title} ${no}   Page ${i} of ${pages}`), R, H - 22, { align: 'right' }); }
+  doc.setProperties({ title: pdfText(`${title} ${no}`), author: pdfText(co1) });
+  const who = pdfText(card ? splitCardDesc(po.description)[0] : v.name || '').replace(/'/g, '').replace(/[^A-Za-z0-9 ._-]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60);
+  return { doc, name: `PO ${no}${co ? ' change order ' + coNo : ''}${who ? ' ' + who : ''}.pdf`.replace(/[\\/:*?"<>|]+/g, '-') };
+}
+async function downloadPdf(btn, poId, coNo) {
+  btn.disabled = true; btn.textContent = 'Making PDF…';
+  try { const f = await pdfDoc(poId, coNo); download(f.name, f.doc.output('arraybuffer'), 'application/pdf'); toast('Downloaded ' + f.name, 'ok', 5000); } catch (e) { toast(errMsg(e), 'bad', 6000); }
+  btn.disabled = false; btn.textContent = 'Download PDF';
 }
 
 /* ---------- vendors ---------- */
