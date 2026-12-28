@@ -3148,8 +3148,38 @@ revoke all on function public.web_writeup_sign(text, text, uuid, text) from publ
 grant execute on function public.web_writeup_mine(text, text) to anon, authenticated;
 grant execute on function public.web_writeup_sign(text, text, uuid, text) to anon, authenticated;
 
+-- ===== Version 2.71: excused late/no-show days, and the employee page =====
+create table if not exists public.attendance_marks (
+  employee_id uuid not null references public.employees(id) on delete cascade,
+  day         date not null,
+  note        text check (char_length(note) <= 300),
+  marked_by   text,
+  marked_at   timestamptz not null default now(),
+  primary key (employee_id, day)
+);
+alter table public.attendance_marks enable row level security;
+revoke all on public.attendance_marks from anon, authenticated;
+grant select, insert, update, delete on public.attendance_marks to authenticated;
+drop policy if exists fc_admin_all on public.attendance_marks;
+create policy fc_admin_all on public.attendance_marks for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin());
+create or replace function public.fc_mark_who() returns trigger language plpgsql as $$
+begin new.marked_by := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text); new.marked_at := now(); return new; end $$;
+drop trigger if exists fc_mark_who on public.attendance_marks;
+create trigger fc_mark_who before insert or update on public.attendance_marks for each row execute function public.fc_mark_who();
+
+-- Which onboarding forms someone has signed and when. Never what is in them: that stays behind the sign-in code on the forms page.
+create or replace function public.emp_forms_list(p_emp uuid) returns table (kind text, signed_at timestamptz, status text)
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if to_regclass('public.employee_forms') is null then return; end if;
+  return query execute 'select f.kind, max(f.signed_at), (array_agg(f.status order by f.signed_at desc))[1] from public.employee_forms f where f.employee_id = $1 group by f.kind' using p_emp;
+end $$;
+revoke all on function public.emp_forms_list(uuid) from public, anon;
+grant execute on function public.emp_forms_list(uuid) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 41 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 42 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -3158,7 +3188,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.70';
+const APP_VERSION = '2.71';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5050,7 +5080,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday', smwdp: 'SMWDP' };   // employees can only ask for Sick; the office adds the others
-const SCHEMA_VERSION = 41;
+const SCHEMA_VERSION = 42;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -5275,8 +5305,8 @@ async function writeupPrior(empId, exceptId, before) {
   const p = r.data.filter(w => w.id !== exceptId && (!before || w.wdate <= before)); if (!p.length) return '<p class="small muted" style="margin:0 0 10px">No earlier write-ups on file here.</p>';
   return `<div style="border-left:4px solid var(--warn);padding:6px 12px;margin:0 0 12px"><b>${p.length} earlier write-up${p.length > 1 ? 's' : ''}</b>${p.slice(0, 5).map(w => `<div class="small">${esc(new Date(parseYmd(w.wdate)).toLocaleDateString())} · ${WU_LEVEL[w.level]} · ${esc(wuOffText(w))}</div>`).join('')}${p.length > 5 ? `<div class="small">and ${p.length - 5} more</div>` : ''}</div>`;
 }
-async function writeupForm(w) {
-  const d = w || { wdate: ymd(new Date()), level: 'verbal', offenses: [] }, emps = [...S.data.employees].filter(e => e.active || e.id === d.employee_id).sort((a, b) => a.name.localeCompare(b.name));
+async function writeupForm(w, pre) {
+  const d = w || { wdate: ymd(new Date()), level: 'verbal', offenses: [], ...(pre || {}) }, emps = [...S.data.employees].filter(e => e.active || e.id === d.employee_id).sort((a, b) => a.name.localeCompare(b.name));
   const m = openModal(`${modalHead(w ? 'Finish write-up' : 'New write-up')}
     <div class="row"><div class="grow"><label for="wf-emp">Employee</label><select id="wf-emp"><option value="">Choose…</option>${emps.map(e => `<option value="${e.id}" ${e.id === (d.employee_id || A.wuEmp) ? 'selected' : ''}>${esc(e.name)}</option>`).join('')}</select></div><div><label for="wf-date">Date</label><input type="date" id="wf-date" value="${esc(d.wdate)}"></div></div>
     <div id="wf-prior" style="margin-top:10px"></div>
@@ -5990,7 +6020,148 @@ async function tabReview() {
   }
 }
 /* ---------- attendance report ---------- */
-function attSettings() { const a = settings().att || {}; return { start: a.start || '07:00', end: a.end || '15:30', grace: a.grace == null ? 5 : Number(a.grace), sites: a.sites || {} }; }
+function attSettings() { const a = settings().att || {}; return { start: a.start || '07:00', end: a.end || '15:30', grace: a.grace == null ? 5 : Number(a.grace), sites: a.sites || {}, countFrom: a.countFrom || '2026-12-29', countDays: a.countDays || 90 }; }
+// ---------- late and no-show count, by the handbook's steps: 1 = verbal, 2 = written, 3 = termination ----------
+const INC = { Late: 'tardy', 'Left early': 'tardy', Absent: 'absent' }, STEP = ['', 'verbal', 'written', 'final'];
+// One day is one incident, however many things went wrong that day. Days from Field Log, and days with approved time off, don't count.
+function incidentDays(r) {
+  const by = new Map(); for (const e of r.ev) { if (!INC[e.type] || (r.days[e.dk] && (r.days[e.dk].imported || r.days[e.dk].off))) continue; if (!by.has(e.dk)) by.set(e.dk, []); by.get(e.dk).push(e); }
+  return [...by.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([dk, ev]) => ({ dk, ev, site: ev[0].site }));
+}
+async function attendanceCount() {
+  const box = $('#at-count'); if (!box) return;
+  const att = attSettings(), say = t => { box.innerHTML = `<h3 style="margin-top:0">Late and no-show count</h3><p class="muted" style="margin:0">${t}</p>`; };
+  if ((await dbVersion()) < 42) return say('Run the database update first (the yellow bar at the top).');
+  if (!settings().att) return say('Save your site hours first (above). Without the right start times, people would be marked late by mistake.');
+  const yest = ymd(addDays(new Date(), -1)), back = ymd(addDays(new Date(), -att.countDays)), from = att.countFrom > back ? att.countFrom : back;
+  if (from > yest) return say(`Counting starts ${esc(fmtDate(parseYmd(from)))}. Check back the day after.`);
+  let dat, mk, wu;
+  try { [dat, mk, wu] = await Promise.all([attendanceData(from, yest, ''), db().from('attendance_marks').select('*').gte('day', from), db().from('writeups').select('id,employee_id,wdate,level,offenses,status').gte('wdate', from).neq('status', 'void')]); if (mk.error) throw mk.error; if (wu.error) throw wu.error; } catch (e) { return say(esc(errMsg(e))); }
+  if (!$('#at-count')) return;
+  const ok = new Map(mk.data.map(x => [x.employee_id + x.day, x])), list = [];
+  for (const r of dat.rows) {
+    const days = incidentDays(r); if (!days.length || !r.emp.active) continue;
+    const open = days.filter(d => !ok.has(r.emp.id + d.dk)), mine = wu.data.filter(w => w.employee_id === r.emp.id && (w.offenses || []).some(o => o === 'tardy' || o === 'absent'));
+    const given = Math.max(0, ...mine.map(w => STEP.indexOf(w.level))), step = Math.min(3, open.length), last = mine.map(w => w.wdate).sort().pop() || '';
+    list.push({ r, days, open, mine, given, next: step > given ? given + 1 : 0, fresh: open.filter(d => d.dk > last) });
+  }
+  list.sort((a, b) => (b.next > 0) - (a.next > 0) || b.open.length - a.open.length || a.r.emp.name.localeCompare(b.r.emp.name));
+  box.innerHTML = `<h3 style="margin-top:0">Late and no-show count</h3><p class="small muted" style="margin:0 0 8px">From ${esc(fmtDate(parseYmd(from)))} through yesterday. The handbook's steps are 1 incident verbal, 2 written, 3 termination. Late, left early or absent on the same day is one incident. <b>Excuse</b> any that had a good reason, like a doctor's visit or a time clock problem. Nothing is sent to anyone from here.</p>
+    ${list.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th class="num">Count</th><th>Days</th><th>Already written up</th><th>Next step</th></tr>${list.map((x, i) => `<tr><td><button type="button" class="ghost sm" data-ef="${x.r.emp.id}" style="font-weight:700">${esc(x.r.emp.name)}</button></td><td class="num"><b>${x.open.length}</b></td>
+      <td>${x.days.map(d => { const e = ok.get(x.r.emp.id + d.dk); return `<div class="small" style="padding:2px 0${e ? ';opacity:.6' : ''}"><b>${esc(fmtDate(parseYmd(d.dk)))}</b> ${d.ev.map(v => v.type + (v.min ? ` ${v.min} min` : '')).join(', ')} ${e ? `· Excused${e.note ? ': ' + esc(e.note) : ''} <button type="button" class="ghost sm" data-unex="${x.r.emp.id}|${d.dk}">Undo</button>` : `<button type="button" class="ghost sm" data-ex="${x.r.emp.id}|${d.dk}">Excuse</button>`}</div>`; }).join('')}</td>
+      <td class="small">${x.mine.map(w => `${WU_LEVEL[w.level]} ${esc(fmtDate(parseYmd(w.wdate)))}${w.status === 'draft' ? ' (not finished)' : ''}`).join('<br>') || '—'}</td>
+      <td>${x.next ? `<span class="pill ${x.next === 3 ? 'bad' : 'warn'}">${WU_LEVEL[STEP[x.next]]}</span> <button type="button" class="sm" data-inc="${i}">Start write-up</button>` : '<span class="muted small">Nothing due</span>'}</td></tr>`).join('')}</table></div>` : '<p class="muted" style="margin:0">Nobody has been late, left early or missed a day. 👍</p>'}`;
+  $$('[data-ef]', box).forEach(b => b.onclick = () => openEmpFile(b.dataset.ef));
+  $$('[data-ex]', box).forEach(b => b.onclick = async () => { const [id, day] = b.dataset.ex.split('|'), n = await askNote('Excuse this day', 'Reason (optional)'); if (n === null) return; const u = await db().from('attendance_marks').upsert({ employee_id: id, day, note: n || null }); if (u.error) return toast(errMsg(u.error), 'bad'); attendanceCount(); });
+  $$('[data-unex]', box).forEach(b => b.onclick = async () => { const [id, day] = b.dataset.unex.split('|'), u = await db().from('attendance_marks').delete().eq('employee_id', id).eq('day', day); if (u.error) return toast(errMsg(u.error), 'bad'); attendanceCount(); });
+  $$('[data-inc]', box).forEach(b => b.onclick = () => {
+    const x = list[b.dataset.inc], days = x.fresh.length ? x.fresh : x.open, site = days[days.length - 1].site;
+    const pre = { employee_id: x.r.emp.id, level: STEP[x.next], offenses: [...new Set(days.flatMap(d => d.ev.map(e => INC[e.type])))], department: site ? siteName(site) : '',
+      description: days.map(d => `${parseYmd(d.dk).toLocaleDateString()}: ${d.ev.map(e => e.type === 'Absent' ? 'Did not clock in, and no approved time off' : e.text).join('. ')}.`).join('\n') };
+    renderAdmin('writeups'); writeupForm(null, pre);
+  });
+}
+// ---------- one page per employee ----------
+const FORM_NAME = { w4: 'W-4', g4: 'G-4', i9: 'I-9 Section 1', direct_deposit: 'Direct deposit', handbook: 'Handbook', documents: 'ID documents', info_change: 'Address and contact' }, FORM_NEED = ['w4', 'g4', 'i9', 'direct_deposit', 'handbook'];
+async function openEmpFile(id) {
+  const e = empById(id); if (!e) return;
+  if (A.tab !== 'emp') renderAdmin('emp');
+  const v = await dbVersion(), yest = ymd(addDays(new Date(), -1)), from = ymd(addDays(new Date(), -90)), yr = new Date().getFullYear(), box = (k, t, x = '') => `<div class="card" style="margin:0"><div class="row"><h3 class="grow" style="margin:0">${t}</h3>${x}</div><div id="ef-${k}" class="muted" style="margin-top:8px">Loading…</div></div>`;
+  $('#page').innerHTML = `<div id="ef-page"><button type="button" class="ghost noprint" id="ef-back">← All employees</button>
+    <div class="card" style="margin-top:6px"><div class="row"><div class="grow"><h2 style="margin:0">${esc(e.name)}</h2><div class="muted">${[e.emp_code && 'Employee # ' + e.emp_code, e.trade, e.pending ? 'New sign-up' : e.active ? '' : 'Inactive'].filter(Boolean).map(esc).join(' · ')}</div><div class="small" id="ef-con"></div>
+      <div style="margin-top:6px">${e.foreman ? '<span class="pill blue">Foreman</span> ' : ''}${e.clocks_in === false ? '<span class="pill">Doesn\'t clock in</span> ' : ''}<span class="pill ${e.has_pin ? 'ok' : 'warn'}">${e.has_pin ? 'PIN set' : 'No PIN'}</span> <span class="pill ${e.face_descriptors && e.face_descriptors.length ? 'ok' : 'warn'}">${e.face_descriptors && e.face_descriptors.length ? 'Face set up' : 'No face'}</span> ${e.has_ssn4 ? '' : '<span class="pill warn">No last 4 of SSN</span>'}</div></div>
+      <div class="noprint row"><button type="button" class="sec" id="ef-print">Print</button><button type="button" id="ef-edit">Edit</button></div></div></div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;margin-top:14px">${box('wu', 'Write-ups', '<button type="button" class="sm sec noprint" id="ef-new">+ New</button>')}${box('att', 'Attendance, last 90 days')}${box('off', 'Time off in ' + yr)}${box('hrs', 'Hours by week')}${box('frm', 'Onboarding forms', '<a class="small noprint" href="forms-admin.html">Open forms</a>')}${box('con2', 'Face consent')}</div></div>`;
+  const put = (k, html) => { const d = $('#ef-' + k); if (d && $('#ef-page')) { d.classList.remove('muted'); d.innerHTML = html; } }, none = t => `<span class="muted">${t}</span>`, fail = k => x => put(k, `<span class="err">${esc(errMsg(x))}</span>`);
+  $('#ef-back').onclick = tabEmployees; $('#ef-edit').onclick = () => empForm(e);
+  $('#ef-print').onclick = () => { const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad'); w.document.write(`<!DOCTYPE html><html><head><title>${esc(e.name)}</title><style>body{font-family:Arial,sans-serif;font-size:13px;margin:24px}.card{border:1px solid #999;border-radius:6px;padding:10px 12px;margin:0 0 10px!important;break-inside:avoid}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:3px 6px;border-bottom:1px solid #ddd}.num{text-align:right}.noprint,button{display:none}.muted{color:#555}.pill{border:1px solid #999;border-radius:9px;padding:1px 7px}h2,h3{margin:0}</style></head><body>${$('#ef-page').innerHTML}<p class="muted">Printed ${esc(new Date().toLocaleDateString())}</p><script>setTimeout(()=>print(),300)<\/script></body></html>`); w.document.close(); };
+  if (v >= 40) $('#ef-new').onclick = () => { renderAdmin('writeups'); writeupForm(null, { employee_id: id }); }; else $('#ef-new').hidden = true;
+  db().from('employee_contacts').select('phone,email').eq('employee_id', id).then(r => { const c = !r.error && r.data && r.data[0]; if (c && $('#ef-con')) $('#ef-con').textContent = [c.phone, c.email].filter(Boolean).join(' · '); });
+  if (v < 40) put('wu', none('Run the database update first.')); else db().from('writeups').select(wuCols()).eq('employee_id', id).order('wdate', { ascending: false }).then(r => { if (r.error) return fail('wu')(r.error);
+    put('wu', r.data.length ? r.data.map(w => `<div style="padding:4px 0"><button type="button" class="ghost sm" data-efw="${w.id}">${esc(parseYmd(w.wdate).toLocaleDateString())}</button> <b>${WU_LEVEL[w.level]}</b>${w.status === 'void' ? ' (voided)' : ''}<div class="small muted">${esc(wuOffText(w))} · ${wuSigned(w)}</div></div>`).join('') : none('None')); $$('[data-efw]').forEach(b => b.onclick = () => { renderAdmin('writeups'); openWriteup(b.dataset.efw); }); });
+  db().from('leave_requests').select('kind,start_date,end_date,hours_per_day,status').eq('employee_id', id).gte('end_date', yr + '-01-01').lte('start_date', yr + '-12-31').order('start_date', { ascending: false }).then(r => { if (r.error) return fail('off')(r.error);
+    const tot = {}; for (const x of r.data) if (x.status === 'approved') { const a = x.start_date < yr + '-01-01' ? yr + '-01-01' : x.start_date, b = x.end_date > yr + '-12-31' ? yr + '-12-31' : x.end_date; tot[x.kind] = (tot[x.kind] || 0) + (Math.round((parseYmd(b) - parseYmd(a)) / 864e5) + 1) * Number(x.hours_per_day); }
+    put('off', r.data.length ? `<div>${Object.entries(tot).map(([k, h]) => `<span class="pill">${LEAVE_KIND[k] || k}: ${h} h</span>`).join(' ')}</div>${r.data.slice(0, 12).map(x => `<div class="small" style="padding:3px 0">${LEAVE_KIND[x.kind] || esc(x.kind)} · ${esc(leaveDates(x))}${x.status === 'approved' ? '' : x.status === 'denied' ? ' · denied' : ' · <b>waiting for you</b>'}</div>`).join('')}${r.data.length > 12 ? `<div class="small muted">and ${r.data.length - 12} more</div>` : ''}` : none('None')); });
+  if (v < 42) put('frm', none('Run the database update first.')); else db().rpc('emp_forms_list', { p_emp: id }).then(r => { if (r.error) return fail('frm')(r.error); const got = new Map((r.data || []).map(x => [x.kind, x]));
+    put('frm', [...FORM_NEED, ...[...got.keys()].filter(k => !FORM_NEED.includes(k))].map(k => { const x = got.get(k); return `<div style="padding:3px 0">${x ? '<span class="pill ok">Signed</span>' : '<span class="pill warn">Not on file</span>'} ${FORM_NAME[k] || esc(k)}${x ? ` <span class="small muted">${esc(new Date(x.signed_at).toLocaleDateString())}</span>` : ''}</div>`; }).join('') + '<p class="small muted" style="margin:6px 0 0">Only forms signed online show here, not paper ones.</p>'); });
+  put('con2', e.face_consent_at ? `Signed ${esc(new Date(e.face_consent_at).toLocaleDateString())} <button type="button" class="ghost sm" id="ef-cv">View</button>` : none('Not signed')); if ($('#ef-cv')) $('#ef-cv').onclick = () => showConsents(e);
+  attendanceData(from, yest, '').then(d => { const r = d.rows.find(x => x.emp.id === id);
+    if (!r) { put('att', none(e.clocks_in === false ? 'Doesn\'t use the time clock' : 'Nothing in the last 90 days')); return put('hrs', none('No hours in the last 90 days')); }
+    const inc = incidentDays(r), n = t => inc.reduce((a, x) => a + x.ev.filter(q => q.type === t).length, 0);
+    put('att', `<div><span class="pill">${r.worked} days worked</span> <span class="pill ${n('Late') ? 'warn' : ''}">${n('Late')} late</span> <span class="pill ${n('Left early') ? 'warn' : ''}">${n('Left early')} left early</span> <span class="pill ${n('Absent') ? 'bad' : ''}">${n('Absent')} absent</span></div>${inc.slice().reverse().slice(0, 10).map(x => `<div class="small" style="padding:3px 0"><b>${esc(fmtDate(parseYmd(x.dk)))}</b> ${x.ev.map(q => esc(q.type === 'Absent' ? 'Absent' : q.text)).join('. ')}</div>`).join('')}${settings().att ? '' : '<div class="small muted">Site hours are not set, so late and early may be off.</div>'}`);
+    const wk = new Map(); for (const s of r.shifts) { const k = ymd(weekStartOf(new Date(s.in), settings().weekStart)); const o = wk.get(k) || { w: 0, ot: 0 }; o.w += s.workMin || 0; o.ot += s.otMin || 0; wk.set(k, o); }
+    put('hrs', `<table><tr><th>Week of</th><th class="num">Worked</th><th class="num">Overtime</th></tr>${[...wk.entries()].sort((a, b) => b[0].localeCompare(a[0])).slice(0, 8).map(([k, o]) => `<tr><td>${esc(fmtDate(parseYmd(k)))}</td><td class="num">${hrs(o.w)}</td><td class="num">${o.ot ? hrs(o.ot) : ''}</td></tr>`).join('')}</table>`);
+  }).catch(x => { fail('att')(x); fail('hrs')(x); });
+}
+// Everyone's late, left early and absent days between two dates. Used by Attendance, the late and no-show count and the employee page.
+async function attendanceData(fromY, toY, site) {
+  const st = settings(), att = attSettings();
+  const from = parseYmd(fromY), to = parseYmd(toY), back = addDays(from, -14);
+  const punches = await loadPunches(ymd(back), toY);
+  const leave = await db().from('leave_requests').select('employee_id,kind,start_date,end_date').eq('status', 'approved').lte('start_date', toY).gte('end_date', fromY);
+  if (leave.error) throw leave.error;
+  const today = ymd(new Date());
+  const tod = ms => { const d = new Date(ms); return d.getHours() * 60 + d.getMinutes(); };
+  const hm = s => { const [h, m] = String(s).split(':').map(Number); return h * 60 + (m || 0); };
+  const clock = min => { const h = Math.floor(min / 60), m = Math.round(min % 60); return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
+  const median = a => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.floor((s.length - 1) / 2)] : null; };
+  // each person's days
+  const people = computeTimesheet(punches, S.data.employees.filter(e => !e.pending && e.clocks_in !== false), st, back, to).map(t => {
+    const days = {};
+    for (const s of t.shifts) {
+      const k = ymd(s.in); const d = days[k] = days[k] || { dk: k, first: s.in, last: null, site: s.site || null, min: 0, noOut: false, imported: true };
+      if (!(s.punches || []).some(p => String(p.note || '').startsWith(FL_NOTE))) d.imported = false;
+      if (s.in < d.first) { d.first = s.in; d.site = s.site || d.site; }
+      if (s.out) { if (ymd(s.out) === k) d.last = Math.max(d.last || 0, s.out); else d.last = -1; } else if (k !== today) d.noOut = true;
+      d.min += s.workMin || 0;
+    }
+    return { emp: t.emp, days, shifts: t.shifts };
+  });
+  // who worked where each day, and each site's usual hours
+  const siteDay = {}, firsts = {}, lasts = {};
+  for (const p of people) for (const d of Object.values(p.days)) {
+    if (!d.site) continue;
+    ((siteDay[d.site] = siteDay[d.site] || {})[d.dk] = siteDay[d.site][d.dk] || new Set()).add(p.emp.id);
+    if (d.dk >= fromY) { (firsts[d.site] = firsts[d.site] || []).push(tod(d.first)); if (d.last > 0) (lasts[d.site] = lasts[d.site] || []).push(tod(d.last)); }
+  }
+  const usual = {}; for (const sid in siteDay) usual[sid] = median(Object.values(siteDay[sid]).map(x => x.size)) || 1;
+  const crewWorked = (sid, dk, empId) => { const set = (siteDay[sid] || {})[dk]; const n = set ? [...set].filter(id => id !== empId).length : 0; return n >= Math.max(1, Math.ceil(usual[sid] * 0.5)); };
+  const off = {};
+  for (const x of leave.data) for (let d = parseYmd(x.start_date > fromY ? x.start_date : fromY); ymd(d) <= (x.end_date < toY ? x.end_date : toY); d = addDays(d, 1)) (off[x.employee_id] = off[x.employee_id] || {})[ymd(d)] = x.kind;
+  const sched = sid => { const s = att.sites[sid] || {}; return { start: hm(s.start || att.start), end: hm(s.end || att.end) }; };
+  const rows = [];
+  for (const p of people) {
+    const ev = []; let worked = 0;
+    const dks = Object.keys(p.days).sort();
+    for (const dk of dks) {
+      if (dk < fromY || dk > toY) continue;
+      const d = p.days[dk]; if (site && d.site !== site) continue;
+      worked++; d.off = !!(off[p.emp.id] || {})[dk];
+      const sc = sched(d.site), f = tod(d.first);
+      if (f > sc.start + att.grace) ev.push({ dk, site: d.site, type: 'Late', min: f - sc.start, text: `Clocked in ${clock(f)}, start is ${clock(sc.start)} (${f - sc.start} min late)` });
+      if (d.noOut) ev.push({ dk, site: d.site, type: 'Missing clock-out', min: 0, text: 'No clock-out that day' });
+      else if (d.last > 0 && tod(d.last) < sc.end - att.grace) ev.push({ dk, site: d.site, type: 'Left early', min: sc.end - tod(d.last), text: `Clocked out ${clock(tod(d.last))}, end is ${clock(sc.end)} (${sc.end - tod(d.last)} min early)` });
+    }
+    const hired = p.emp.created_at ? ymd(p.emp.created_at) : '';
+    for (let d = new Date(from); d <= to; d = addDays(d, 1)) {
+      const dk = ymd(d); if (p.days[dk] || dk >= today || dk < hired) continue;
+      const kind = (off[p.emp.id] || {})[dk];
+      if (d.getDay() === 0 || d.getDay() === 6) continue;
+      // their site = where they last worked in the two weeks before
+      const prev = dks.filter(k => k < dk && k >= ymd(addDays(d, -14))).pop(); const home = prev ? p.days[prev].site : null;
+      if (site && home !== site) continue;
+      if (kind) { ev.push({ dk, site: home, type: 'Time off', min: 0, text: `Approved ${kind} time off` }); continue; }
+      if (!p.emp.active || !home) continue;
+      if (crewWorked(home, dk, p.emp.id)) ev.push({ dk, site: home, type: 'Absent', min: 0, text: `No clock-in. The crew at ${siteName(home)} worked that day.` });
+    }
+    ev.sort((a, b) => a.dk.localeCompare(b.dk));
+    const n = t => ev.filter(e => e.type === t).length;
+    const r = { emp: p.emp, worked, ev, days: p.days, shifts: p.shifts, late: n('Late'), lateMin: ev.filter(e => e.type === 'Late').reduce((a, e) => a + e.min, 0), early: n('Left early'), absent: n('Absent'), off: n('Time off'), noOut: n('Missing clock-out') };
+    r.score = r.absent * 3 + r.late + r.early + r.noOut;
+    if (worked || ev.length) rows.push(r);
+  }
+  return { rows, firsts, lasts, from, to, hm, clock, median };
+}
 async function tabAttendance() {
   const st = settings(), att = attSettings();
   if (!A.atFrom) { A.atTo = ymd(addDays(new Date(), -1)); A.atFrom = ymd(addDays(new Date(), -30)); A.atSite = ''; A.atOnly = true; }
@@ -6005,77 +6176,15 @@ async function tabAttendance() {
     <p class="muted small" style="margin:6px 0 0"><b>Late</b>: first clock-in more than ${att.grace} min after the site's start time. <b>Left early</b>: last clock-out more than ${att.grace} min before the end time. <b>Absent</b>: a weekday when the rest of their site's crew worked, with no clock-in and no approved time off.</p>
     ${settings().att ? '' : `<p class="pill warn" style="display:block;margin:8px 0 0;white-space:normal">Set each site's start and end time under "Site hours" below first. Until then every site uses 7:00 AM to 3:30 PM, so late and early counts may be off.</p>`}
     <details style="margin-top:8px" id="at-hours"><summary style="cursor:pointer;font-weight:600">Site hours</summary><div id="at-hrs" class="muted" style="margin-top:8px">Loading…</div></details></div>
+    <div class="card" id="at-count" style="margin-top:14px"><h3 style="margin-top:0">Late and no-show count</h3><div class="muted">Loading…</div></div>
     <div class="card" style="margin-top:14px"><div id="at-out" class="tablewrap muted">Loading…</div></div>`;
+  attendanceCount();
   const reload = () => { A.atFrom = $('#at-from').value; A.atTo = $('#at-to').value; A.atSite = $('#at-site').value; A.atOnly = $('#at-only').checked; tabAttendance(); };
   ['#at-from', '#at-to', '#at-site', '#at-only'].forEach(id => $(id).onchange = reload);
   const out = $('#at-out');
-  const from = parseYmd(A.atFrom), to = parseYmd(A.atTo), back = addDays(from, -14);
-  let punches, leave;
-  try {
-    punches = await loadPunches(ymd(back), A.atTo);
-    leave = await db().from('leave_requests').select('employee_id,kind,start_date,end_date').eq('status', 'approved').lte('start_date', A.atTo).gte('end_date', A.atFrom);
-    if (leave.error) throw leave.error;
-  } catch (e) { out.textContent = errMsg(e); return; }
+  let dat; try { dat = await attendanceData(A.atFrom, A.atTo, A.atSite); } catch (e) { out.textContent = errMsg(e); return; }
   if (!$('#at-out')) return;
-  const today = ymd(new Date());
-  const tod = ms => { const d = new Date(ms); return d.getHours() * 60 + d.getMinutes(); };
-  const hm = s => { const [h, m] = String(s).split(':').map(Number); return h * 60 + (m || 0); };
-  const clock = min => { const h = Math.floor(min / 60), m = Math.round(min % 60); return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h < 12 ? 'AM' : 'PM'}`; };
-  const median = a => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.floor((s.length - 1) / 2)] : null; };
-  // each person's days
-  const people = computeTimesheet(punches, S.data.employees.filter(e => !e.pending && e.clocks_in !== false), st, back, to).map(t => {
-    const days = {};
-    for (const s of t.shifts) {
-      const k = ymd(s.in); const d = days[k] = days[k] || { dk: k, first: s.in, last: null, site: s.site || null, min: 0, noOut: false };
-      if (s.in < d.first) { d.first = s.in; d.site = s.site || d.site; }
-      if (s.out) { if (ymd(s.out) === k) d.last = Math.max(d.last || 0, s.out); else d.last = -1; } else if (k !== today) d.noOut = true;
-      d.min += s.workMin || 0;
-    }
-    return { emp: t.emp, days };
-  });
-  // who worked where each day, and each site's usual hours
-  const siteDay = {}, firsts = {}, lasts = {};
-  for (const p of people) for (const d of Object.values(p.days)) {
-    if (!d.site) continue;
-    ((siteDay[d.site] = siteDay[d.site] || {})[d.dk] = siteDay[d.site][d.dk] || new Set()).add(p.emp.id);
-    if (d.dk >= A.atFrom) { (firsts[d.site] = firsts[d.site] || []).push(tod(d.first)); if (d.last > 0) (lasts[d.site] = lasts[d.site] || []).push(tod(d.last)); }
-  }
-  const usual = {}; for (const sid in siteDay) usual[sid] = median(Object.values(siteDay[sid]).map(x => x.size)) || 1;
-  const crewWorked = (sid, dk, empId) => { const set = (siteDay[sid] || {})[dk]; const n = set ? [...set].filter(id => id !== empId).length : 0; return n >= Math.max(1, Math.ceil(usual[sid] * 0.5)); };
-  const off = {};
-  for (const x of leave.data) for (let d = parseYmd(x.start_date > A.atFrom ? x.start_date : A.atFrom); ymd(d) <= (x.end_date < A.atTo ? x.end_date : A.atTo); d = addDays(d, 1)) (off[x.employee_id] = off[x.employee_id] || {})[ymd(d)] = x.kind;
-  const sched = sid => { const s = att.sites[sid] || {}; return { start: hm(s.start || att.start), end: hm(s.end || att.end) }; };
-  const rows = [];
-  for (const p of people) {
-    const ev = []; let worked = 0;
-    const dks = Object.keys(p.days).sort();
-    for (const dk of dks) {
-      if (dk < A.atFrom || dk > A.atTo) continue;
-      const d = p.days[dk]; if (A.atSite && d.site !== A.atSite) continue;
-      worked++;
-      const sc = sched(d.site), f = tod(d.first);
-      if (f > sc.start + att.grace) ev.push({ dk, site: d.site, type: 'Late', min: f - sc.start, text: `Clocked in ${clock(f)}, start is ${clock(sc.start)} (${f - sc.start} min late)` });
-      if (d.noOut) ev.push({ dk, site: d.site, type: 'Missing clock-out', min: 0, text: 'No clock-out that day' });
-      else if (d.last > 0 && tod(d.last) < sc.end - att.grace) ev.push({ dk, site: d.site, type: 'Left early', min: sc.end - tod(d.last), text: `Clocked out ${clock(tod(d.last))}, end is ${clock(sc.end)} (${sc.end - tod(d.last)} min early)` });
-    }
-    const hired = p.emp.created_at ? ymd(p.emp.created_at) : '';
-    for (let d = new Date(from); d <= to; d = addDays(d, 1)) {
-      const dk = ymd(d); if (p.days[dk] || dk >= today || dk < hired) continue;
-      const kind = (off[p.emp.id] || {})[dk];
-      if (d.getDay() === 0 || d.getDay() === 6) continue;
-      // their site = where they last worked in the two weeks before
-      const prev = dks.filter(k => k < dk && k >= ymd(addDays(d, -14))).pop(); const home = prev ? p.days[prev].site : null;
-      if (A.atSite && home !== A.atSite) continue;
-      if (kind) { ev.push({ dk, site: home, type: 'Time off', min: 0, text: `Approved ${kind} time off` }); continue; }
-      if (!p.emp.active || !home) continue;
-      if (crewWorked(home, dk, p.emp.id)) ev.push({ dk, site: home, type: 'Absent', min: 0, text: `No clock-in. The crew at ${siteName(home)} worked that day.` });
-    }
-    ev.sort((a, b) => a.dk.localeCompare(b.dk));
-    const n = t => ev.filter(e => e.type === t).length;
-    const r = { emp: p.emp, worked, ev, late: n('Late'), lateMin: ev.filter(e => e.type === 'Late').reduce((a, e) => a + e.min, 0), early: n('Left early'), absent: n('Absent'), off: n('Time off'), noOut: n('Missing clock-out') };
-    r.score = r.absent * 3 + r.late + r.early + r.noOut;
-    if ((worked || ev.length) && (!A.atOnly || r.score > 0)) rows.push(r);
-  }
+  const { firsts, lasts, from, to, hm, clock, median } = dat, rows = dat.rows.filter(r => !A.atOnly || r.score > 0);
   rows.sort((a, b) => b.score - a.score || a.emp.name.localeCompare(b.emp.name));
   const range = `${fmtDate(from)} – ${fmtDate(to)}`;
   const cell = (n, cls) => n ? `<span class="pill ${cls}">${n}</span>` : '<span class="muted">0</span>';
@@ -6108,11 +6217,11 @@ async function tabAttendance() {
   hb.innerHTML = `<table style="max-width:640px"><tr><th>Site</th><th>Start</th><th>End</th><th></th></tr>
     <tr><td><b>Every other site</b></td><td><input type="time" id="ah-s" value="${att.start}"></td><td><input type="time" id="ah-e" value="${att.end}"></td><td></td></tr>
     ${sites.map(x => `<tr><td>${esc(x.name)}</td><td><input type="time" data-ahs="${x.id}" value="${(att.sites[x.id] || {}).start || ''}"></td><td><input type="time" data-ahe="${x.id}" value="${(att.sites[x.id] || {}).end || ''}"></td><td class="small muted">${hint(x.id)}</td></tr>`).join('')}</table>
-    <div class="row" style="margin-top:8px;align-items:flex-end"><div><label>Minutes allowed before it counts</label><input type="number" id="ah-g" min="0" max="60" value="${att.grace}" style="width:90px"></div><button type="button" id="ah-save">Save site hours</button><span class="err" id="ah-err"></span></div>
+    <div class="row" style="margin-top:8px;align-items:flex-end"><div><label>Minutes allowed before it counts</label><input type="number" id="ah-g" min="0" max="60" value="${att.grace}" style="width:90px"></div><div><label>Start counting on</label><input type="date" id="ah-cf" value="${att.countFrom}"></div><div><label>Days until one drops off</label><input type="number" id="ah-cd" min="7" max="366" value="${att.countDays}" style="width:90px"></div><button type="button" id="ah-save">Save site hours</button><span class="err" id="ah-err"></span></div>
     <p class="small muted">Leave a site's times empty to use the "Every other site" times.</p>`;
   if (!settings().att) $('#at-hours').open = true;
   $('#ah-save').onclick = async () => {
-    const a = { start: $('#ah-s').value || '07:00', end: $('#ah-e').value || '15:30', grace: Math.max(0, Math.min(60, Number($('#ah-g').value) || 0)), sites: {} };
+    const a = { start: $('#ah-s').value || '07:00', end: $('#ah-e').value || '15:30', grace: Math.max(0, Math.min(60, Number($('#ah-g').value) || 0)), countFrom: $('#ah-cf').value || '2026-12-29', countDays: Math.max(7, Math.min(366, Number($('#ah-cd').value) || 90)), sites: {} };
     for (const x of sites) { const s = $(`[data-ahs="${x.id}"]`).value, e = $(`[data-ahe="${x.id}"]`).value; if (s || e) a.sites[x.id] = { start: s || a.start, end: e || a.end }; }
     if (hm(a.end) <= hm(a.start) || Object.values(a.sites).some(v => hm(v.end) <= hm(v.start))) return $('#ah-err').textContent = 'End time has to be after start time.';
     const { error } = await db().from('settings').update({ data: { ...(S.data.settings || {}), att: a } }).eq('id', 1);
@@ -6658,12 +6767,13 @@ function tabEmployees() {
       <option value="all" ${A.empShow === 'all' ? 'selected' : ''}>Everyone (${list.length})</option></select></div></div>
     <div class="tablewrap"><table style="margin-top:10px"><tr><th>Name</th><th class="hide-sm">Employee #</th><th>Face</th><th>PIN</th><th>Status</th><th></th></tr>
     ${shown.length ? '' : `<tr><td colspan="6" class="muted">${A.empShow === 'inactive' ? 'No inactive employees.' : 'No employees to show.'}</td></tr>`}
-    ${shown.map(e => `<tr><td><b>${esc(e.name)}</b>${e.trade ? `<div class="muted small">${esc(e.trade)}</div>` : ''}${e.any_location ? ' <span class="pill warn">Clocks in anywhere</span>' : ''}${e.foreman ? ' <span class="pill blue">Foreman</span>' : ''}${e.vz_vehicle ? ` <span class="pill">Truck ${esc(vzName(e.vz_vehicle))}</span>` : ''}</td><td class="hide-sm">${esc(e.emp_code || '')}</td>
+    ${shown.map(e => `<tr><td><button type="button" class="ghost" data-file="${e.id}" title="Open their page" style="padding:0;font-weight:700;text-align:left">${esc(e.name)}</button>${e.trade ? `<div class="muted small">${esc(e.trade)}</div>` : ''}${e.any_location ? ' <span class="pill warn">Clocks in anywhere</span>' : ''}${e.foreman ? ' <span class="pill blue">Foreman</span>' : ''}${e.vz_vehicle ? ` <span class="pill">Truck ${esc(vzName(e.vz_vehicle))}</span>` : ''}</td><td class="hide-sm">${esc(e.emp_code || '')}</td>
       <td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Enrolled</span>' : '<span class="pill">Not enrolled</span>'}${e.face_consent_at ? ` <button type="button" class="ghost sm" data-consent="${e.id}">Consent</button>` : ''}</td>
       <td>${e.has_pin ? `<span class="pill blue" data-pin="${e.id}">Set</span>` : '<span class="muted small">none</span>'}${e.face_exempt ? ' <span class="pill warn" title="May clock in with PIN instead of face">PIN OK</span>' : ''}${e.has_ssn4 ? '' : ' <span class="muted small" title="No SSN digits, so they can\'t use the time-off website">· no SSN</span>'}</td>
       <td>${e.pending ? '<span class="pill warn">New sign-up</span>' : e.active ? (e.clocks_in === false ? '<span class="pill">Doesn\'t clock in</span>' : 'Active') : '<span class="muted">Inactive</span>'}</td>
       <td style="white-space:nowrap"><button type="button" class="sm" data-enroll="${e.id}">${e.face_descriptors && e.face_descriptors.length ? 'Re-enroll' : 'Enroll face'}</button> <button type="button" class="sm sec" data-edit="${e.id}">Edit</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted">No employees yet.</td></tr>'}
     </table></div></div>`;
+  $$('[data-file]').forEach(b => b.onclick = () => openEmpFile(b.dataset.file));
   $('#e-show').onchange = () => { A.empShow = $('#e-show').value; tabEmployees(); };
   $('#e-add').onclick = () => empForm(null);
   $('#e-imp').onclick = importEmployees;

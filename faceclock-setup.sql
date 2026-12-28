@@ -3040,8 +3040,38 @@ revoke all on function public.web_writeup_sign(text, text, uuid, text) from publ
 grant execute on function public.web_writeup_mine(text, text) to anon, authenticated;
 grant execute on function public.web_writeup_sign(text, text, uuid, text) to anon, authenticated;
 
+-- ===== Version 2.71: excused late/no-show days, and the employee page =====
+create table if not exists public.attendance_marks (
+  employee_id uuid not null references public.employees(id) on delete cascade,
+  day         date not null,
+  note        text check (char_length(note) <= 300),
+  marked_by   text,
+  marked_at   timestamptz not null default now(),
+  primary key (employee_id, day)
+);
+alter table public.attendance_marks enable row level security;
+revoke all on public.attendance_marks from anon, authenticated;
+grant select, insert, update, delete on public.attendance_marks to authenticated;
+drop policy if exists fc_admin_all on public.attendance_marks;
+create policy fc_admin_all on public.attendance_marks for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin());
+create or replace function public.fc_mark_who() returns trigger language plpgsql as $$
+begin new.marked_by := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text); new.marked_at := now(); return new; end $$;
+drop trigger if exists fc_mark_who on public.attendance_marks;
+create trigger fc_mark_who before insert or update on public.attendance_marks for each row execute function public.fc_mark_who();
+
+-- Which onboarding forms someone has signed and when. Never what is in them: that stays behind the sign-in code on the forms page.
+create or replace function public.emp_forms_list(p_emp uuid) returns table (kind text, signed_at timestamptz, status text)
+language plpgsql stable security definer set search_path = public as $$
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if to_regclass('public.employee_forms') is null then return; end if;
+  return query execute 'select f.kind, max(f.signed_at), (array_agg(f.status order by f.signed_at desc))[1] from public.employee_forms f where f.employee_id = $1 group by f.kind' using p_emp;
+end $$;
+revoke all on function public.emp_forms_list(uuid) from public, anon;
+grant execute on function public.emp_forms_list(uuid) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 41 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 42 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
