@@ -5693,8 +5693,8 @@ async function tabTime() {
       <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="t-csv1">Export summary</button><button type="button" class="sec" id="t-csv2">Export shifts</button><button type="button" class="sec" id="t-fdn">Export for Foundation</button><button type="button" class="ghost" id="t-del">Deleted punches</button></div>
     </div><div id="t-lock"></div></div>
     <div id="t-ot"></div>
-    <div class="card" style="margin-top:14px"><div id="t-out" class="tablewrap muted">Loading…</div></div><div id="pp-box"></div><div id="jh-box"></div>
-    <details class="card" id="pd-box" style="margin-top:22px" ${A.pdOpen ? 'open' : ''}><summary style="cursor:pointer"><h2 style="display:inline;margin:0">Per diem report</h2> <span class="muted small">days worked by trade</span></summary><div id="pd-in" style="margin-top:12px"></div></details>`;
+    <div class="card" style="margin-top:14px"><div id="t-out" class="tablewrap muted">Loading…</div></div><details class="card" id="pd-box" style="margin-top:22px" ${A.pdOpen ? 'open' : ''}><summary style="cursor:pointer"><h2 style="display:inline;margin:0">Union per diem report (sheet metal)</h2> <span class="muted small">days worked by trade</span></summary><div id="pd-in" style="margin-top:12px"></div></details>
+    <div id="pp-box"></div><div id="jh-box"></div>`;
   $('#pd-box').ontoggle = () => { A.pdOpen = $('#pd-box').open; if (A.pdOpen && !$('#pd-out')) tabPerDiem(); };
   $('#t-del').onclick = deletedPunches;
   const reload = () => { A.from = $('#t-from').value; A.to = $('#t-to').value; A.site = $('#t-site').value; tabTime(); };
@@ -5826,9 +5826,9 @@ function perDiemNote(p) {
 }
 async function perDiemCard() {
   const box = $('#pp-box'); if (!box) return; let list;
-  try { list = await perDiemPay(); } catch (e) { box.innerHTML = `<div class="card" style="margin-top:22px"><h2 style="margin:0">Per diem pay</h2><p class="err">${esc(errMsg(e))}</p></div>`; return; }
+  try { list = await perDiemPay(); } catch (e) { box.innerHTML = `<div class="card" style="margin-top:22px"><h2 style="margin:0">Per diem pay (paid by the office)</h2><p class="err">${esc(errMsg(e))}</p></div>`; return; }
   if ($('#pp-box') !== box || !list) return;
-  box.innerHTML = `<div class="card" style="margin-top:22px"><div class="row"><h2 class="grow" style="margin:0">Per diem pay</h2>${list.some(p => p.list.length) ? '<button type="button" class="sec" id="pp-csv">Export</button>' : ''}<button type="button" class="sec" id="pp-add">+ Add someone</button></div>
+  box.innerHTML = `<div class="card" style="margin-top:22px"><div class="row"><h2 class="grow" style="margin:0">Per diem pay (paid by the office)</h2>${list.some(p => p.list.length) ? '<button type="button" class="sec" id="pp-csv">Export</button>' : ''}<button type="button" class="sec" id="pp-add">+ Add someone</button></div>
     ${list.length ? `<p class="small muted" style="margin:6px 0 0">${esc(fmtDate(parseYmd(A.from)))} to ${esc(fmtDate(parseYmd(A.to)))}, from their punches. One amount per day worked. Not in the hours file: enter it in Foundation on an "Additional by Employee" timecard.</p>${list.map(p => `<div style="margin-top:12px"><b>${esc(p.emp.name)}</b> <span class="muted small">${p.emp.emp_code ? '#' + esc(p.emp.emp_code) + ' · ' : ''}earn code ${esc(p.rule.earn_code)}</span> <button type="button" class="ghost sm" data-pp="${p.emp.id}">Change</button>
       ${p.list.length ? `<table style="max-width:560px">${perDiemLines(p)}<tr><td><b>Total</b></td><td class="num">${p.list.length} day${p.list.length === 1 ? '' : 's'}</td><td class="num"><b>${usd(p.total)}</b></td></tr></table><div class="small muted">${p.list.map(d => esc(fmtDate(parseYmd(d.day))) + ' (' + esc(jobCode(d.job)) + ')').join(' · ')}</div>` : '<div class="muted">No per diem days in these dates.</div>'}${perDiemNote(p)}</div>`).join('')}` : '<p class="small muted" style="margin:6px 0 0">Nobody is set up yet. Add someone who gets a set amount for each day on certain jobs.</p>'}</div>`;
   $('#pp-add').onclick = () => perDiemForm(null); $$('[data-pp]', box).forEach(b => b.onclick = () => perDiemForm(list.find(p => p.emp.id === b.dataset.pp).rule));
