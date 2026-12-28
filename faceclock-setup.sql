@@ -1624,7 +1624,7 @@ begin
   if v_total = 0 and not p_force then return 'nothing new'; end if;
   for r in
     select i.at, i.device, i.message, e.name as emp, s.name as site, i.detail ->> 'closest' as closest, i.detail ->> 'typed' as typed, i.detail ->> 'guess' as guess,
-      case i.detail ->> 'page' when 'timeoff' then 'Sick leave' when 'ticket' then 'Delivery ticket' when 'writeup' then 'Write-up' when 'mytime' then 'Approve my hours' when 'newhire' then 'New hire sign-up' when 'forms' then 'Onboarding and update my info' end as page
+      case i.detail ->> 'page' when 'timeoff' then 'Sick leave' when 'ticket' then 'Delivery ticket' when 'writeup' then 'Write-up' when 'sign' then 'Signing a write-up' when 'mytime' then 'Approve my hours' when 'newhire' then 'New hire sign-up' when 'forms' then 'Onboarding and update my info' end as page
     from public.clock_issues i
     left join public.employees e on e.id = i.employee_id
     left join public.sites s on s.id = i.site_id
@@ -2697,7 +2697,7 @@ declare v_msg text := left(trim(regexp_replace(coalesce(p_message, ''), '[[:spac
         v_name text := nullif(left(trim(regexp_replace(coalesce(p_name, ''), '[[:space:][:cntrl:]]+', ' ', 'g')), 80), '');
         v_emp uuid; v_try uuid; v_full text; n int; d jsonb;
 begin
-  if p_page is null or p_page not in ('timeoff', 'ticket', 'mytime', 'newhire', 'forms', 'writeup') then return; end if;
+  if p_page is null or p_page not in ('timeoff', 'ticket', 'mytime', 'newhire', 'forms', 'writeup', 'sign') then return; end if;
   if p_code is null or p_code not in ('web_refused', 'web_server', 'web_offline', 'web_left', 'web_crash', 'web_form', 'web_pin') then return; end if;
   if v_msg = '' then return; end if;
   if (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 minute') >= 40
@@ -2737,7 +2737,7 @@ declare v_cut boolean := false; v_fn text := public.fc_web_fn(); v_page text; v_
 begin
   if (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 minute') >= 40
      or (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 day') >= 600 then return; end if;
-  v_page := case when v_fn in ('web_request_leave', 'web_my_requests', 'web_add_doc') then 'timeoff' when v_fn in ('web_ticket_open', 'web_add_ticket') then 'ticket' when v_fn in ('web_writeup_open', 'web_add_writeup') then 'writeup'
+  v_page := case when v_fn in ('web_request_leave', 'web_my_requests', 'web_add_doc') then 'timeoff' when v_fn in ('web_ticket_open', 'web_add_ticket') then 'ticket' when v_fn in ('web_writeup_open', 'web_add_writeup') then 'writeup' when v_fn in ('web_writeup_mine', 'web_writeup_sign') then 'sign'
                  when v_fn in ('web_my_week', 'web_approve_week') then 'mytime' when v_fn = 'web_save_face' then 'newhire'
                  when v_fn in ('web_forms_login', 'web_submit_form') then 'forms' end;
   if p_locked then
@@ -2862,6 +2862,10 @@ create table if not exists public.writeups (
   emailed_at    timestamptz
 );
 create index if not exists writeups_emp on public.writeups (employee_id, wdate desc);
+alter table public.writeups add column if not exists sign_request_at timestamptz;   -- asked to sign on their own phone (version 2.69)
+alter table public.writeups add column if not exists emp_viewed_at   timestamptz;
+alter table public.writeups add column if not exists emp_signed_how  text;
+alter table public.writeups add column if not exists sign_emailed_at timestamptz;
 alter table public.writeups enable row level security;
 revoke all on public.writeups from anon, authenticated;
 grant select, insert, update, delete on public.writeups to authenticated;
@@ -2881,7 +2885,7 @@ begin
   end if;
   -- deleting an employee only clears the link; the write-up stays
   if new.employee_id is null and old.employee_id is not null and to_jsonb(new) - 'employee_id' = to_jsonb(old) - 'employee_id' then return new; end if;
-  if to_jsonb(new) - 'emailed_at' = to_jsonb(old) - 'emailed_at' then return new; end if;
+  if to_jsonb(new) - 'emailed_at' - 'sign_emailed_at' = to_jsonb(old) - 'emailed_at' - 'sign_emailed_at' then return new; end if;
   if old.status = 'void' then raise exception 'This write-up was voided and can''t be changed.'; end if;
   signed := old.emp_sig is not null or old.mgr_sig is not null or old.wit_sig is not null or old.status = 'filed';
   if signed and row(new.employee_id, new.employee_name, new.emp_code, new.wdate, new.job_title, new.department, new.manager, new.level, new.offenses, new.other, new.description, new.plan, new.consequences, new.ack_text)
@@ -2919,7 +2923,7 @@ end $$;
 
 create or replace function public.web_add_writeup(p_emp_code text, p_pin text, p_data jsonb) returns jsonb
 language plpgsql security definer set search_path = public as $$
-declare c record; e public.employees; x public.employees; v_level text := p_data ->> 'level'; v_off text[]; v_cid uuid; v_date date; v_ref boolean := coalesce((p_data ->> 'refused')::boolean, false);
+declare c record; e public.employees; x public.employees; v_level text := p_data ->> 'level'; v_off text[]; v_cid uuid; v_date date; v_ref boolean := coalesce((p_data ->> 'refused')::boolean, false); v_later boolean := coalesce((p_data ->> 'later')::boolean, false);
         v_esig text := nullif(p_data ->> 'emp_sig', ''); v_msig text := nullif(p_data ->> 'mgr_sig', ''); v_wsig text := nullif(p_data ->> 'wit_sig', ''); v_sig text;
 begin
   select * into c from public.web_check_employee(p_emp_code, p_pin);
@@ -2942,15 +2946,16 @@ begin
     if v_sig is not null and (v_sig not like 'data:image/png;base64,%' or length(v_sig) > 300000) then return jsonb_build_object('error', 'A signature did not come through. Sign again.'); end if;
   end loop;
   if v_msig is null then return jsonb_build_object('error', 'Sign as the manager.'); end if;
-  if v_ref then v_esig := null; else v_wsig := null; end if;
+  if v_ref then v_esig := null; v_later := false; else v_wsig := null; end if;
+  if v_later then v_esig := null; end if;
   if v_ref and (v_wsig is null or coalesce(trim(p_data ->> 'wit_name'), '') = '') then return jsonb_build_object('error', 'If they won''t sign, a witness has to put their name and sign.'); end if;
-  if v_level = 'written' and v_esig is null and not v_ref then return jsonb_build_object('error', 'The employee has to sign a written warning. If they refuse, check that box and have a witness sign.'); end if;
+  if v_level = 'written' and v_esig is null and not v_ref and not v_later then return jsonb_build_object('error', 'The employee has to sign a written warning. If they refuse, check that box and have a witness sign.'); end if;
   if (select count(*) from public.writeups where source = 'foreman' and created_by = e.name and created_at > now() - interval '1 day') >= 15 then return jsonb_build_object('error', 'That is a lot of write-ups for one day. Call the office.'); end if;
   insert into public.writeups (client_id, employee_id, employee_name, emp_code, wdate, job_title, department, manager, level, offenses, other, description, plan, consequences, ack_text,
-      emp_sig, emp_signed_at, refused, mgr_sig, mgr_signed_at, wit_name, wit_sig, wit_signed_at, source, status, created_by)
+      emp_sig, emp_signed_at, refused, mgr_sig, mgr_signed_at, wit_name, wit_sig, wit_signed_at, source, status, created_by, sign_request_at)
     values (v_cid, x.id, x.name, x.emp_code, v_date, nullif(left(trim(coalesce(p_data ->> 'job_title', '')), 80), ''), nullif(left(trim(coalesce(p_data ->> 'department', '')), 120), ''), e.name, v_level, v_off,
       case when 'other' = any(v_off) then left(trim(p_data ->> 'other'), 120) end, left(trim(p_data ->> 'description'), 2000), nullif(left(trim(coalesce(p_data ->> 'plan', '')), 2000), ''), nullif(left(trim(coalesce(p_data ->> 'consequences', '')), 1000), ''),
-      left(p_data ->> 'ack_text', 1000), v_esig, case when v_esig is not null then now() end, v_ref, v_msig, now(), case when v_ref then left(trim(p_data ->> 'wit_name'), 80) end, v_wsig, case when v_wsig is not null then now() end, 'foreman', 'review', e.name);
+      left(p_data ->> 'ack_text', 1000), v_esig, case when v_esig is not null then now() end, v_ref, v_msig, now(), case when v_ref then left(trim(p_data ->> 'wit_name'), 80) end, v_wsig, case when v_wsig is not null then now() end, 'foreman', 'review', e.name, case when v_later then now() end);
   return jsonb_build_object('ok', true, 'name', e.name);
 end $$;
 revoke all on function public.web_writeup_open(text, text) from public;
@@ -2961,7 +2966,7 @@ grant execute on function public.web_add_writeup(text, text, jsonb) to anon, aut
 -- Email when a foreman sends one in. It says who and what kind only; the details stay in the time clock.
 create or replace function public.fc_writeup_alert(p_force boolean default false) returns text
 language plpgsql security definer set search_path = public, extensions as $$
-declare v_on boolean; v_list text := ''; n int := 0; v_ids uuid[] := '{}'; r record;
+declare v_on boolean; v_list text := ''; n int := 0; v_ids uuid[] := '{}'; v_signed text := ''; v_sids uuid[] := '{}'; r record;
 begin
   select writeup_mail into v_on from public.fc_alerts where id = 1;
   if not coalesce(v_on, false) and not p_force then return 'off'; end if;
@@ -2969,11 +2974,15 @@ begin
     n := n + 1; v_ids := v_ids || r.id;
     v_list := v_list || '<li><b>' || fc_html(r.employee_name) || '</b>: ' || r.level || ' warning from ' || fc_html(r.created_by) || '</li>';
   end loop;
-  if n = 0 and not p_force then return 'nothing new'; end if;
-  if not public.fc_send('Time clock: ' || case when n = 0 then 'no write-ups waiting' when n = 1 then 'a write-up is waiting' else n || ' write-ups are waiting' end,
-      '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Write-ups from foremen</h3>' || case when n > 0 then '<ul>' || v_list || '</ul>' else '<p>Nothing is waiting.</p>' end ||
+  for r in select id, employee_name from public.writeups where emp_signed_how = 'phone' and status <> 'void' and sign_emailed_at is null order by emp_signed_at limit 40 loop
+    v_sids := v_sids || r.id; v_signed := v_signed || '<li><b>' || fc_html(r.employee_name) || '</b> signed on their phone</li>';
+  end loop;
+  if n = 0 and v_signed = '' and not p_force then return 'nothing new'; end if;
+  if not public.fc_send('Time clock: ' || case when n = 0 and v_signed <> '' then 'a write-up was signed' when n = 0 then 'no write-ups waiting' when n = 1 then 'a write-up is waiting' else n || ' write-ups are waiting' end,
+      '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">Write-ups from foremen</h3>' || case when n > 0 then '<ul>' || v_list || '</ul>' else '<p>Nothing new from a foreman.</p>' end ||
+      case when v_signed <> '' then '<h3 style="margin:0 0 6px">Signed</h3><ul>' || v_signed || '</ul>' else '' end ||
       '<p>Read and file them on the <b>Write-ups</b> tab.</p><p><a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then return 'email not set up'; end if;
-  if not p_force then update public.writeups set emailed_at = now() where id = any(v_ids); end if;
+  if not p_force then update public.writeups set emailed_at = now() where id = any(v_ids); update public.writeups set sign_emailed_at = now() where id = any(v_sids); end if;
   return 'sent';
 end $$;
 revoke all on function public.fc_writeup_alert(boolean) from public, anon, authenticated;
@@ -2982,8 +2991,41 @@ do $$ begin
 exception when others then raise notice 'Could not schedule the write-up email: %', sqlerrm;
 end $$;
 
+-- ===== Version 2.69: an employee can sign a write-up on their own phone =====
+-- Only ones the office or the foreman asked them to sign, only their own, and only after the manager signed.
+create or replace function public.web_writeup_mine(p_emp_code text, p_pin text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare c record; v_name text; v_list jsonb;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  select name into v_name from public.employees where id = c.emp;
+  select coalesce(jsonb_agg(jsonb_build_object('id', w.id, 'employee_name', w.employee_name, 'emp_code', w.emp_code, 'wdate', w.wdate, 'job_title', w.job_title, 'department', w.department, 'manager', w.manager, 'level', w.level,
+      'offenses', w.offenses, 'other', w.other, 'description', w.description, 'plan', w.plan, 'consequences', w.consequences, 'ack_text', w.ack_text, 'mgr_signed_at', w.mgr_signed_at) order by w.wdate), '[]'::jsonb) into v_list
+    from public.writeups w where w.employee_id = c.emp and w.status <> 'void' and w.sign_request_at is not null and w.mgr_sig is not null and w.emp_sig is null and not w.refused;
+  update public.writeups w set emp_viewed_at = now() where w.employee_id = c.emp and w.status <> 'void' and w.sign_request_at is not null and w.mgr_sig is not null and w.emp_sig is null and not w.refused and w.emp_viewed_at is null;
+  return jsonb_build_object('name', v_name, 'list', v_list);
+end $$;
+create or replace function public.web_writeup_sign(p_emp_code text, p_pin text, p_id uuid, p_sig text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare c record; w public.writeups;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  select * into w from public.writeups where id = p_id and employee_id = c.emp for update;
+  if w.id is null or w.status = 'void' or w.sign_request_at is null or w.mgr_sig is null or w.refused then return jsonb_build_object('error', 'This write-up is not waiting for you to sign. Call the office.'); end if;
+  if w.emp_sig is not null then return jsonb_build_object('ok', true); end if;   -- sent twice
+  if p_sig is null or p_sig not like 'data:image/png;base64,%' or length(p_sig) > 300000 then return jsonb_build_object('error', 'Your signature did not come through. Sign again.'); end if;
+  update public.writeups set emp_sig = p_sig, emp_signed_how = 'phone' where id = w.id;
+  return jsonb_build_object('ok', true);
+end $$;
+revoke all on function public.web_writeup_mine(text, text) from public;
+revoke all on function public.web_writeup_sign(text, text, uuid, text) from public;
+grant execute on function public.web_writeup_mine(text, text) to anon, authenticated;
+grant execute on function public.web_writeup_sign(text, text, uuid, text) to anon, authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 40 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 41 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

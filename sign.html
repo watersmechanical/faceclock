@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign a write-up · Waters Mechanical</title>
+<style>
+  :root { --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --soft:#f1f5f9; --brand:#1A4780; --ok:#15803d; --bad:#b91c1c; --warn:#b45309; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:17px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--soft); }
+  header { background:#0f172a; color:#fff; padding:14px 20px; display:flex; gap:12px; align-items:center; }
+  header b { font-size:18px; } header span { color:#cbd5e1; }
+  main { max-width:560px; margin:20px auto; padding:0 14px 40px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:18px; margin-bottom:16px; }
+  h1 { font-size:24px; margin:0 0 4px; } h2 { font-size:19px; margin:0 0 8px; }
+  label { display:block; font-weight:600; margin:14px 0 4px; font-size:15px; }
+  input, select, textarea { width:100%; font:inherit; padding:11px 12px; border:1px solid #cbd5e1; border-radius:10px; background:#fff; }
+  textarea { min-height:70px; resize:vertical; }
+  .row { display:flex; gap:12px; } .row > * { flex:1; }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:13px 18px; background:var(--brand); color:#fff; cursor:pointer; width:100%; margin-top:16px; }
+  button.sec { background:#e2e8f0; color:var(--ink); } button.big { padding:22px 18px; font-size:19px; }
+  button:disabled { opacity:.6; cursor:default; }
+  .muted { color:var(--muted); } .small { font-size:14px; }
+  .err { color:var(--bad); font-weight:600; margin-top:10px; min-height:1em; }
+  .done { border-left:6px solid var(--ok); } .wait { border-left:6px solid var(--warn); }
+  .thumbs { display:flex; gap:10px; flex-wrap:wrap; margin-top:12px; }
+  .thumb { position:relative; width:104px; height:136px; border:1px solid var(--line); border-radius:10px; overflow:hidden; background:#f8fafc; }
+  .thumb img { width:100%; height:100%; object-fit:cover; display:block; }
+  .thumb button { position:absolute; top:4px; right:4px; width:30px; height:30px; padding:0; margin:0; border-radius:99px; background:rgba(15,23,42,.8); font-size:17px; line-height:1; }
+  .yn { display:flex; gap:10px; } .yn label { flex:1; margin:0; font-weight:600; border:2px solid #cbd5e1; border-radius:10px; padding:12px; text-align:center; cursor:pointer; }
+  .yn input { position:absolute; opacity:0; width:0; } .yn input:checked + span { color:#fff; }
+  .yn label:has(input:checked) { background:var(--ok); border-color:var(--ok); color:#fff; } .yn label.no:has(input:checked) { background:var(--warn); border-color:var(--warn); }
+  .opt { display:flex; gap:10px; align-items:center; font-weight:400; margin:0; padding:11px 0; border-bottom:1px solid var(--line); cursor:pointer; } .opt input { width:22px; height:22px; flex:none; }
+  canvas { width:100%; height:150px; border:2px dashed #94a3b8; border-radius:12px; background:#fff; touch-action:none; display:block; }
+  .link { background:none; color:var(--brand); padding:6px; margin:4px 0 0; width:auto; } .ack { background:var(--soft); border-radius:10px; padding:12px; font-size:15px; margin-top:18px; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header><b>Waters Mechanical</b><span>Sign a write-up</span></header>
+<main>
+  <div class="card" id="login">
+    <h1>Read and sign</h1>
+    <p class="muted small" style="margin:0">Enter the last 4 digits of your Social Security number and the PIN you use on the time clock.</p>
+    <form id="lf" autocomplete="off">
+      <div class="row">
+        <div><label for="code">Last 4 of SSN</label><input id="code" type="password" inputmode="numeric" maxlength="4" required></div>
+        <div><label for="pin">PIN</label><input id="pin" type="password" inputmode="numeric" maxlength="6" required></div>
+      </div>
+      <div class="err" id="lerr"></div>
+      <button type="submit" id="lgo">Continue</button>
+    </form>
+  </div>
+
+  <div class="card" id="form" hidden>
+    <p class="muted small" id="count" style="margin:0 0 6px" hidden></p>
+    <h2>Employee Warning Notice</h2>
+    <div id="notice"></div>
+    <div class="ack" id="ack"></div>
+    <label>Sign here with your finger</label><canvas id="esig"></canvas><button type="button" class="link" id="clear">Clear</button>
+    <div class="err" id="ferr"></div>
+    <button type="button" id="send">Sign and send</button>
+    <p class="muted small" style="margin:12px 0 0">Questions, or something isn't right? Don't sign yet. Call the office at <a href="tel:+19126542829">912-654-2829</a>.</p>
+    <button type="button" class="sec" id="signout" style="margin-top:10px">Not now</button>
+  </div>
+
+  <div class="card done" id="ok" hidden>
+    <h2 id="oktitle"></h2><p id="oktext" style="margin:0"></p>
+    <button type="button" class="sec" id="signout2">Done</button>
+  </div>
+</main>
+<script src="errlog.js?v=3"></script>
+<script>
+const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const OFF = [['tardy', 'Tardiness/Leaving Early'], ['absent', 'Absenteeism'], ['policy', 'Violation of Company Policies'], ['work', 'Substandard Work'], ['safety', 'Violation of Safety Rules'], ['rude', 'Rudeness to Customers/Coworkers'], ['other', 'Other']];
+const LEVEL = { verbal: 'Verbal Warning', written: 'Written Warning', final: 'Final/Termination' };
+let creds = null, list = [], pad = null;
+async function rpc(fn, args) {
+  let r;
+  try { r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, { method: 'POST', headers: { apikey: SUPABASE_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify(args) }); }
+  catch (e) { throw new Error('No connection. Check your signal and try again. Nothing was sent.'); }
+  const j = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(j && /fc_schema|does not exist|Could not find the function/i.test(JSON.stringify(j)) ? 'Write-ups are not turned on yet. Call the office.' : 'The system could not be reached. Try again, or call the office.');
+  if (j && j.error) throw new Error(j.error);
+  return j;
+}
+function show(id) { ['login', 'form', 'ok'].forEach(x => $(x).hidden = x !== id); window.scrollTo(0, 0); }
+async function busy(btn, errEl, fn) {
+  const t = btn.textContent; btn.disabled = true; errEl.textContent = '';
+  try { await fn(); } catch (e) { errEl.textContent = e.message || String(e); } finally { btn.disabled = false; if (btn.dataset.keep !== '1') btn.textContent = t; }
+}
+
+function sigPad(canvas) {
+  const dpr = window.devicePixelRatio || 1;
+  const fit = () => { const r = canvas.getBoundingClientRect(); canvas.width = Math.max(1, r.width * dpr); canvas.height = Math.max(1, r.height * dpr); const c = canvas.getContext('2d'); c.scale(dpr, dpr); c.lineWidth = 2.5; c.lineCap = 'round'; c.lineJoin = 'round'; c.strokeStyle = '#0f172a'; };
+  fit();
+  const ctx = canvas.getContext('2d'); let down = false, last = null, ink = 0;
+  const pt = e => { const r = canvas.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  canvas.addEventListener('pointerdown', e => { e.preventDefault(); down = true; last = pt(e); try { canvas.setPointerCapture(e.pointerId); } catch (x) { } });
+  canvas.addEventListener('pointermove', e => { if (!down) return; const p = pt(e); ctx.beginPath(); ctx.moveTo(last.x, last.y); ctx.lineTo(p.x, p.y); ctx.stroke(); ink += Math.hypot(p.x - last.x, p.y - last.y); last = p; });
+  const up = () => { down = false; };
+  canvas.addEventListener('pointerup', up); canvas.addEventListener('pointercancel', up); canvas.addEventListener('pointerleave', up);
+  return {
+    clear() { ctx.clearRect(0, 0, canvas.width, canvas.height); ink = 0; },
+    signed() { return ink > 60; },
+    png() { // white background, max 600px wide
+      const w = Math.min(600, canvas.width), h = Math.round(canvas.height * w / canvas.width);
+      const c = document.createElement('canvas'); c.width = w; c.height = h; const x = c.getContext('2d');
+      x.fillStyle = '#fff'; x.fillRect(0, 0, w, h); x.drawImage(canvas, 0, 0, w, h); return c.toDataURL('image/png');
+    }
+  };
+}
+
+$('lf').addEventListener('submit', ev => { ev.preventDefault(); busy($('lgo'), $('lerr'), async () => {
+  const code = $('code').value.trim(), pin = $('pin').value.trim();
+  if (!/^\d{4}$/.test(code)) throw new Error('Enter the last 4 digits of your SSN.');
+  if (!/^\d{4,6}$/.test(pin)) throw new Error('Your PIN is 4 to 6 digits.');
+  const r = await rpc('web_writeup_mine', { p_emp_code: code, p_pin: pin });
+  creds = { p_emp_code: code, p_pin: pin }; list = r.list || []; next();
+}); });
+function next(signed) {
+  if (!list.length) { $('oktitle').textContent = signed ? 'Signed' : 'Nothing to sign'; $('oktext').textContent = signed ? 'Your signature went to the office. Ask them if you want a copy.' : 'There is nothing waiting for you to sign. If you were told there is, call the office at 912-654-2829.'; return show('ok'); }
+  const w = list[0], row = (l, v) => v ? `<p style="margin:10px 0 0"><b>${l}</b><br><span style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(v)}</span></p>` : '';
+  $('count').hidden = list.length < 2; $('count').textContent = `${list.length} to sign`;
+  $('notice').innerHTML = row('Employee', w.employee_name) + row('Date', new Date(w.wdate + 'T12:00:00').toLocaleDateString()) + row('Job', w.department) + row('Manager', w.manager) + row('Type of warning', LEVEL[w.level])
+    + row('Type of offense', OFF.filter(([k]) => (w.offenses || []).includes(k)).map(([k, l]) => k === 'other' ? 'Other: ' + (w.other || '') : l).join(', ')) + row('Description of infraction', w.description) + row('Plan for improvement', w.plan) + row('Consequences of further infractions', w.consequences);
+  $('ack').textContent = w.ack_text || ''; $('ferr').textContent = ''; show('form');
+  const c = $('esig').cloneNode(false); $('esig').replaceWith(c); pad = sigPad(c);   // a clean signature box for each one
+}
+$('clear').onclick = () => pad.clear();
+$('send').onclick = () => busy($('send'), $('ferr'), async () => {
+  if (!pad.signed()) throw new Error('Sign in the box first.');
+  $('send').textContent = 'Sending…'; await rpc('web_writeup_sign', { ...creds, p_id: list[0].id, p_sig: pad.png() }); list.shift(); next(true);
+});
+function signOut() { creds = null; list = []; $('notice').innerHTML = ''; $('code').value = ''; $('pin').value = ''; show('login'); }
+$('signout').onclick = $('signout2').onclick = signOut;
+</script>
+</body>
+</html>

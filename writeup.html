@@ -50,6 +50,7 @@
       <div class="err" id="lerr"></div>
       <button type="submit" id="lgo">Continue</button>
     </form>
+    <p class="small" style="margin:14px 0 0">Were you asked to sign one? <a href="sign">Go here to read and sign it</a>.</p>
   </div>
 
   <div class="card" id="form" hidden>
@@ -71,6 +72,7 @@
     <div class="ack" id="ack"></div>
     <label id="esl">Employee signs here</label>
     <div id="ebox"><canvas id="esig"></canvas><button type="button" class="link" data-clear="e">Clear</button></div>
+    <label class="opt"><input type="checkbox" id="later"> They will sign later on their own phone</label>
     <label class="opt"><input type="checkbox" id="refused"> They refuse to sign</label>
     <div id="wbox" hidden><label for="wname">Witness name</label><input id="wname" maxlength="80"><label>Witness signs here</label><canvas id="wsig"></canvas><button type="button" class="link" data-clear="w">Clear</button></div>
     <label>You sign here (manager)</label><canvas id="msig"></canvas><button type="button" class="link" data-clear="m">Clear</button>
@@ -84,7 +86,7 @@
     <button type="button" class="sec" id="signout2">Done, sign out</button>
   </div>
 </main>
-<script src="errlog.js?v=2"></script>
+<script src="errlog.js?v=3"></script>
 <script>
 const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
@@ -157,22 +159,24 @@ $('emp').onchange = () => { const e = crew.find(x => x.id === $('emp').value); $
 document.querySelectorAll('[name=level]').forEach(r => r.onchange = () => { labels(); if (autoC) $('cons').value = level() === 'verbal' ? 'Written warning, then termination' : 'Termination of employment'; });
 $('cons').oninput = () => { autoC = false; };
 document.querySelector('[data-off=other]').onchange = e => { $('other').hidden = !e.target.checked; };
-$('refused').onchange = () => { const on = $('refused').checked; $('wbox').hidden = !on; $('ebox').hidden = on; $('esl').hidden = on; if (on) pads.w = sigPad($('wsig')); else pads.e = sigPad($('esig')); };
+function signers() { const r = $('refused').checked, l = $('later').checked; $('wbox').hidden = !r; $('ebox').hidden = $('esl').hidden = r || l; if (r) pads.w = sigPad($('wsig')); else if (!l) pads.e = sigPad($('esig')); }
+$('refused').onchange = () => { if ($('refused').checked) $('later').checked = false; signers(); };
+$('later').onchange = () => { if ($('later').checked) $('refused').checked = false; signers(); };
 document.querySelectorAll('[data-clear]').forEach(b => b.onclick = () => { const p = pads && pads[b.dataset.clear]; if (p) p.clear(); });
 
 // ---------- send ----------
 $('send').onclick = () => busy($('send'), $('ferr'), async () => {
-  const off = [...document.querySelectorAll('[data-off]:checked')].map(x => x.dataset.off), ref = $('refused').checked, lv = level(), e = crew.find(x => x.id === $('emp').value);
+  const off = [...document.querySelectorAll('[data-off]:checked')].map(x => x.dataset.off), ref = $('refused').checked, later = $('later').checked, lv = level(), e = crew.find(x => x.id === $('emp').value);
   if (!e) throw new Error('Choose the employee.'); if (!$('wdate').value) throw new Error('Pick the date.'); if (!$('job').value) throw new Error('Choose the job.');
   if (!lv) throw new Error('Choose the type of warning.'); if (!off.length) throw new Error('Choose the type of offense.');
   if (off.includes('other') && !$('other').value.trim()) throw new Error('Say what the other offense was.'); if ($('desc').value.trim().length < 3) throw new Error('Describe what happened.');
   if (ref && $('wname').value.trim().length < 2) throw new Error('Type the witness\'s name.'); if (ref && !pads.w.signed()) throw new Error('Have the witness sign.');
-  if (!ref && lv === 'written' && !pads.e.signed()) throw new Error('Have the employee sign, or check the box if they refuse.');
+  if (!ref && !later && lv === 'written' && !pads.e.signed()) throw new Error('Have the employee sign, or check one of the boxes under it.');
   if (!pads.m.signed()) throw new Error('Sign as the manager.');
   $('send').textContent = 'Sending…';
   await rpc('web_add_writeup', { ...creds, p_data: { client_id: cid, employee_id: e.id, wdate: $('wdate').value, job_title: $('title').value.trim(), department: $('job').value, level: lv, offenses: off, other: $('other').value.trim(), description: $('desc').value.trim(), plan: $('plan').value.trim(), consequences: $('cons').value.trim(), ack_text: ACK,
-    refused: ref, emp_sig: !ref && pads.e.signed() ? pads.e.png() : null, mgr_sig: pads.m.png(), wit_name: ref ? $('wname').value.trim() : null, wit_sig: ref ? pads.w.png() : null } });
-  $('oktext').textContent = `The write-up for ${e.name} went to the office. The office can print a copy for them.`; reset(); show('ok');
+    refused: ref, later, emp_sig: !ref && !later && pads.e.signed() ? pads.e.png() : null, mgr_sig: pads.m.png(), wit_name: ref ? $('wname').value.trim() : null, wit_sig: ref ? pads.w.png() : null } });
+  $('oktext').textContent = `The write-up for ${e.name} went to the office. ${later ? `Tell them to sign it at ${location.host}/sign with the last 4 of their Social and their PIN.` : 'The office can print a copy for them.'}`; reset(); show('ok');
 });
 </script>
 </body>
