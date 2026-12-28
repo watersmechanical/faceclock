@@ -3245,6 +3245,20 @@ revoke all on function public.fc_req_ip(), public.fc_ip_key(text), public.fc_req
 drop trigger if exists fc_issue_ip on public.clock_issues;
 create trigger fc_issue_ip before insert on public.clock_issues for each row execute function public.fc_issue_ip();
 
+-- Who gets per diem, how much a day, and on which jobs. Kept away from the iPads and phones: office only.
+create table if not exists public.per_diem (
+  employee_id uuid primary key references public.employees(id) on delete cascade,
+  rate        numeric(8,2) not null check (rate > 0 and rate <= 1000),
+  job_ids     uuid[] not null default '{}',
+  earn_code   text not null default 'PRDM' check (char_length(earn_code) between 1 and 5),
+  updated_at  timestamptz not null default now()
+);
+alter table public.per_diem enable row level security;
+revoke all on public.per_diem from anon, authenticated;
+grant select, insert, update, delete on public.per_diem to authenticated;
+drop policy if exists fc_admin_all on public.per_diem;
+create policy fc_admin_all on public.per_diem for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin());
+
 -- Lets the app check this script has been run (bump when the script changes)
 create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 44 $$;
 grant execute on function public.fc_schema_version() to authenticated;
@@ -5679,8 +5693,8 @@ async function tabTime() {
       <div style="align-self:flex-end" class="row"><button type="button" class="sec" id="t-csv1">Export summary</button><button type="button" class="sec" id="t-csv2">Export shifts</button><button type="button" class="sec" id="t-fdn">Export for Foundation</button><button type="button" class="ghost" id="t-del">Deleted punches</button></div>
     </div><div id="t-lock"></div></div>
     <div id="t-ot"></div>
-    <div class="card" style="margin-top:14px"><div id="t-out" class="tablewrap muted">Loading…</div></div><div id="jh-box"></div>
-    <details class="card" id="pd-box" style="margin-top:22px" ${A.pdOpen ? 'open' : ''}><summary style="cursor:pointer"><h2 style="display:inline;margin:0">Per diem</h2> <span class="muted small">days worked by trade</span></summary><div id="pd-in" style="margin-top:12px"></div></details>`;
+    <div class="card" style="margin-top:14px"><div id="t-out" class="tablewrap muted">Loading…</div></div><div id="pp-box"></div><div id="jh-box"></div>
+    <details class="card" id="pd-box" style="margin-top:22px" ${A.pdOpen ? 'open' : ''}><summary style="cursor:pointer"><h2 style="display:inline;margin:0">Per diem report</h2> <span class="muted small">days worked by trade</span></summary><div id="pd-in" style="margin-top:12px"></div></details>`;
   $('#pd-box').ontoggle = () => { A.pdOpen = $('#pd-box').open; if (A.pdOpen && !$('#pd-out')) tabPerDiem(); };
   $('#t-del').onclick = deletedPunches;
   const reload = () => { A.from = $('#t-from').value; A.to = $('#t-to').value; A.site = $('#t-site').value; tabTime(); };
@@ -5725,7 +5739,7 @@ async function tabTime() {
   $('#t-fdn').onclick = async () => { $('#t-fdn').disabled = true; try { await payrollCheck(ts); } catch (e) { toast(errMsg(e), 'bad', 8000); } finally { if ($('#t-fdn')) $('#t-fdn').disabled = false; } };
   renderLock(); renderOtWarn(ts);
   $('#t-csv2').onclick = () => exportShifts(ts);
-  tabJobHours();
+  perDiemCard(); tabJobHours();
 }
 /* ---------- week lock, overtime warning, deleted punches, Foundation export ---------- */
 function renderLock() {
@@ -5783,12 +5797,66 @@ async function payrollItems(ts) {
   if (!q.error) add([...new Set(q.data.map(x => x.employee_id))].map(id => ({ id, name: (empById(id) || {}).name || '?' })), 'Sick time waiting for you to approve', 'No time off waiting for approval', 'It is not in the file until you approve it under Employees → Time off.');
   return out;
 }
+/* ---------- per diem pay: a flat amount for each day worked on certain jobs ---------- */
+// One day pays once, even on two jobs. It goes on the listed job they worked longest that day. Days from Field Log are left out, they were already paid.
+async function perDiemPay() {
+  if ((await dbVersion()) < 44) return null;
+  const r = await db().from('per_diem').select('*'); if (r.error) throw r.error;
+  const st = settings(), out = [];
+  for (const x of r.data) {
+    const emp = empById(x.employee_id); if (!emp) continue;
+    const t = computeTimesheet(A.punches || [], [emp], st, parseYmd(A.from), parseYmd(A.to))[0], days = {}, other = new Set(), noJob = new Set();
+    for (const s of (t ? t.shifts : [])) {
+      const k = ymd(s.in); if (k < A.from || k > A.to || (s.punches || []).some(p => String(p.note || '').startsWith(FL_NOTE))) continue;
+      if (!s.job) { noJob.add(k); continue; } if (!x.job_ids.includes(s.job)) { other.add(k); continue; }
+      const d = days[k] = days[k] || {}; d[s.job] = (d[s.job] || 0) + Math.max(1, s.workMin || 0);
+    }
+    const list = Object.keys(days).sort().map(day => ({ day, job: Object.entries(days[day]).sort((a, b) => b[1] - a[1])[0][0] })), by = {};
+    for (const d of list) by[d.job] = (by[d.job] || 0) + 1;
+    out.push({ rule: x, emp, rate: Number(x.rate), list, by, other: [...other].filter(k => !days[k]).sort(), noJob: [...noJob].filter(k => !days[k]).sort(), total: list.length * Number(x.rate) });
+  }
+  return out.sort((a, b) => a.emp.name.localeCompare(b.emp.name));
+}
+const usd = n => '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const jobCode = id => (S.data.jobs.find(j => j.id === id) || {}).code || '?';
+function perDiemLines(p) { return Object.entries(p.by).map(([j, n]) => `<tr><td>${esc(jobLabel(j) || '?')}</td><td class="num">${n} day${n === 1 ? '' : 's'} × ${usd(p.rate)}</td><td class="num"><b>${usd(n * p.rate)}</b></td></tr>`).join(''); }
+function perDiemNote(p) {
+  const f = a => a.map(d => fmtDate(parseYmd(d))).join('; ');
+  return `${p.noJob.length ? `<div class="pill warn" style="display:block;white-space:normal;margin-top:4px">No job on ${esc(f(p.noJob))}, so no per diem was counted. Add the job to that punch if it should be.</div>` : ''}${p.other.length ? `<div class="small muted">Worked but no per diem: ${esc(f(p.other))}</div>` : ''}`;
+}
+async function perDiemCard() {
+  const box = $('#pp-box'); if (!box) return; let list;
+  try { list = await perDiemPay(); } catch (e) { box.innerHTML = `<div class="card" style="margin-top:22px"><h2 style="margin:0">Per diem pay</h2><p class="err">${esc(errMsg(e))}</p></div>`; return; }
+  if ($('#pp-box') !== box || !list) return;
+  box.innerHTML = `<div class="card" style="margin-top:22px"><div class="row"><h2 class="grow" style="margin:0">Per diem pay</h2>${list.some(p => p.list.length) ? '<button type="button" class="sec" id="pp-csv">Export</button>' : ''}<button type="button" class="sec" id="pp-add">+ Add someone</button></div>
+    ${list.length ? `<p class="small muted" style="margin:6px 0 0">${esc(fmtDate(parseYmd(A.from)))} to ${esc(fmtDate(parseYmd(A.to)))}, from their punches. One amount per day worked. Not in the hours file: enter it in Foundation on an "Additional by Employee" timecard.</p>${list.map(p => `<div style="margin-top:12px"><b>${esc(p.emp.name)}</b> <span class="muted small">${p.emp.emp_code ? '#' + esc(p.emp.emp_code) + ' · ' : ''}earn code ${esc(p.rule.earn_code)}</span> <button type="button" class="ghost sm" data-pp="${p.emp.id}">Change</button>
+      ${p.list.length ? `<table style="max-width:560px">${perDiemLines(p)}<tr><td><b>Total</b></td><td class="num">${p.list.length} day${p.list.length === 1 ? '' : 's'}</td><td class="num"><b>${usd(p.total)}</b></td></tr></table><div class="small muted">${p.list.map(d => esc(fmtDate(parseYmd(d.day))) + ' (' + esc(jobCode(d.job)) + ')').join(' · ')}</div>` : '<div class="muted">No per diem days in these dates.</div>'}${perDiemNote(p)}</div>`).join('')}` : '<p class="small muted" style="margin:6px 0 0">Nobody is set up yet. Add someone who gets a set amount for each day on certain jobs.</p>'}</div>`;
+  $('#pp-add').onclick = () => perDiemForm(null); $$('[data-pp]', box).forEach(b => b.onclick = () => perDiemForm(list.find(p => p.emp.id === b.dataset.pp).rule));
+  if ($('#pp-csv')) $('#pp-csv').onclick = () => { const rows = [['Date', 'Employee No', 'Job No', 'Earn Code', 'Amount', 'Employee Name']]; for (const p of list) for (const d of p.list) { const [y, m, q] = d.day.split('-'); rows.push([`${m}/${q}/${y}`, p.emp.emp_code || '', jobCode(d.job), p.rule.earn_code, p.rate.toFixed(2), p.emp.name]); } download(`per-diem-pay-${A.from}-to-${A.to}.csv`, csv(rows)); };
+}
+function perDiemForm(x) {
+  const emps = S.data.employees.filter(e => (e.active && !e.pending) || (x && e.id === x.employee_id)).sort((a, b) => a.name.localeCompare(b.name)), jobs = S.data.jobs.filter(j => j.active || (x && x.job_ids.includes(j.id))).slice().sort((a, b) => String(a.code).localeCompare(String(b.code), undefined, { numeric: true }));
+  const m = openModal(`${modalHead(x ? 'Per diem · ' + ((empById(x.employee_id) || {}).name || '') : 'Add per diem')}
+    ${x ? '' : `<label for="pf-e">Employee</label><select id="pf-e"><option value="">Choose…</option>${emps.map(e => `<option value="${e.id}">${esc(e.name)}</option>`).join('')}</select>`}
+    <div class="row"><div><label for="pf-r">Amount per day ($)</label><input id="pf-r" type="number" min="0.01" max="1000" step="0.01" value="${x ? Number(x.rate) : ''}" style="width:140px"></div><div><label for="pf-c">Foundation earn code</label><input id="pf-c" maxlength="5" value="${esc(x ? x.earn_code : 'PRDM')}" style="width:140px"></div></div>
+    <label>Jobs that pay it</label><div style="max-height:40vh;overflow:auto">${jobs.map(j => `<label class="chk"><input type="checkbox" data-pj="${j.id}" ${x && x.job_ids.includes(j.id) ? 'checked' : ''}> ${esc(jobLabel(j.id))}${j.active ? '' : ' (inactive)'}</label>`).join('') || '<p class="muted">No active jobs.</p>'}</div>
+    <div class="err" id="pf-err"></div><div class="row" style="margin-top:14px">${x ? '<button type="button" class="ghost" style="color:var(--bad)" id="pf-del">Stop per diem</button>' : ''}<span class="grow"></span><button type="button" class="sec" data-close>Cancel</button><button type="button" id="pf-go">Save</button></div>`, { sticky: true });
+  const err = t => $('#pf-err', m.el).textContent = t;
+  $('#pf-go', m.el).onclick = async () => {
+    const id = x ? x.employee_id : $('#pf-e', m.el).value, rate = Number($('#pf-r', m.el).value), code = $('#pf-c', m.el).value.trim().toUpperCase(), ids = $$('[data-pj]:checked', m.el).map(b => b.dataset.pj);
+    if (!id) return err('Choose the employee.'); if (!(rate > 0 && rate <= 1000)) return err('Enter the amount per day.'); if (!code) return err('Enter the earn code.'); if (!ids.length) return err('Check at least one job.');
+    const r = await db().from('per_diem').upsert({ employee_id: id, rate, earn_code: code, job_ids: ids, updated_at: new Date().toISOString() }); if (r.error) return err(errMsg(r.error)); m.close(); toast('Saved', 'ok'); perDiemCard();
+  };
+  if ($('#pf-del', m.el)) $('#pf-del', m.el).onclick = async () => { if (!(await confirmBox('Stop per diem', 'Take this person off per diem pay? Their hours are not touched.', 'Stop per diem', true))) return; const r = await db().from('per_diem').delete().eq('employee_id', x.employee_id); if (r.error) return err(errMsg(r.error)); m.close(); perDiemCard(); };
+}
 async function payrollCheck(ts) {
+  let pd = [], pdErr = ''; try { pd = ((await perDiemPay()) || []).filter(p => p.list.length || p.noJob.length); } catch (e) { pdErr = errMsg(e); }
   const items = await payrollItems(ts), bad = items.filter(x => x.who.length), good = items.filter(x => !x.who.length);
   const st = settings(), ws = weekStartOf(parseYmd(A.from), st.weekStart), week = ymd(ws) === A.from && ymd(addDays(ws, 6)) === A.to, ended = addDays(parseYmd(A.to), 1) <= startOfDay(new Date());
   const heads = []; if (A.site) heads.push(`Only ${siteName(A.site)} is showing, so the file will leave out everyone's other hours. Set the site to all sites first.`); if (!ended) heads.push('These dates are not over yet.');
   const m = openModal(`${modalHead('Ready for payroll?')}<p class="muted" style="margin-top:0">${esc(fmtDate(parseYmd(A.from)))} to ${esc(fmtDate(parseYmd(A.to)))}</p>
     ${heads.map(t => `<p class="pill warn" style="display:block;white-space:normal">${esc(t)}</p>`).join('')}
+    ${pdErr ? `<p class="pill bad" style="display:block;white-space:normal">Could not work out per diem: ${esc(pdErr)}</p>` : ''}${pd.map(p => `<div style="border-left:4px solid var(--brand,#1d4ed8);padding:6px 12px;margin:10px 0"><b>Per diem for ${esc(p.emp.name)}: ${usd(p.total)}</b><div class="small muted">Not in this file. Enter it in Foundation, earn code ${esc(p.rule.earn_code)}.</div><table>${perDiemLines(p)}</table>${perDiemNote(p)}</div>`).join('')}
     ${bad.length ? bad.map(x => `<div style="border-left:4px solid var(--warn);padding:6px 12px;margin:10px 0"><b>${esc(x.title)}</b>${x.who[0].name ? ` (${x.who.length})` : ''}${x.text ? `<div class="small muted">${esc(x.text)}</div>` : ''}<div>${x.who.filter(w => w.name).map(w => `<button type="button" class="ghost sm" data-pc="${w.id}">${esc(w.name)}</button>`).join(' ')}</div></div>`).join('') : '<p class="pill ok" style="display:block">Everything looks good.</p>'}
     ${good.length ? `<p class="small muted">${good.map(x => '✓ ' + esc(x.title)).join('<br>')}</p>` : ''}
     <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>${bad.length ? 'Go back and fix' : 'Cancel'}</button><button type="button" id="pc-go">${bad.length ? 'Make the file anyway' : 'Make the Foundation file'}</button></div>`);

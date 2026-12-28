@@ -3137,6 +3137,20 @@ revoke all on function public.fc_req_ip(), public.fc_ip_key(text), public.fc_req
 drop trigger if exists fc_issue_ip on public.clock_issues;
 create trigger fc_issue_ip before insert on public.clock_issues for each row execute function public.fc_issue_ip();
 
+-- Who gets per diem, how much a day, and on which jobs. Kept away from the iPads and phones: office only.
+create table if not exists public.per_diem (
+  employee_id uuid primary key references public.employees(id) on delete cascade,
+  rate        numeric(8,2) not null check (rate > 0 and rate <= 1000),
+  job_ids     uuid[] not null default '{}',
+  earn_code   text not null default 'PRDM' check (char_length(earn_code) between 1 and 5),
+  updated_at  timestamptz not null default now()
+);
+alter table public.per_diem enable row level security;
+revoke all on public.per_diem from anon, authenticated;
+grant select, insert, update, delete on public.per_diem to authenticated;
+drop policy if exists fc_admin_all on public.per_diem;
+create policy fc_admin_all on public.per_diem for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin());
+
 -- Lets the app check this script has been run (bump when the script changes)
 create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 44 $$;
 grant execute on function public.fc_schema_version() to authenticated;
