@@ -3202,7 +3202,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.75';
+const APP_VERSION = '2.76';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5536,7 +5536,7 @@ async function weekReviewNeed(emp) {
 const soon = (p, ms) => Promise.race([p, new Promise(r => setTimeout(() => r({ ask: false, must: false }), ms))]);   // a slow connection doesn't hold anyone up either
 
 /* ===================== admin ===================== */
-const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['trucks', 'Trucks'], ['issues', 'Problems'], ['perdiem', 'Per diem'], ['attend', 'Attendance'], ['emp', 'Employees'], ['jobs', 'Jobs and sites'], ['leave', 'Time off'], ['writeups', 'Write-ups'], ['access', 'Access'], ['settings', 'Settings']];
+const TABS = [['time', 'Timesheets'], ['now', 'Clock in/out'], ['trucks', 'Trucks'], ['issues', 'Problems'], ['perdiem', 'Per diem'], ['emp', 'Employees'], ['jobs', 'Jobs and sites'], ['leave', 'Time off'], ['writeups', 'Write-ups'], ['access', 'Access'], ['settings', 'Settings']];
 const A = { tab: 'time', idleT: null };
 function db() { return S.admin.db; }
 
@@ -5554,7 +5554,7 @@ function renderAdmin(tab) {
   else { $('#ad-out').onclick = signOutDevice; $('#ad-kiosk').onclick = chooseKioskSite; }
   armIdle();
   refreshLeaveBadge(); writeupBadge(); reviewBadge(); issueBadge(); checkSchema(); tryReload();
-  ({ time: tabTime, now: tabNow, trucks: tabTrucks, issues: tabProblems, attend: tabAttendance, perdiem: tabPerDiem, leave: tabLeave, writeups: tabWriteups, emp: tabEmployees, jobs: tabPlaces, access: tabAccess, settings: tabSettings })[A.tab]();
+  ({ time: tabTime, now: tabNow, trucks: tabTrucks, issues: tabProblems, perdiem: tabPerDiem, leave: tabLeave, writeups: tabWriteups, emp: tabPeople, jobs: tabPlaces, access: tabAccess, settings: tabSettings })[A.tab]();
 }
 function armIdle() {
   clearTimeout(A.idleT);
@@ -6112,13 +6112,13 @@ async function openEmpFile(id) {
   const e = empById(id); if (!e) return;
   if (A.tab !== 'emp') renderAdmin('emp');
   const v = await dbVersion(), yest = ymd(addDays(new Date(), -1)), from = ymd(addDays(new Date(), -90)), yr = new Date().getFullYear(), box = (k, t, x = '') => `<div class="card" style="margin:0"><div class="row"><h3 class="grow" style="margin:0">${t}</h3>${x}</div><div id="ef-${k}" class="muted" style="margin-top:8px">Loading…</div></div>`;
-  $('#page').innerHTML = `<div id="ef-page"><button type="button" class="ghost noprint" id="ef-back">← All employees</button>
+  $('#page').innerHTML = `<div id="ef-page"><button type="button" class="ghost noprint" id="ef-back">← ${A.empView === 'attend' ? 'Attendance' : 'All employees'}</button>
     <div class="card" style="margin-top:6px"><div class="row"><div class="grow"><h2 style="margin:0">${esc(e.name)}</h2><div class="muted">${[e.emp_code && 'Employee # ' + e.emp_code, e.trade, e.pending ? 'New sign-up' : e.active ? '' : 'Inactive'].filter(Boolean).map(esc).join(' · ')}</div><div class="small" id="ef-con"></div>
       <div style="margin-top:6px">${e.foreman ? '<span class="pill blue">Foreman</span> ' : ''}${e.clocks_in === false ? '<span class="pill">Doesn\'t clock in</span> ' : ''}<span class="pill ${e.has_pin ? 'ok' : 'warn'}">${e.has_pin ? 'PIN set' : 'No PIN'}</span> <span class="pill ${e.face_descriptors && e.face_descriptors.length ? 'ok' : 'warn'}">${e.face_descriptors && e.face_descriptors.length ? 'Face set up' : 'No face'}</span> ${e.has_ssn4 ? '' : '<span class="pill warn">No last 4 of SSN</span>'}</div></div>
       <div class="noprint row"><button type="button" class="sec" id="ef-print">Print</button><button type="button" id="ef-edit">Edit</button></div></div></div>
     <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;margin-top:14px">${box('wu', 'Write-ups', '<button type="button" class="sm sec noprint" id="ef-new">+ New</button>')}${box('att', 'Attendance, last 90 days')}${box('off', 'Time off in ' + yr)}${box('hrs', 'Hours by week')}${box('frm', 'Onboarding forms', '<a class="small noprint" href="forms-admin.html">Open forms</a>')}${box('con2', 'Face consent')}</div></div>`;
   const put = (k, html) => { const d = $('#ef-' + k); if (d && $('#ef-page')) { d.classList.remove('muted'); d.innerHTML = html; } }, none = t => `<span class="muted">${t}</span>`, fail = k => x => put(k, `<span class="err">${esc(errMsg(x))}</span>`);
-  $('#ef-back').onclick = tabEmployees; $('#ef-edit').onclick = () => empForm(e);
+  $('#ef-back').onclick = tabPeople; $('#ef-edit').onclick = () => empForm(e);
   $('#ef-print').onclick = () => { const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad'); w.document.write(`<!DOCTYPE html><html><head><title>${esc(e.name)}</title><style>body{font-family:Arial,sans-serif;font-size:13px;margin:24px}.card{border:1px solid #999;border-radius:6px;padding:10px 12px;margin:0 0 10px!important;break-inside:avoid}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:3px 6px;border-bottom:1px solid #ddd}.num{text-align:right}.noprint,button{display:none}.muted{color:#555}.pill{border:1px solid #999;border-radius:9px;padding:1px 7px}h2,h3{margin:0}</style></head><body>${$('#ef-page').innerHTML}<p class="muted">Printed ${esc(new Date().toLocaleDateString())}</p><script>setTimeout(()=>print(),300)<\/script></body></html>`); w.document.close(); };
   if (v >= 40) $('#ef-new').onclick = () => { renderAdmin('writeups'); writeupForm(null, { employee_id: id }); }; else $('#ef-new').hidden = true;
   db().from('employee_contacts').select('phone,email').eq('employee_id', id).then(r => { const c = !r.error && r.data && r.data[0]; if (c && $('#ef-con')) $('#ef-con').textContent = [c.phone, c.email].filter(Boolean).join(' · '); });
@@ -6210,7 +6210,8 @@ async function attendanceData(fromY, toY, site) {
 async function tabAttendance() {
   const st = settings(), att = attSettings();
   if (!A.atFrom) { A.atTo = ymd(addDays(new Date(), -1)); A.atFrom = ymd(addDays(new Date(), -30)); A.atSite = ''; A.atOnly = true; }
-  $('#page').innerHTML = `<div class="card"><div class="row">
+  A.empView = 'attend';
+  $('#page').innerHTML = `${peopleNav()}<div class="card"><div class="row">
       <div><label>From</label><input type="date" id="at-from" value="${A.atFrom}"></div>
       <div><label>To</label><input type="date" id="at-to" value="${A.atTo}" max="${ymd(new Date())}"></div>
       <div><label>Site</label><select id="at-site"><option value="">All sites</option>${S.data.sites.map(x => `<option value="${x.id}" ${A.atSite === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></div>
@@ -6223,7 +6224,7 @@ async function tabAttendance() {
     <details style="margin-top:8px" id="at-hours"><summary style="cursor:pointer;font-weight:600">Site hours</summary><div id="at-hrs" class="muted" style="margin-top:8px">Loading…</div></details></div>
     <div class="card" id="at-count" style="margin-top:14px"><h3 style="margin-top:0">Late and no-show count</h3><div class="muted">Loading…</div></div>
     <div class="card" style="margin-top:14px"><div id="at-out" class="tablewrap muted">Loading…</div></div>`;
-  attendanceCount();
+  wirePeopleNav(); attendanceCount();
   const reload = () => { A.atFrom = $('#at-from').value; A.atTo = $('#at-to').value; A.atSite = $('#at-site').value; A.atOnly = $('#at-only').checked; tabAttendance(); };
   ['#at-from', '#at-to', '#at-site', '#at-only'].forEach(id => $(id).onchange = reload);
   const out = $('#at-out');
@@ -6795,13 +6796,18 @@ async function fillPins(list) {
   const got = new Map((r.data || []).map(x => [x.employee_id, x.pin]));
   $$('[data-pin]').forEach(c => { const p = got.get(c.dataset.pin); if (p) { c.textContent = p; c.style.cssText = 'font-size:16px;font-weight:700;letter-spacing:2px'; } else c.textContent = 'Set, too old to show'; });
 }
+// The Employees tab has two views: the list, and attendance.
+function tabPeople() { return A.empView === 'attend' ? tabAttendance() : tabEmployees(); }
+function peopleNav() { const b = (k, l) => `<button type="button" class="${A.empView === k ? '' : 'sec'}" data-pv="${k}" aria-pressed="${A.empView === k}">${l}</button>`; return `<div class="row" style="margin-bottom:12px">${b('list', 'Employee list')}${b('attend', 'Attendance')}</div>`; }
+function wirePeopleNav() { $$('[data-pv]').forEach(b => b.onclick = () => { A.empView = b.dataset.pv; tabPeople(); }); }
 function tabEmployees() {
-  if (S.dbv >= 26 && !VZ.vehicles) vzVehicles().then(() => { if (S.view === 'admin' && A.tab === 'emp' && $('#page') && !$('.modal-bg')) tabEmployees(); });
+  if (S.dbv >= 26 && !VZ.vehicles) vzVehicles().then(() => { if (S.view === 'admin' && A.tab === 'emp' && A.empView === 'list' && !$('#ef-page') && $('#page') && !$('.modal-bg')) tabEmployees(); });
   const list = S.data.employees;
   if (!A.empShow) A.empShow = 'active';   // Active is the default every time the admin screen opens
   const nAct = list.filter(e => e.active).length, nIn = list.length - nAct;
   const shown = list.filter(e => A.empShow === 'all' || (A.empShow === 'active' ? e.active : !e.active));
-  $('#page').innerHTML = `<div class="card"><div class="row"><h2 class="grow" style="margin:0">Employees</h2><button type="button" class="sec" id="e-who">Who clocks in, trades…</button><button type="button" class="sec" id="e-showpins">${pinsOn() ? 'Hide PINs' : 'Show PINs'}</button><button type="button" class="sec" id="e-pins">PIN slips…</button><button type="button" class="sec" id="e-imp">Import from file</button><button type="button" id="e-add">+ Add employee</button></div>
+  A.empView = 'list';
+  $('#page').innerHTML = `${peopleNav()}<div class="card"><div class="row"><h2 class="grow" style="margin:0">Employees</h2><button type="button" class="sec" id="e-who">Who clocks in, trades…</button><button type="button" class="sec" id="e-showpins">${pinsOn() ? 'Hide PINs' : 'Show PINs'}</button><button type="button" class="sec" id="e-pins">PIN slips…</button><button type="button" class="sec" id="e-imp">Import from file</button><button type="button" id="e-add">+ Add employee</button></div>
     ${(p => p.length ? `<div class="card" style="border-left:4px solid var(--warn);margin:10px 0"><h3 style="margin-top:0">New hire sign-ups waiting for you (${p.length})</h3>
       <p class="small muted">They signed themselves up online and can fill out onboarding forms. They can't clock in until you approve them. Add their Foundation employee # when you approve.</p>
       <div class="tablewrap"><table><tr><th>Name</th><th>Phone</th><th>Email</th><th>Signed up</th><th>Face</th><th></th></tr>${p.map(e => `<tr><td><b>${esc(e.name)}</b></td><td data-ph="${e.id}"></td><td data-em="${e.id}"></td><td>${fmtDT(e.created_at)}</td><td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Scanned</span>' : '<span class="pill">Not yet</span>'}</td>
@@ -6825,6 +6831,7 @@ function tabEmployees() {
     </table></div></div>`;
   $$('[data-file]').forEach(b => b.onclick = () => openEmpFile(b.dataset.file));
   $('#e-show').onchange = () => { A.empShow = $('#e-show').value; tabEmployees(); };
+  wirePeopleNav();
   $('#e-add').onclick = () => empForm(null);
   $('#e-imp').onclick = importEmployees;
   if (list.some(e => e.pending)) db().from('employee_contacts').select('*').then(r => { for (const c of r.data || []) { const a = $(`[data-ph="${c.employee_id}"]`), b = $(`[data-em="${c.employee_id}"]`); if (a) a.textContent = c.phone ? c.phone.replace(/(\d{3})(\d{3})(\d{4})/, '($1) $2-$3') : ''; if (b) b.textContent = c.email || ''; } });
@@ -7035,7 +7042,7 @@ function enrollFace(emp) {
     if (c.error) { $('#en-err', el).textContent = errMsg(c.error); $('#en-save', el).disabled = false; return; }
     const r = await db().from('employees').update({ face_descriptors: samples, face_consent_at: new Date().toISOString() }).eq('id', emp.id);
     if (r.error) { $('#en-err', el).textContent = errMsg(r.error); $('#en-save', el).disabled = false; return; }
-    await refreshData(); m.close(); if (A.tab === 'emp' && S.view === 'admin') tabEmployees(); toast(emp.name + ' enrolled', 'ok');
+    await refreshData(); m.close(); if (A.tab === 'emp' && S.view === 'admin' && A.empView === 'list' && !$('#ef-page')) tabEmployees(); toast(emp.name + ' enrolled', 'ok');
   };
 }
 
