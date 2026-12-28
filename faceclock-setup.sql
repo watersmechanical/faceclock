@@ -2689,16 +2689,22 @@ create or replace function public.web_log_issue(p_page text, p_code text, p_mess
 language plpgsql security definer set search_path = public as $$
 declare v_msg text := left(trim(regexp_replace(coalesce(p_message, ''), '[[:space:][:cntrl:]]+', ' ', 'g')), 300);
         v_name text := nullif(left(trim(regexp_replace(coalesce(p_name, ''), '[[:space:][:cntrl:]]+', ' ', 'g')), 80), '');
-        v_emp uuid; v_full text; n int; d jsonb;
+        v_emp uuid; v_try uuid; v_full text; n int; d jsonb;
 begin
   if p_page is null or p_page not in ('timeoff', 'ticket', 'mytime', 'newhire', 'forms') then return; end if;
   if p_code is null or p_code not in ('web_refused', 'web_server', 'web_offline', 'web_left', 'web_crash', 'web_form', 'web_pin') then return; end if;
   if v_msg = '' then return; end if;
   if (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 minute') >= 40
      or (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 day') >= 600 then return; end if;
+  -- a wrong sign-in is already logged by the database itself, with who it probably was
+  if p_code = 'web_pin' and exists (select 1 from public.clock_issues where device = 'web' and code = 'web_pin' and detail ? 'signin' and coalesce(detail ->> 'page', p_page) = p_page and at > now() - interval '20 seconds') then return; end if;
   if v_name is not null then
     select count(*), (array_agg(id))[1], min(name) into n, v_emp, v_full from public.employees where active and lower(trim(name)) = lower(v_name);
     if n <> 1 then v_emp := null; end if;
+  end if;
+  if p_code = 'web_refused' and (v_emp is null or p_detail ->> 'guess' = 'true') then   -- their sign-in was right, but the page wasn't told the name
+    select count(distinct emp_id), (array_agg(emp_id))[1] into n, v_try from public.web_attempts where ok and emp_id is not null and fn = p_detail ->> 'fn' and at > now() - interval '15 seconds';
+    if n = 1 then select id, name into v_emp, v_full from public.employees where id = v_try; end if;
   end if;
   d := jsonb_strip_nulls(jsonb_build_object('page', p_page,
     'closest', case when v_emp is not null then v_full end, 'closest_id', v_emp, 'typed', case when v_emp is null then v_name end, 'guess', case when v_emp is not null and p_detail ->> 'guess' = 'true' then true end,
@@ -2709,8 +2715,79 @@ end $$;
 revoke all on function public.web_log_issue(text, text, text, text, jsonb, timestamptz) from public;
 grant execute on function public.web_log_issue(text, text, text, text, jsonb, timestamptz) to anon, authenticated;
 
+-- ===== Version 2.66: who a wrong sign-in probably was =====
+-- When the last 4 or the PIN is wrong, the office log says whose PIN or whose last 4 it was. The person signing in only ever
+-- sees "wrong", and the digits themselves are never written down.
+alter table public.web_attempts add column if not exists emp_id uuid;
+alter table public.web_attempts add column if not exists fn text;
+create or replace function public.fc_web_fn() returns text language sql stable set search_path = public as $$
+  select left(nullif(regexp_replace(coalesce(current_setting('request.path', true), ''), '^.*/', ''), ''), 40)
+$$;
+revoke all on function public.fc_web_fn() from public, anon, authenticated;
+
+create or replace function public.fc_log_wrong_pin(p_code text, p_pin text, p_pin_emp uuid, p_locked boolean) returns void
+language plpgsql security definer set search_path = public, extensions as $$
+declare v_cut boolean := false; v_fn text := public.fc_web_fn(); v_page text; v_msg text; v_who text; v_ids uuid[] := '{}'; r record; v_ssn boolean;
+begin
+  if (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 minute') >= 40
+     or (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 day') >= 600 then return; end if;
+  v_page := case when v_fn in ('web_request_leave', 'web_my_requests', 'web_add_doc') then 'timeoff' when v_fn in ('web_ticket_open', 'web_add_ticket') then 'ticket'
+                 when v_fn in ('web_my_week', 'web_approve_week') then 'mytime' when v_fn = 'web_save_face' then 'newhire'
+                 when v_fn in ('web_forms_login', 'web_submit_form') then 'forms' end;
+  if p_locked then
+    v_msg := 'Too many wrong tries. They have to wait an hour.';
+    select array_agg(distinct emp_id) into v_ids from public.web_attempts where emp_code = p_code and not ok and emp_id is not null and at > now() - interval '1 hour';
+  elsif p_pin_emp is not null then
+    v_ids := array[p_pin_emp];
+    select exists (select 1 from public.employee_ssn4 where employee_id = p_pin_emp) into v_ssn;
+    v_msg := case when v_ssn then 'The PIN is theirs, but the last 4 of the SSN did not match.' else 'The PIN is theirs, but no last 4 of their SSN is on file.' end;
+  else
+    if p_code ~ '^[0-9]{4}$' then
+      for r in select x.employee_id, x.ssn4_hash from public.employee_ssn4 x join public.employees e on e.id = x.employee_id where e.active order by random() loop
+        if clock_timestamp() - statement_timestamp() > interval '2 seconds' then v_cut := true; exit; end if;   -- never hold up the sign-in page
+        if r.ssn4_hash = crypt(p_code, r.ssn4_hash) then v_ids := v_ids || r.employee_id; end if;
+      end loop;
+    end if;
+    v_msg := case when cardinality(v_ids) > 0 then 'The last 4 of the SSN is theirs, but the PIN was wrong.' when v_cut then 'The PIN was wrong. There was not time to look up the last 4 of the SSN.' else 'The PIN and the last 4 of the SSN did not match anyone.' end;
+  end if;
+  select string_agg(name, ' or ' order by name) into v_who from (select name from public.employees where id = any(v_ids) order by name limit 4) q;
+  insert into public.clock_issues (device, code, message, detail) values ('web', 'web_pin', v_msg, jsonb_strip_nulls(jsonb_build_object('page', v_page, 'fn', v_fn, 'closest', left(v_who, 200),
+    'closest_id', case when cardinality(v_ids) = 1 then v_ids[1] end, 'ids', case when cardinality(v_ids) > 1 then to_jsonb(v_ids[1:4]) end, 'maybe', case when v_who is not null then true end, 'signin', true)));
+exception when others then null;   -- the log must never stop someone from signing in
+end $$;
+revoke all on function public.fc_log_wrong_pin(text, text, uuid, boolean) from public, anon, authenticated;
+
+create or replace function public.web_check_employee(p_emp_code text, p_pin text, out emp uuid, out err text)
+language plpgsql security definer set search_path = public, extensions as $$
+declare v_code text := regexp_replace(coalesce(p_emp_code, ''), '[^0-9]', '', 'g'); v_pin_emp uuid; v_maybe uuid;
+begin
+  delete from public.web_attempts where at < now() - interval '1 day';
+  if (select count(*) from public.web_attempts where not ok and at > now() - interval '1 minute') > 30 then
+    err := 'The system is busy. Try again in a minute.'; return;
+  end if;
+  if (select count(*) from public.web_attempts where emp_code = v_code and not ok and at > now() - interval '1 hour') >= 5 then
+    err := 'Too many wrong tries. Wait an hour, or ask the office.';
+    perform public.fc_log_wrong_pin(v_code, p_pin, null, true); return;
+  end if;
+  if p_pin ~ '^[0-9]{4,6}$' then
+    select e.id into v_pin_emp from public.employees e join public.employee_pins p on p.employee_id = e.id
+     where e.active and p.pin_hash = crypt(p_pin, p.pin_hash) limit 1;   -- PINs are unique
+    if v_pin_emp is not null and v_code ~ '^[0-9]{4}$' then
+      select s.employee_id into emp from public.employee_ssn4 s where s.employee_id = v_pin_emp and s.ssn4_hash = crypt(v_code, s.ssn4_hash);
+    end if;
+  end if;
+  if emp is null then
+    err := 'Last 4 of SSN or PIN is wrong.';
+    perform public.fc_log_wrong_pin(v_code, p_pin, v_pin_emp, false);
+    v_maybe := v_pin_emp;
+    if v_maybe is null then select (detail ->> 'closest_id')::uuid into v_maybe from public.clock_issues where device = 'web' and code = 'web_pin' and at = now() and detail ? 'signin' limit 1; end if;
+  end if;
+  insert into public.web_attempts (emp_code, ok, emp_id, fn) values (v_code, emp is not null, coalesce(emp, v_maybe), public.fc_web_fn());
+end $$;
+revoke all on function public.web_check_employee(text, text) from public, anon, authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 37 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 38 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
