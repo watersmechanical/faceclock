@@ -3498,6 +3498,10 @@ begin new.created_by := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid():
 drop trigger if exists po_invoice_stamp on public.po_invoices;
 create trigger po_invoice_stamp before insert on public.po_invoices for each row execute function public.po_invoice_stamp();
 
+-- Submittals: the government's own number (the Transmittal No. on the Corps form).
+alter table public.submittals add column if not exists gov_no text;
+alter table public.submittals drop constraint if exists submittals_gov_no_check;
+alter table public.submittals add constraint submittals_gov_no_check check (gov_no is null or length(gov_no) <= 60);
 -- Submittals: a link to the spec section itself, so it opens from the section heading.
 alter table public.submittals add column if not exists spec_url text;
 alter table public.submittals drop constraint if exists submittals_spec_url_check;
