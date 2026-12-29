@@ -3269,7 +3269,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.80';
+const APP_VERSION = '2.81';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -6620,12 +6620,12 @@ async function tabNow() {
       <h2 class="grow" style="margin:0">Clock people in and out</h2>
       <div><label>Show</label><select id="n-site"><option value="">Everyone</option><option value="__on" ${A.nowSite === '__on' ? 'selected' : ''}>Only people on the clock</option>${sites.map(x => `<option value="${x.id}" ${A.nowSite === x.id ? 'selected' : ''}>On the clock at ${esc(x.name)}</option>`).join('')}</select></div>
       <div><label>Search</label><input id="n-q" placeholder="Name" value="${esc(A.nowQ || '')}"></div>
-      <div style="align-self:flex-end"><button type="button" class="sec" id="n-who">Who clocks in, trades…</button> <button type="button" class="teal" id="n-group">Group past day…</button></div>
+      <div style="align-self:flex-end"><button type="button" class="sec" id="n-who">Who clocks in, trades…</button> <button type="button" class="teal" id="n-group">Group past day…</button> <button type="button" class="warn" id="n-gout">Group clock out…</button></div>
     </div>
     <p class="muted small" style="margin:6px 0 0">Punches made here are marked as office punches on the timesheet, with the reason you give.</p></div>
     <div class="card" style="margin-top:14px"><div id="n-out" class="tablewrap muted">Loading…</div></div>`;
   $('#n-site').onchange = () => { A.nowSite = $('#n-site').value; tabNow(); };
-  $('#n-group').onclick = () => pastShiftGroup(tabNow); $('#n-who').onclick = () => whoClocksIn(tabNow);
+  $('#n-group').onclick = () => pastShiftGroup(tabNow); $('#n-gout').onclick = () => groupClockOut(tabNow); $('#n-who').onclick = () => whoClocksIn(tabNow);
   const r = await db().from('punches').select('id,employee_id,site_id,kind,ts,job_id').gte('ts', new Date(Date.now() - 40 * 3600e3).toISOString()).order('ts');
   if (r.error) { $('#n-out').textContent = errMsg(r.error); return; }
   const by = new Map(); for (const x of r.data) { if (!by.has(x.employee_id)) by.set(x.employee_id, []); by.get(x.employee_id).push(x); }
@@ -6695,6 +6695,63 @@ async function dayPunches(emp, day, done) {
     toast('Deleted', 'ok'); m.close(); after();
   });
 }
+// Office: clock out a group of people who clocked in on a day and never clocked out.
+async function openShiftsOn(day) {
+  const d0 = startOfDay(parseYmd(day)), ps = await fetchAll(() => db().from('punches').select('id,employee_id,site_id,job_id,kind,ts').gte('ts', d0.toISOString()).lt('ts', addDays(d0, 2).toISOString()).order('ts').order('id'));
+  const by = new Map(); for (const p of ps) { if (!by.has(p.employee_id)) by.set(p.employee_id, []); by.get(p.employee_id).push(p); }
+  const out = [];
+  for (const [id, list] of by) { const emp = empById(id); if (!emp) continue;
+    for (const s of buildShifts(list)) { if (s.out != null || s.punches[0].kind !== 'in' || ymd(s.in) !== day) continue;
+      const last = s.punches[s.punches.length - 1], next = list.find(p => new Date(p.ts) > new Date(last.ts));
+      out.push({ key: String(s.punches[0].id), lastId: String(last.id), emp, s, last, next: next ? new Date(next.ts) : null, onBreak: last.kind === 'break_start' }); } }
+  return out.sort((a, b) => a.emp.name.localeCompare(b.emp.name) || a.s.in - b.s.in);
+}
+function groupClockOut(done) {
+  const m = openModal(`${modalHead('Group clock out')}
+    <p class="muted small" style="margin-top:0">Shows everyone who clocked in that day and never clocked out. Check who to clock out. Change one person's time in their row if they left at a different time.</p>
+    <div class="row" style="align-items:flex-end"><div><label for="go-d">Day they clocked in</label><input type="date" id="go-d" value="${ymd(addDays(startOfDay(new Date()), -1))}" max="${ymd(new Date())}"></div>
+      <div><label for="go-t">Clock out time</label><input type="time" id="go-t" value="15:30"></div><div id="go-sw" hidden><label for="go-s">Site</label><select id="go-s"></select></div></div>
+    <label for="go-n">Reason (kept with the punches)</label><input id="go-n" value="Missed clock-out, entered by the office" maxlength="200">
+    <div class="row" style="margin-top:12px"><b class="grow">Who</b><button type="button" class="ghost sm" id="go-all">Check all</button><button type="button" class="ghost sm" id="go-none">Clear</button></div>
+    <div id="go-list" class="muted" style="max-height:42vh;overflow:auto">Loading…</div>
+    <div class="muted small" id="go-count" style="margin-top:4px"></div><div class="err" id="go-err"></div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="go-go" disabled>Clock out</button></div>`, { sticky: true });
+  const $m = q => $(q, m.el), err = t => { $m('#go-err').textContent = t || ''; }; let list = [], run = 0;
+  const boxes = () => $$('[data-go]', m.el), count = () => { const n = boxes().filter(b => b.checked).length; $m('#go-count').textContent = list.length ? `${n} of ${boxes().length} checked` : ''; $m('#go-go').textContent = n ? `Clock out ${n} ${n === 1 ? 'person' : 'people'}` : 'Clock out'; $m('#go-go').disabled = !n; };
+  const draw = () => {
+    const site = $m('#go-s').value, rows = list.filter(x => !site || x.s.site === site), t = $m('#go-t').value;
+    $m('#go-list').classList.toggle('muted', !rows.length);
+    $m('#go-list').innerHTML = rows.length ? `<table><tr><th></th><th>Employee</th><th>Clocked in</th><th>Clock out</th></tr>${rows.map(x => `<tr><td><input type="checkbox" data-go="${esc(x.key)}" aria-label="Clock out ${esc(x.emp.name)}" style="width:22px;height:22px"></td><td><b>${esc(x.emp.name)}</b><div class="small muted">${esc(x.s.site ? siteName(x.s.site) : 'No site')}${x.s.job ? ' · ' + esc(jobLabel(x.s.job)) : ''}</div>${x.onBreak ? `<div class="small" style="color:var(--warn)">Went on break at ${fmtTime(x.last.ts)} and never came back on. Time after that won't count as worked.</div>` : ''}</td><td style="white-space:nowrap">${fmtTime(x.s.in)}</td><td><input type="time" data-gt="${esc(x.key)}" value="${t}" aria-label="Clock out time for ${esc(x.emp.name)}" style="width:130px"></td></tr>`).join('')}</table>` : `<p>Nobody is missing a clock-out for ${fmtDate(parseYmd($m('#go-d').value))}.</p>`;
+    boxes().forEach(b => b.onchange = count); count();
+  };
+  const load = async () => {
+    const day = $m('#go-d').value, me = ++run; if (!day) return; err(); list = []; $m('#go-list').innerHTML = 'Loading…'; count();
+    try { const r = await openShiftsOn(day); if (me !== run) return; list = r; } catch (e) { if (me === run) { $m('#go-list').innerHTML = ''; err(errMsg(e)); } return; }
+    const ids = [...new Set(list.map(x => x.s.site).filter(Boolean))]; $m('#go-sw').hidden = ids.length < 2;
+    $m('#go-s').innerHTML = `<option value="">All sites</option>${ids.map(i => `<option value="${i}">${esc(siteName(i))}</option>`).join('')}`; draw();
+  };
+  $m('#go-d').onchange = load; $m('#go-s').onchange = draw;
+  $m('#go-t').onchange = () => $$('[data-gt]', m.el).forEach(i => { i.value = $m('#go-t').value; });
+  $m('#go-all').onclick = () => { boxes().forEach(b => b.checked = true); count(); }; $m('#go-none').onclick = () => { boxes().forEach(b => b.checked = false); count(); };
+  $m('#go-go').onclick = async () => {
+    err(); const day = $m('#go-d').value, note = $m('#go-n').value.trim(); if (!note) return err('Please give a reason.');
+    const pick = boxes().filter(b => b.checked).map(b => { const x = list.find(y => y.key === b.dataset.go), v = $$('[data-gt]', m.el).find(i => i.dataset.gt === b.dataset.go).value; return { x, at: v ? new Date(`${day}T${v}`) : null }; });
+    for (const { x, at } of pick) {
+      if (!at) return err(`Enter a clock-out time for ${x.emp.name}.`);
+      if (at <= new Date(x.last.ts)) return err(`${x.emp.name}'s last punch was at ${fmtTime(x.last.ts)}. Pick a later time. If they worked past midnight, use Edit times.`);
+      if (at > new Date()) return err("The clock-out can't be in the future.");
+      if (x.next && at >= x.next) return err(`${x.emp.name} punched again at ${fmtDT(x.next)}. Pick a time before that.`);
+    }
+    $m('#go-go').disabled = true;
+    try {
+      const now = new Map((await openShiftsOn(day)).map(x => [x.key, x.lastId])), changed = pick.filter(p => now.get(p.x.key) !== p.x.lastId);   // someone may have fixed one while this was open
+      if (changed.length) { await load(); return err(`${changed.map(p => p.x.emp.name).join(', ')} changed while this was open, so nothing was saved. Check the list and try again.`); }
+      const r = await db().from('punches').insert(pick.map(({ x, at }) => ({ employee_id: x.emp.id, kind: 'out', ts: at.toISOString(), site_id: x.s.site || null, job_id: x.s.job || null, note, method: 'admin', client_id: uuid() }))); if (r.error) throw r.error;
+    } catch (e) { $m('#go-go').disabled = false; return err(errMsg(e)); }
+    toast(`Clocked out ${pick.length} ${pick.length === 1 ? 'person' : 'people'} for ${fmtDate(parseYmd(day))}`, 'ok', 5000); m.close(); done();
+  };
+  load();
+}
 // Office: enter the same past-day shift for a group of people.
 function pastShiftGroup(done) {
   const sites = S.data.sites.filter(x => x.active);
@@ -6704,7 +6761,7 @@ function pastShiftGroup(done) {
   const jobOpts = sid => `<option value="">— No job —</option>${S.data.jobs.filter(j => j.active && (!j.site_id || !sid || j.site_id === sid)).map(j => `<option value="${j.id}">${esc(j.code)}${j.name ? ' · ' + esc(j.name) : ''}</option>`).join('')}`;
   const site0 = sites.length === 1 ? sites[0].id : '';
   const m = openModal(`${modalHead('Group past day')}
-    <p class="muted small" style="margin-top:0">Adds the same clock-in and clock-out for everyone you check. Use Timesheets to change punches that are already there.</p>
+    <p class="muted small" style="margin-top:0">Adds the same clock-in and clock-out for everyone you check. If they clocked in but never clocked out, use Group clock out instead.</p>
     <label>Date</label><input type="date" id="pg-d" value="${ymd(y)}" max="${ymd(new Date())}">
     <div class="row"><div class="grow"><label>Clock in</label><input type="time" id="pg-in" value="07:00"></div><div class="grow"><label>Clock out</label><input type="time" id="pg-out" value="15:30"></div></div>
     <label>Site</label><select id="pg-s"><option value="">— Choose site —</option>${sites.map(x => `<option value="${x.id}" ${x.id === site0 ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>
