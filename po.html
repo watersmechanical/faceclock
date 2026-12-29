@@ -110,12 +110,30 @@ const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher 
   costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glAccounts: '', cardVendors: 'American Express\nQueensborough', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', gcRate: 1196.59, gcJobs: {},
   gcClause: 'For each day beyond {date}, Waters Mechanical reserves its rights for equitable adjustment at the rate of {rate} per calendar day for general conditions.', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
 const S = () => ({ ...DEF, ...(D.set || {}) });
+// The database hands back at most 1,000 rows at a time, so long lists are read in pages
+async function pages(make) { const out = []; for (let i = 0; ; i += 1000) { const r = await make().range(i, i + 999); if (r.error) return r; out.push(...r.data); if (r.data.length < 1000) return { data: out, error: null }; } }
+// POs brought in from Project HQ are finished business, so they are read once, and after that only the ones that changed
+const HIST = { pos: new Map(), lines: new Map(), since: '' };
+const groupBy = (a, k) => { const m = new Map(); for (const x of a) { const g = m.get(x[k]); if (g) g.push(x); else m.set(x[k], [x]); } return m; };
+async function loadPos() {
+  if (D.dbv < 45) { const [p, l] = await Promise.all([pages(() => sb.from('pos').select('*').order('created_at', { ascending: false }).order('id')), pages(() => sb.from('po_lines').select('*').order('line_no').order('id'))]); return { pos: must(p), lines: must(l) }; }
+  const strip = a => a.map(({ pos, ...l }) => l), first = !HIST.since;
+  const lq = (imp, co) => pages(() => { let q = sb.from('po_lines').select('*,pos!inner(imported)').eq('pos.imported', imp); if (co) q = q.gt('co_no', 0); return q.order('line_no').order('id'); });
+  const [p, l, hc, hp, hl] = await Promise.all([pages(() => sb.from('pos').select('*').eq('imported', false).order('created_at', { ascending: false }).order('id')), lq(false), lq(true, true),
+    pages(() => { let q = sb.from('pos').select('*').eq('imported', true); if (!first) q = q.gt('updated_at', HIST.since); return q.order('id'); }), first ? lq(true) : { data: [] }]);
+  const live = must(p), lines = strip(must(l)), hist = must(hp);
+  if (first) HIST.lines = groupBy(strip(must(hl)).filter(x => x.co_no === 0), 'po_id');
+  for (const x of hist) { HIST.pos.set(x.id, x); if (x.updated_at > HIST.since) HIST.since = x.updated_at; }
+  for (const x of live) if (HIST.pos.delete(x.id)) HIST.lines.delete(x.id);   // put back in the "Ready to send" list
+  const old = [...HIST.pos.values()].sort((a, b) => String(b.po_no).localeCompare(String(a.po_no), undefined, { numeric: true }));
+  return { pos: live.concat(old), lines: lines.concat(strip(must(hc)), [...HIST.lines.values()].flat()) };
+}
 async function loadAll() {
-  const [v, j, p, c, l, s, fl] = await Promise.all([
-    sb.from('po_vendors').select('*').order('name'), sb.from('jobs').select('id,code,name,active,cost_codes,site_id' + (D.dbv >= 29 ? ',contract_date' : '') + (D.dbv >= 30 ? ',contract_end_date' : '')).order('code'),
-    sb.from('pos').select('*').order('created_at', { ascending: false }), sb.from('po_changes').select('*').order('co_no'),
-    sb.from('po_lines').select('*').order('line_no'), sb.from('po_settings').select('*').eq('id', 1).maybeSingle(), sb.from('po_files').select('*').order('uploaded_at')]);
-  D.files = must(fl); D.vendors = must(v); D.jobs = must(j); D.pos = must(p); D.changes = must(c); D.lines = must(l);
+  const [v, j, pl, c, s, fl] = await Promise.all([
+    pages(() => sb.from('po_vendors').select('*').order('name').order('id')), sb.from('jobs').select('id,code,name,active,cost_codes,site_id' + (D.dbv >= 29 ? ',contract_date' : '') + (D.dbv >= 30 ? ',contract_end_date' : '')).order('code'),
+    loadPos(), pages(() => sb.from('po_changes').select('*').order('co_no').order('id')),
+    sb.from('po_settings').select('*').eq('id', 1).maybeSingle(), pages(() => sb.from('po_files').select('*').order('uploaded_at').order('id'))]);
+  D.files = must(fl); D.vendors = must(v); D.jobs = must(j); D.pos = pl.pos; D.changes = must(c); D.lines = pl.lines; D.byPo = groupBy(D.lines, 'po_id');
   const st = must(s) || {}; D.set = st.data || {}; D.nextNo = st.next_no || 1001;
   // Tidy accounts and codes that were saved as "6,500.00" before this was handled
   if (!loadAll.tidied) { loadAll.tidied = true;
@@ -128,12 +146,12 @@ async function loadAll() {
       if (t !== D.set.glAccounts) { const r = await sb.from('po_settings').update({ data: { ...D.set, glAccounts: t } }).eq('id', 1); if (!r.error) D.set.glAccounts = t; } }
   }
   const si = await sb.from('sites').select('id,name,address'); D.sites = si.error ? [] : si.data;
-  if (D.dbv >= 27) { const [g1, g2, g3] = await Promise.all([sb.from('gc_changes').select('*').order('co_no'), sb.from('gc_change_lines').select('*').order('line_no'), sb.from('gc_change_files').select('*').order('uploaded_at')]);
+  if (D.dbv >= 27) { const [g1, g2, g3] = await Promise.all([pages(() => sb.from('gc_changes').select('*').order('co_no').order('id')), pages(() => sb.from('gc_change_lines').select('*').order('line_no').order('id')), pages(() => sb.from('gc_change_files').select('*').order('uploaded_at').order('id'))]);
     D.gc = g1.error ? [] : g1.data; D.gcl = g2.error ? [] : g2.data; D.gcf = g3.error ? [] : g3.data; }
-  if (D.dbv >= 31) { const [r1, r2] = await Promise.all([sb.from('rfis').select('*').order('rfi_no'), sb.from('rfi_files').select('*').order('uploaded_at')]); D.rfi = r1.error ? [] : r1.data; D.rfif = r2.error ? [] : r2.data; }
+  if (D.dbv >= 31) { const [r1, r2] = await Promise.all([pages(() => sb.from('rfis').select('*').order('rfi_no').order('id')), pages(() => sb.from('rfi_files').select('*').order('uploaded_at').order('id'))]); D.rfi = r1.error ? [] : r1.data; D.rfif = r2.error ? [] : r2.data; }
   const ai = await sb.rpc('po_ai_status'); D.ai = (!ai.error && ai.data) || {};
   await sb.rpc('po_tickets_sync');   // picks up answers from the reader for tickets sent since last time
-  const [tk, tp] = await Promise.all([sb.from('po_tickets').select('*').order('created_at'), sb.from('po_ticket_pages').select('id,ticket_id,page_no,mime,file_id').order('page_no')]);
+  const [tk, tp] = await Promise.all([pages(() => sb.from('po_tickets').select('*').order('created_at').order('id')), pages(() => sb.from('po_ticket_pages').select('id,ticket_id,page_no,mime,file_id').order('page_no').order('id'))]);
   D.tickets = tk.error ? [] : tk.data; D.tpages = tp.error ? [] : tp.data;
   // Tickets that found their PO get filed with that PO's documents
   if (!loadAll.filing && D.tickets.some(t => t.po_id && !t.filed_at)) { loadAll.filing = true; try { if (await autoFile()) await loadAll(); } finally { loadAll.filing = false; } }
@@ -161,7 +179,8 @@ const sameText = (a, b) => String(a || '').replace(/\s+/g, ' ').trim() === Strin
 // While the ship-to still follows the job (E.ship === 'job'), changing the job changes the address
 function syncShip(E) { if (E.ship === 'job') E.po.ship_to = jobShip(E.po.job_id) || officeShip(); }
 const jobLabel = id => { const j = job(id); return j.code ? j.code + (j.name ? ' · ' + j.name : '') : ''; };
-const linesOf = (poId, co) => D.lines.filter(l => l.po_id === poId && l.co_no === co).sort((a, b) => a.line_no - b.line_no);
+const allLines = poId => (D.byPo && D.byPo.get(poId)) || [];
+const linesOf = (poId, co) => allLines(poId).filter(l => l.co_no === co).sort((a, b) => a.line_no - b.line_no);
 const sum = a => r2(a.reduce((t, l) => t + Number(l.amount || 0), 0));
 function totals(po) {
   const cos = D.changes.filter(c => c.po_id === po.id);
@@ -196,24 +215,67 @@ function viewList() {
       <div class="grow"><label>Search</label><input id="f-q" placeholder="PO number, vendor or description" value="${esc(f.q)}"></div>
       <div><label>Status</label><select id="f-st"><option value="">All</option>${Object.entries(STATUS).map(([k, v]) => `<option value="${k}" ${f.status === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select></div>
       <div><label>Job</label><select id="f-job"><option value="">All jobs</option>${D.jobs.map(j => `<option value="${j.id}" ${f.job === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select></div>
-      <button type="button" id="new-po">+ New PO</button><button type="button" class="sec" id="new-sub">+ New subcontract</button>
+      <button type="button" id="new-po">+ New PO</button><button type="button" class="sec" id="new-sub">+ New subcontract</button>${D.dbv >= 45 ? '<input type="file" id="po-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="po-imp" title="Brings in POs from a Project HQ file, keeping their numbers">Import…</button>' : ''}
     </div></div><div class="card"><div class="tablewrap" id="list"></div></div>`;
   const draw = () => {
     const q = f.q.trim().toLowerCase();
     const rows = D.pos.filter(p => (!f.status || p.status === f.status) && (!f.job || p.job_id === f.job)
       && (!q || [p.po_no, vendor(p.vendor_id).name, p.description, jobLabel(p.job_id)].join(' ').toLowerCase().includes(q)));
-    let tot = 0;
+    let tot = 0; for (const p of rows) if (p.status !== 'void') tot += totals(p).revised;
+    const show = rows.slice(0, A.listN || 200);
     $('#list').innerHTML = rows.length ? `<table><tr><th>PO no</th><th>Date</th><th>Vendor</th><th>Job</th><th>Description</th><th class="num">Original</th><th class="num">Changes</th><th class="num">Revised</th><th>Status</th></tr>
-      ${rows.map(p => { const t = totals(p); if (p.status !== 'void') tot += t.revised; return `<tr class="click" data-po="${p.id}"><td><b>${esc(p.po_no)}</b>${p.kind === 'sub' ? ' <span class="pill">Sub</span>' : ''}</td><td style="white-space:nowrap">${mdy(p.po_date)}</td><td>${esc(vendor(p.vendor_id).name || '')}</td><td>${esc(jobLabel(p.job_id))}</td><td>${esc(p.description || '')}${D.files.some(f => f.po_id === p.id) ? ` <span class="small muted" title="Documents attached">📎${D.files.filter(f => f.po_id === p.id).length}</span>` : ''}</td>
+      ${show.map(p => { const t = totals(p); return `<tr class="click" data-po="${p.id}"><td><b>${esc(p.po_no)}</b>${p.kind === 'sub' ? ' <span class="pill">Sub</span>' : ''}</td><td style="white-space:nowrap">${mdy(p.po_date)}</td><td>${esc(vendor(p.vendor_id).name || '')}</td><td>${esc(jobLabel(p.job_id))}</td><td>${esc(p.description || '')}${D.files.some(f => f.po_id === p.id) ? ` <span class="small muted" title="Documents attached">📎${D.files.filter(f => f.po_id === p.id).length}</span>` : ''}</td>
         <td class="num">${money(t.orig)}</td><td class="num">${t.appr ? money(t.appr) : ''}${t.pend ? `<div class="small muted">${money(t.pend)} pending</div>` : ''}</td><td class="num"><b>${money(t.revised)}</b></td><td>${pill(p)}${deliveryPill(p)}</td></tr>`; }).join('')}
-      <tr><td colspan="7"><b>${rows.length} shown</b> <span class="muted small">(total leaves out void)</span></td><td class="num"><b>${money(tot)}</b></td><td></td></tr></table>`
+      <tr><td colspan="7"><b>${rows.length.toLocaleString()} PO${rows.length === 1 ? '' : 's'}</b> <span class="muted small">(total leaves out void)</span></td><td class="num"><b>${money(tot)}</b></td><td></td></tr></table>`
       : `<p class="muted">No purchase orders yet. Click <b>+ New PO</b> to start.${D.vendors.length ? '' : ' Add your vendors first under the Vendors tab.'}</p>`;
+    if (rows.length > show.length) { $('#list').insertAdjacentHTML('beforeend', `<p class="small">Showing the first ${show.length.toLocaleString()}. Search or pick a job to narrow it down. <button type="button" class="sec sm" id="l-more">Show 500 more</button></p>`); $('#l-more').onclick = () => { A.listN = show.length + 500; draw(); }; }
     $$('[data-po]').forEach(tr => tr.onclick = () => openPo(tr.dataset.po));
   };
-  $('#f-q').oninput = () => { f.q = $('#f-q').value; draw(); };
+  $('#f-q').oninput = () => { A.listN = 0; f.q = $('#f-q').value; draw(); };
   $('#f-st').onchange = () => { f.status = $('#f-st').value; draw(); }; $('#f-job').onchange = () => { f.job = $('#f-job').value; draw(); };
+  if ($('#po-imp')) { $('#po-imp').onclick = () => $('#po-imp-file').click();
+    $('#po-imp-file').onchange = async ev => { const fl = ev.target.files[0]; ev.target.value = ''; if (!fl) return; let x; try { x = JSON.parse(await fl.text()); if (x.type !== 'phq-pos' || !Array.isArray(x.pos) || !x.pos.length) throw 0; } catch (e) { return toast('That file is not a PO import file.', 'bad', 5000); } poImport(x.pos); }; }
   $('#new-po').onclick = () => newPo('po'); $('#new-sub').onclick = () => newPo('sub');
   draw();
+}
+
+/* ---------- bring in POs from Project HQ ---------- */
+const PHQ_STATUS = { open: 'issued', closed: 'closed', cancelled: 'void', canceled: 'void', pending: 'draft' };
+const vWords = n => String(n || '').toLowerCase().replace(/&/g, ' and ').replace(/['’.]/g, '').replace(/[^a-z0-9]+/g, ' ').split(' ').filter(w => w && !['inc', 'llc', 'co', 'corp', 'corporation', 'company', 'the', 'and', 'ltd', 'lp'].includes(w));
+function vGuess(name) {   // the closest vendor by shared words, only as a suggestion
+  const a = new Set(vWords(name)); let best = null, top = 0; if (!a.size) return null;
+  for (const v of D.vendors) { const b = new Set(vWords(v.name)); let n = 0; for (const w of a) if (b.has(w)) n++; const s = b.size ? 2 * n / (a.size + b.size) : 0; if (s > top) { top = s; best = v; } }
+  return top >= .5 ? best : null;
+}
+function poImport(list) {
+  const jobs = new Map(D.jobs.map(j => [String(j.code).trim().toLowerCase(), j])), have = new Set(D.pos.map(p => String(p.po_no).trim())), seen = new Set();
+  const rows = list.map(x => { const no = String(x.po_no == null ? '' : x.po_no).trim(), j = jobs.get(String(x.job == null ? '' : x.job).trim().toLowerCase()), st = PHQ_STATUS[String(x.status || '').toLowerCase()];
+    const why = !no ? 'no PO number' : have.has(no) ? 'already here' : seen.has(no) ? 'in the file twice' : !/^\d{4}-\d\d-\d\d$/.test(x.date || '') ? 'no date' : !st ? `status "${x.status}"` : !String(x.vendor || '').trim() ? 'no vendor' : ''; seen.add(no); return { x, no, j, st, why }; });
+  const ok = rows.filter(r => !r.why), skip = rows.filter(r => r.why), exact = groupBy(D.vendors.map(v => ({ v, k: vWords(v.name).join(' ') })), 'k');
+  const names = [...groupBy(ok.map(r => ({ n: String(r.x.vendor).trim() })), 'n')].map(([n, a]) => { const m = exact.get(vWords(n).join(' ')) || [], act = m.filter(y => y.v.active); return { n, count: a.length, hit: m.length === 1 ? m[0].v : act.length === 1 ? act[0].v : null }; });
+  const un = names.filter(x => !x.hit).sort((a, b) => b.count - a.count), noJob = [...new Set(ok.filter(r => !r.j).map(r => String(r.x.job)))], tot = ok.reduce((t, r) => t + (r.st === 'void' ? 0 : Number(r.x.amount || 0)), 0);
+  const opts = D.vendors.map(v => `<option value="${v.id}">${esc(v.name)} · ${esc(v.vendor_no)}${v.active ? '' : ' (inactive)'}</option>`).join('');
+  const m = modal(`<h2>Import POs from Project HQ</h2><p><b>${ok.length.toLocaleString()}</b> to bring in, ${money(tot)} in all${skip.length ? `. <b>${skip.length.toLocaleString()}</b> left out: ${esc([...groupBy(skip, 'why')].map(([w, a]) => `${a.length} ${w}`).join(', '))}` : ''}.</p>
+    <p class="small muted">They keep their numbers and are marked as already in Foundation, so they are not sent again. Cancelled ones come in as Void. Pending ones come in as drafts.</p>
+    ${noJob.length ? `<p class="small" style="color:var(--warn,#b45309)"><b>Not in the time clock's job list:</b> ${esc(noJob.join(', '))}. Those POs come in without a job. To keep the job on them, cancel, add it under Jobs and sites, then import.</p>` : ''}
+    ${un.length ? `<h3>${un.length} vendor name${un.length === 1 ? '' : 's'} did not match your vendor list</h3><p class="small muted">Pick the right vendor, or leave it and the name comes in as an inactive vendor with no Foundation number.</p><div class="tablewrap" style="max-height:300px;overflow:auto"><table><tr><th>In Project HQ</th><th class="num">POs</th><th>Your vendor</th></tr>${un.map((x, i) => { const g = vGuess(x.n); return `<tr><td>${esc(x.n)}</td><td class="num">${x.count}</td><td><select data-vm="${i}"><option value="">Just keep the name</option>${g ? `<option value="${g.id}">Maybe: ${esc(g.name)} · ${esc(g.vendor_no)}</option>` : ''}${opts}</select></td></tr>`; }).join('')}</table></div>` : '<p class="small">Every vendor matched your vendor list.</p>'}
+    <div class="err" id="pi-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button>${ok.length ? `<button type="button" id="pi-go">Import ${ok.length.toLocaleString()} POs</button>` : ''}</div>`);
+  if (!ok.length) return;
+  $('#pi-go', m.el).onclick = async () => {
+    const btn = $('#pi-go', m.el), err = $('#pi-err', m.el), map = new Map(names.filter(x => x.hit).map(x => [x.n, x.hit.id])); let done = 0, dup = 0; err.textContent = ''; btn.disabled = true; $$('[data-close],[data-vm]', m.el).forEach(b => b.disabled = true);
+    try {
+      un.forEach((x, i) => { x.pick = $(`[data-vm="${i}"]`, m.el).value; });
+      const used = new Set(D.vendors.map(v => String(v.vendor_no).toLowerCase())); let n = 1;
+      for (const x of un) { if (!x.pick) { while (used.has('phq-' + n)) n++; used.add('phq-' + n); x.pick = must(await sb.from('po_vendors').insert({ vendor_no: 'PHQ-' + n, name: x.n, active: false }).select('id').single()).id; } map.set(x.n, x.pick); }
+      for (let i = 0; i < ok.length; i += 150) {
+        btn.textContent = `Importing ${(i + 1).toLocaleString()} of ${ok.length.toLocaleString()}…`;
+        const r = must(await sb.rpc('po_import', { p_rows: ok.slice(i, i + 150).map(({ x, no, j, st }) => ({ po_no: no, vendor_id: map.get(String(x.vendor).trim()), job_id: j ? j.id : null, po_date: x.date, description: String(x.title || '').slice(0, 300), status: st,
+          lines: Array.isArray(x.lines) && x.lines.length ? x.lines : [{ description: String(x.title || '').trim() || 'Total from Project HQ', qty: 1, unit_cost: num(x.amount), amount: num(x.amount) }] })) }));
+        done += r.added; dup += r.skipped;
+      }
+      m.close(); HIST.since = ''; HIST.pos.clear(); await refresh(); toast(`${done.toLocaleString()} POs imported${dup ? `, ${dup} already here` : ''}`, 'ok', 6000);
+    } catch (e) { err.textContent = `Stopped after ${done.toLocaleString()}: ${errMsg(e)} Nothing is doubled. Close this, choose the file again, and it picks up where it left off.`; $$('[data-close]', m.el).forEach(b => b.disabled = false); btn.hidden = true; HIST.since = ''; HIST.pos.clear(); try { await loadAll(); } catch (x) { } }
+  };
 }
 
 /* ---------- PO editor ---------- */
@@ -791,7 +853,7 @@ function viewReports() {
   const jobs = {};
   for (const p of live) {
     const apprCos = new Set(D.changes.filter(c => c.po_id === p.id && c.status === 'approved').map(c => c.co_no));
-    for (const l of D.lines.filter(l => l.po_id === p.id && (l.co_no === 0 || apprCos.has(l.co_no)))) {
+    for (const l of allLines(p.id).filter(l => (l.co_no === 0 || apprCos.has(l.co_no)))) {
       const jid = l.job_id || p.job_id || 'none'; const J = jobs[jid] = jobs[jid] || { orig: 0, chg: 0, parts: {}, pos: new Set() };
       const k = (l.cost_code || '—') + ' / ' + (l.cost_class || '—'); const P = J.parts[k] = J.parts[k] || { orig: 0, chg: 0 };
       const a = Number(l.amount || 0); if (l.co_no === 0) { J.orig += a; P.orig += a; } else { J.chg += a; P.chg += a; } J.pos.add(p.id);
@@ -835,7 +897,7 @@ function viewExport() {
   const glOf = (p, co) => { const g = [...new Set(linesOf(p.id, co).map(l => l.gl_account || ''))]; return g.length === 1 ? g[0] : g.every(x => x) ? 'mixed' : ''; };
   const glCell = (p, co) => p.job_id ? `<span class="small muted">${esc(glOf(p, co) === 'mixed' ? 'by line' : glOf(p, co))}</span>`
     : `<input data-gl="${p.id}|${co}" list="dl-gl" style="width:120px" value="${esc(glOf(p, co) === 'mixed' ? '' : glOf(p, co))}" placeholder="${glOf(p, co) === 'mixed' ? 'by line' : 'G/L account'}"><div class="small muted">${esc(CAP.gl_account.get(glOf(p, co)) || new Map(glList()).get(glOf(p, co)) || '')}</div>`;
-  const sent = [...D.pos.filter(p => p.exported_at).map(p => ({ t: p.exported_at, label: `PO ${p.po_no}`, id: p.id, table: 'pos', who: p.exported_by })), ...D.changes.filter(c => c.exported_at).map(c => ({ t: c.exported_at, label: `PO ${(D.pos.find(p => p.id === c.po_id) || {}).po_no} change order ${c.co_no}`, id: c.id, table: 'po_changes', who: c.exported_by }))].sort((a, b) => b.t.localeCompare(a.t)).slice(0, 60);
+  const sent = [...D.pos.filter(p => p.exported_at && !p.imported).map(p => ({ t: p.exported_at, label: `PO ${p.po_no}`, id: p.id, table: 'pos', who: p.exported_by })), ...D.changes.filter(c => c.exported_at).map(c => ({ t: c.exported_at, label: `PO ${(D.pos.find(p => p.id === c.po_id) || {}).po_no} change order ${c.co_no}`, id: c.id, table: 'po_changes', who: c.exported_by }))].sort((a, b) => b.t.localeCompare(a.t)).slice(0, 60);
   $('#view').innerHTML = `<div class="card"><h2>Ready to send to Foundation</h2>
     ${pos.length + cos.length ? `<div class="tablewrap"><table><tr><th>What</th><th>Date</th><th>Vendor</th><th>Job</th><th>G/L account</th><th class="num">Amount</th></tr>
       ${pos.map(p => `<tr><td><b>${p.kind === 'sub' ? 'Subcontract' : 'PO'} ${esc(p.po_no)}</b></td><td>${mdy(p.po_date)}</td><td>${esc(vendor(p.vendor_id).name || '')}</td><td>${esc(jobLabel(p.job_id)) || '<span class="muted">No job</span>'}</td><td>${glCell(p, 0)}</td><td class="num">${money(sum(linesOf(p.id, 0)))}</td></tr>`).join('')}
@@ -997,8 +1059,9 @@ function findPoByNumbers(nums) {
   return hit.length === 1 ? hit[0] : null;
 }
 // The office adds a delivery ticket that came by email, fax or hand.
+const pickPos = () => { const d = new Date(Date.now() - 180 * 864e5).toISOString().slice(0, 10); return D.pos.filter(p => p.status !== 'void' && (!p.imported || p.po_date >= d)); };   // imported POs over 6 months old would only make the list long
 function ticketForm() {
-  const pos = D.pos.filter(p => p.status !== 'void'), files = [];
+  const pos = pickPos(), files = [];
   const m = modal(`<h2>Add a delivery ticket</h2>
     <label>Ticket (photos or a PDF, up to 4 files)</label><input type="file" id="tf-file" accept="image/*,application/pdf,.pdf" multiple><div class="small muted" id="tf-names"></div>
     <div class="grid"><div><label>PO</label><select id="tf-po"><option value="">${D.ai.has_key ? 'Let the reader find the PO number' : 'Not sure yet'}</option>${pos.map(p => `<option value="${p.id}">${esc(p.po_no)} · ${esc(vendor(p.vendor_id).name || '')}${p.description ? ' · ' + esc(p.description) : ''}</option>`).join('')}</select></div>
@@ -1046,7 +1109,7 @@ function ticketRead(t) {
 function viewTickets() {
   const need = needPo().length; if (!A.tk) A.tk = need ? 'need' : 'all';
   const rows = D.tickets.filter(t => A.tk === 'all' || (A.tk === 'need' ? !t.po_id : t.problem)).sort((a, b) => a.created_at < b.created_at ? 1 : -1);
-  const poOpts = t => { const ok = D.pos.filter(p => p.status !== 'void'), o = p => `<option value="${p.id}">${esc(p.po_no)} · ${esc(vendor(p.vendor_id).name || '')}${p.description ? ' · ' + esc(p.description) : ''}</option>`;
+  const poOpts = t => { const ok = pickPos(), o = p => `<option value="${p.id}">${esc(p.po_no)} · ${esc(vendor(p.vendor_id).name || '')}${p.description ? ' · ' + esc(p.description) : ''}</option>`;
     const same = ok.filter(p => p.job_id === t.job_id), rest = ok.filter(p => p.job_id !== t.job_id);
     return `<option value="">Choose the PO</option>${same.length ? `<optgroup label="Job ${esc(jobLabel(t.job_id))}">${same.map(o).join('')}</optgroup>` : ''}${rest.length ? `<optgroup label="Other jobs">${rest.map(o).join('')}</optgroup>` : ''}`; };
   $('#view').innerHTML = `<div class="card"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Delivery tickets</h2>
