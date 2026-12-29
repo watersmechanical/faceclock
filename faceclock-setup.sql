@@ -3278,8 +3278,94 @@ alter table public.rfis drop constraint if exists rfis_has_a_number;
 alter table public.rfis add constraint rfis_has_a_number check (rfi_no is not null or coalesce(trim(gc_ref), '') <> '');
 create unique index if not exists rfis_gc_only on public.rfis (job_id, lower(trim(gc_ref))) where rfi_no is null;
 
+-- ===== Version 2.86: submittals, one line per required item on each job's submittal register =====
+create table if not exists public.submittals (
+  id          uuid primary key default gen_random_uuid(),
+  job_id      uuid not null references public.jobs(id),
+  spec        text not null,
+  spec_title  text,
+  item        text not null,
+  title       text not null,
+  para        text,
+  kind        text,
+  review      text,
+  status      text not null default 'todo' check (status in ('todo','with_gc','submitted','approved','resubmit','disapproved','after_install','na','not_ours')),
+  code        text,
+  gc_no       text,
+  vendor      text,
+  sent_on     date,
+  due_on      date,
+  returned_on date,
+  needed_on   date,
+  comments    text,
+  note        text,
+  link        text,
+  revs        jsonb not null default '[]'::jsonb,
+  want_files  jsonb not null default '[]'::jsonb,
+  sort        int not null default 0,
+  created_by  text,
+  created_at  timestamptz not null default now(),
+  updated_by  text,
+  updated_at  timestamptz not null default now()
+);
+create unique index if not exists submittals_item on public.submittals (job_id, lower(trim(spec)), lower(trim(item)));
+-- One stored file can belong to several submittals (an O&M package that covers items 16 to 22), so the same path may appear more than once.
+-- Files too big for one upload are stored in parts: path.1, path.2 and so on.
+create table if not exists public.submittal_files (
+  id           uuid primary key default gen_random_uuid(),
+  submittal_id uuid not null references public.submittals(id) on delete cascade,
+  name         text not null,
+  path         text not null,
+  parts        int not null default 1,
+  size         bigint,
+  mime         text,
+  uploaded_by  text,
+  uploaded_at  timestamptz not null default now()
+);
+create index if not exists submittal_files_sub on public.submittal_files (submittal_id);
+do $$ declare t text; begin
+  foreach t in array array['submittals', 'submittal_files'] loop
+    execute format('alter table public.%I enable row level security', t);
+    execute format('revoke all on public.%I from anon, authenticated', t);
+    execute format('grant select, insert, update, delete on public.%I to authenticated', t);
+    execute format('drop policy if exists fc_admin_all on public.%I', t);
+    execute format('create policy fc_admin_all on public.%I for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin())', t);
+  end loop;
+end $$;
+alter table public.submittals enable row level security;
+alter table public.submittal_files enable row level security;
+create or replace function public.submittal_stamp() returns trigger language plpgsql as $$
+declare who text := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text);
+begin
+  if tg_op = 'INSERT' then new.created_by := who; new.created_at := now();
+  else new.created_by := old.created_by; new.created_at := old.created_at; new.job_id := old.job_id; end if;
+  new.updated_by := who; new.updated_at := now();
+  return new;
+end $$;
+drop trigger if exists submittal_stamp on public.submittals;
+create trigger submittal_stamp before insert or update on public.submittals for each row execute function public.submittal_stamp();
+drop trigger if exists submittal_file_stamp on public.submittal_files;
+create trigger submittal_file_stamp before insert on public.submittal_files for each row execute function public.rfi_file_stamp();
+-- Submittal packages run bigger than quotes and photos.
+do $$ begin
+  update storage.buckets set file_size_limit = 52428800 where id = 'po-docs';
+exception when others then raise notice 'Could not raise the file size limit: %', sqlerrm;
+end $$;
+-- How much room the stored documents take up, in bytes.
+create or replace function public.po_storage_used() returns bigint
+language plpgsql security definer set search_path = public as $$
+declare v bigint;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  begin select coalesce(sum((metadata ->> 'size')::bigint), 0) into v from storage.objects;
+  exception when others then v := null; end;
+  return v;
+end $$;
+revoke all on function public.po_storage_used() from public, anon;
+grant execute on function public.po_storage_used() to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 46 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 47 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

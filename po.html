@@ -12,7 +12,8 @@
   body { margin:0; font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--soft); }
   header { background:#0f172a; color:#fff; padding:12px 20px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
   a.btnlink { display:inline-block; background:#0d9488; color:#fff; text-decoration:none; font-weight:700; font-size:13px; border-radius:8px; padding:6px 12px; white-space:nowrap; } a.btnlink:hover { filter:brightness(1.1); }
-  #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; margin-left:8px; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; } #nav a.co { background:#7c3aed; } #nav a.rfi { background:#0891b2; }
+  @media (max-width:800px) { #nav { display:flex; flex-wrap:wrap; gap:6px; width:100%; } #nav a { margin-left:0 !important; } }
+  #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; margin-left:8px; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; } #nav a.co { background:#7c3aed; } #nav a.rfi { background:#0891b2; } #nav a.sub { background:#be185d; }
   header b { font-size:18px; } header .grow { flex:1; }
   header button { background:#334155; }
   main { max-width:1200px; margin:18px auto; padding:0 14px 60px; }
@@ -52,7 +53,7 @@
 </style>
 </head>
 <body>
-<header><b>Waters Mechanical</b><span class="muted" id="sub">Purchase orders</span><span class="grow"></span><span id="nav" hidden><a class="clock" href="./">Time clock</a><a class="po" href="#pos" id="nav-po">Purchase orders</a><a class="co" href="#gc" id="nav-co">Change orders</a><a class="rfi" href="#rfi" id="nav-rfi">RFIs</a><a class="forms" href="forms-admin.html">Employee forms</a></span><span class="small muted" id="who"></span><button id="out" class="sm" hidden>Sign out</button></header>
+<header><b>Waters Mechanical</b><span class="muted" id="sub">Purchase orders</span><span class="grow"></span><span id="nav" hidden><a class="clock" href="./">Time clock</a><a class="po" href="#pos" id="nav-po">Purchase orders</a><a class="co" href="#gc" id="nav-co">Change orders</a><a class="rfi" href="#rfi" id="nav-rfi">RFIs</a><a class="sub" href="#submittals" id="nav-sub">Submittals</a><a class="forms" href="forms-admin.html">Employee forms</a></span><span class="small muted" id="who"></span><button id="out" class="sm" hidden>Sign out</button></header>
 <main>
   <div class="card narrow" id="signin">
     <h1>Office sign-in</h1><p class="muted small">Use your time clock admin email and password.</p>
@@ -104,7 +105,7 @@ function download(name, text, type) { const a = document.createElement('a'); a.h
 function must(r) { if (r.error) throw r.error; return r.data; }
 
 /* ---------- data ---------- */
-const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [], gc: [], gcl: [], gcf: [], rfi: [], rfif: [], dbv: 0 };
+const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [], gc: [], gcl: [], gcf: [], rfi: [], rfif: [], sub: [], subf: [], dbv: 0 };
 const A = { tab: 'pos', f: { q: '', status: '', job: '' } };
 const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 9, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
   costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glAccounts: '', cardVendors: 'American Express\nQueensborough', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', gcRate: 1196.59, gcJobs: {},
@@ -149,6 +150,7 @@ async function loadAll() {
   if (D.dbv >= 27) { const [g1, g2, g3] = await Promise.all([pages(() => sb.from('gc_changes').select('*').order('co_no').order('id')), pages(() => sb.from('gc_change_lines').select('*').order('line_no').order('id')), pages(() => sb.from('gc_change_files').select('*').order('uploaded_at').order('id'))]);
     D.gc = g1.error ? [] : g1.data; D.gcl = g2.error ? [] : g2.data; D.gcf = g3.error ? [] : g3.data; }
   if (D.dbv >= 31) { const [r1, r2] = await Promise.all([pages(() => sb.from('rfis').select('*').order('rfi_no').order('id')), pages(() => sb.from('rfi_files').select('*').order('uploaded_at').order('id'))]); D.rfi = r1.error ? [] : r1.data; D.rfif = r2.error ? [] : r2.data; }
+  if (D.dbv >= 47) { const [s1, s2] = await Promise.all([pages(() => sb.from('submittals').select('*').order('sort').order('id')), pages(() => sb.from('submittal_files').select('*').order('uploaded_at').order('id'))]); D.sub = s1.error ? [] : s1.data; D.subf = s2.error ? [] : s2.data; }
   const ai = await sb.rpc('po_ai_status'); D.ai = (!ai.error && ai.data) || {};
   await sb.rpc('po_tickets_sync');   // picks up answers from the reader for tickets sent since last time
   const [tk, tp] = await Promise.all([pages(() => sb.from('po_tickets').select('*').order('created_at').order('id')), pages(() => sb.from('po_ticket_pages').select('id,ticket_id,page_no,mime,file_id').order('page_no').order('id'))]);
@@ -196,13 +198,13 @@ const pill = po => `<span class="pill ${STATUS[po.status][1]}">${STATUS[po.statu
 const TABS = [['pos', 'Purchase orders'], ['tickets', 'Delivery tickets'], ['vendors', 'Vendors'], ['reports', 'Committed cost'], ['export', 'Send to Foundation'], ['settings', 'Settings']];
 function render() {
   // Change orders to the GC are their own program: same page and sign-in, but their own button and no PO tabs.
-  const gc = A.tab === 'gc', rf = A.tab === 'rfi', own = gc || rf;   // RFIs work the same way
-  $('#sub').textContent = gc ? 'Change orders to the GC' : rf ? 'RFIs to the GC' : 'Purchase orders'; document.title = (gc ? 'Change orders' : rf ? 'RFIs' : 'Purchase orders') + ' · Waters Mechanical';
-  $('#nav-po').hidden = !own; $('#nav-co').hidden = gc; $('#nav-rfi').hidden = rf; $('#tabs').hidden = own;
-  if (gc) return viewGc(); if (rf) return viewRfi();
+  const gc = A.tab === 'gc', rf = A.tab === 'rfi', su = A.tab === 'submittals', own = gc || rf || su;   // RFIs and submittals work the same way
+  $('#sub').textContent = gc ? 'Change orders to the GC' : rf ? 'RFIs to the GC' : su ? 'Submittals' : 'Purchase orders'; document.title = (gc ? 'Change orders' : rf ? 'RFIs' : su ? 'Submittals' : 'Purchase orders') + ' · Waters Mechanical';
+  $('#nav-po').hidden = !own; $('#nav-co').hidden = gc; $('#nav-rfi').hidden = rf; $('#nav-sub').hidden = su; $('#tabs').hidden = own;
+  if (gc) return viewGc(); if (rf) return viewRfi(); if (su) return viewSub();
   const ready = exportReady();
   $('#tabs').innerHTML = TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${A.tab === k ? 'on' : ''}">${l}${k === 'export' && (ready.pos.length + ready.cos.length) ? ` <span class="pill warn">${ready.pos.length + ready.cos.length}</span>` : ''}${k === 'tickets' && needPo().length ? ` <span class="pill warn">${needPo().length}</span>` : ''}</button>`).join('');
-  $$('[data-tab]').forEach(b => b.onclick = () => { A.tab = b.dataset.tab; A.edit = null; A.gc = null; A.rfi = null; try { history.replaceState(null, '', '#' + A.tab); } catch (e) { } render(); });
+  $$('[data-tab]').forEach(b => b.onclick = () => { A.tab = b.dataset.tab; A.edit = null; A.gc = null; A.rfi = null; A.sub = null; try { history.replaceState(null, '', '#' + A.tab); } catch (e) { } render(); });
   if (A.edit) return viewEdit();
   ({ pos: viewList, tickets: viewTickets, vendors: viewVendors, reports: viewReports, export: viewExport, settings: viewSettings })[A.tab]();
 }
@@ -1353,6 +1355,173 @@ async function gcPrint(c, lines) {
   w.document.close();
 }
 
+/* ---------- submittals (their own program, like RFIs): one line per required item on the job's register ---------- */
+// label, pill colour, row colour, what it means
+const SUB_ST = {
+  approved: ['Approved', '#15803d', '#dcfce7', 'Approved, approved as noted, or receipt acknowledged (codes A, B, F)'],
+  submitted: ['Waiting on the Corps', '#1d4ed8', '#dbeafe', 'The GC sent it on and it is being reviewed'],
+  with_gc: ['With the GC', '#0e7490', '#cffafe', 'We sent it to the GC, but the GC has not sent it on for review'],
+  resubmit: ['Approved, resubmit', '#b45309', '#fef3c7', 'Approved, but they want a corrected copy (code C)'],
+  disapproved: ['Not approved', '#b91c1c', '#fee2e2', 'Disapproved or does not comply (codes E, X). Fix and send again.'],
+  todo: ['Not submitted', '#475569', '#ffffff', 'Required, and not sent yet'],
+  after_install: ['After installation', '#7e22ce', '#f3e8ff', 'Due after the work is installed'],
+  na: ['Not applicable', '#64748b', '#e2e8f0', 'Does not apply to this job'],
+  not_ours: ['Not ours', '#854d0e', '#fef9c3', 'Another contractor is responsible'],
+};
+const SUB_CODES = { A: 'Approved as submitted', B: 'Approved, except as noted', C: 'Approved, resubmission required', E: 'Disapproved', F: 'Receipt acknowledged', G: 'Other', X: 'Receipt acknowledged, does not comply' }, SUB_BYCODE = { A: 'approved', B: 'approved', F: 'approved', C: 'resubmit', E: 'disapproved', X: 'disapproved' };
+const SUB_KINDS = ['SD-01 Preconstruction Submittals', 'SD-02 Shop Drawings', 'SD-03 Product Data', 'SD-04 Samples', 'SD-05 Design Data', 'SD-06 Test Reports', 'SD-07 Certificates', "SD-08 Manufacturer's Instructions", "SD-09 Manufacturer's Field Reports", 'SD-10 Operation and Maintenance Data', 'SD-11 Closeout Submittals'];
+const SUB_PART = 45 * 1024 * 1024, SUB_MAX = 100 * 1024 * 1024;   // storage takes 50 MB at a time, so bigger files go up in pieces
+const subOpen = s => s.status === 'submitted' || s.status === 'with_gc', subLate = s => s.status === 'submitted' && !!s.due_on && s.due_on < today();
+const subPill = s => `<span class="pill" style="background:${SUB_ST[s.status][1]};color:#fff" title="${esc(SUB_ST[s.status][3])}">${SUB_ST[s.status][0]}</span>${s.code ? ` <span class="pill" title="${esc(SUB_CODES[s.code] || '')}">${esc(s.code)}</span>` : ''}${subLate(s) ? ' <span class="pill bad">Overdue</span>' : ''}`;
+const subLink = u => /^https:\/\//i.test(u || '') ? u : '';
+const subFiles = id => D.subf.filter(f => f.submittal_id === id);
+const subMissing = list => list.filter(s => (s.want_files || []).some(w => !subFiles(s.id).some(f => f.name === subBase(w))));
+const subBase = p => String(p).split('/').pop();
+function viewSub() {
+  if (D.dbv < 47) { $('#view').innerHTML = '<div class="card"><h2>Submittals</h2><p>One more step: open the time clock and tap the yellow bar at the top to finish the update. Then reload this page.</p></div>'; return; }
+  if (A.sub) return viewSubEdit();
+  const jobsWith = [...new Set(D.sub.map(s => s.job_id))], f = A.sf = A.sf || { job: '', show: 'ours', q: '' };
+  const all = !f.job, inJob = D.sub.filter(s => all || f.job === 'all' || s.job_id === f.job), ours = s => s.status !== 'not_ours' && s.status !== 'na', q = f.q.trim().toLowerCase();
+  const shows = { ours: ['All ours', ours], act: ['Needs us', s => s.status === 'resubmit' || s.status === 'disapproved'], late: ['Overdue', subLate] }, by = k => inJob.filter(s => s.status === k).length;
+  const pick = all ? () => true : shows[f.show] ? shows[f.show][1] : s => s.status === f.show;
+  const rows = inJob.filter(s => pick(s) && (!q || [s.spec, s.spec_title, s.item, s.title, s.gc_no, s.vendor, s.kind, s.note].some(x => String(x || '').toLowerCase().includes(q))))
+    .sort((a, b) => (job(a.job_id).code || '').localeCompare(job(b.job_id).code || '', undefined, { numeric: true }) || a.sort - b.sort || a.spec.localeCompare(b.spec, undefined, { numeric: true }) || a.item.localeCompare(b.item, undefined, { numeric: true }));
+  const mine = inJob.filter(ours), done = mine.filter(s => s.status === 'approved').length, miss = subMissing(inJob);
+  const chip = (k, l, n, st) => `<button type="button" class="sm" data-sshow="${k}" title="${esc(st ? st[3] : '')}" style="${st ? `background:${st[2]};color:${st[1]};border:1px solid ${st[1]}` : 'background:#e2e8f0;color:#0f172a;border:1px solid #cbd5e1'}${f.show === k ? ';outline:3px solid #0f172a;outline-offset:1px' : ''}">${l} (${n})</button>`;
+  let last = '';
+  $('#view').innerHTML = `<div class="card"><div class="row">
+      ${all ? '<div class="grow"><h1 style="margin:0">Submittals by job</h1><div class="small muted">Click a job to see its submittals.</div></div>' : `<div><button type="button" class="sec sm" id="s-jobs">← All jobs</button><h1 style="margin:8px 0 0">${f.job === 'all' ? 'Every job' : esc(jobLabel(f.job))}</h1></div><div class="grow"><label>Search</label><input id="s-q" placeholder="Item, spec section, number or vendor" value="${esc(f.q)}"></div>`}
+      <input type="file" id="s-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="s-imp" title="Brings in a job's submittal list from a file">Import…</button><button type="button" class="sec" id="s-csv">Download log (CSV)</button><button type="button" class="sec" id="s-print">Print log</button><button type="button" id="s-new">+ New submittal</button></div>
+      ${!all && inJob.length ? `<div class="row" style="gap:6px;margin-top:12px">${Object.entries(shows).map(([k, v]) => chip(k, v[0], inJob.filter(v[1]).length)).join('')}</div><div class="row" style="gap:6px;margin-top:8px">${Object.entries(SUB_ST).filter(([k]) => by(k)).map(([k, v]) => chip(k, v[0], by(k), v)).join('')}</div>
+      <div class="small muted" style="margin-top:10px"><b>${done} of ${mine.length}</b> of ours approved</div><div style="height:10px;border-radius:9px;overflow:hidden;display:flex;background:#e2e8f0;margin-top:3px">${['approved', 'resubmit', 'submitted', 'with_gc', 'disapproved'].map(k => `<span style="width:${mine.length ? 100 * by(k) / mine.length : 0}%;background:${SUB_ST[k][1]}" title="${SUB_ST[k][0]}: ${by(k)}"></span>`).join('')}</div>` : ''}
+      ${!all && miss.length ? `<div class="ai" style="margin-top:12px"><b>${miss.length} submittal${miss.length === 1 ? '' : 's'}</b> can get attachments from the job's Submittals folder. <button type="button" class="sm" id="s-load">Load attachments…</button></div>` : ''}</div>
+    <div class="card">${all && D.sub.length ? jobTable(jobsWith, [['Ours', ours], ...['approved', 'submitted', 'with_gc', 'resubmit', 'disapproved', 'todo'].map(k => [SUB_ST[k][0], s => s.status === k, SUB_ST[k][1]])], D.sub) : rows.length ? `<div class="tablewrap"><table id="s-table"><tr><th>Item</th><th>Submittal</th><th>GC's no</th><th>Vendor</th><th>Sent</th><th>Due back</th><th>Returned</th><th>Status</th></tr>
+        ${rows.map(s => { const k = s.job_id + s.spec, h = k === last ? '' : `<tr style="background:#334155;color:#fff"><td colspan="8"><b>${f.job === 'all' ? esc(job(s.job_id).code || '') + ' · ' : ''}${esc(s.spec)}</b> ${esc(s.spec_title || '')}</td></tr>`; last = k;
+          return h + `<tr data-sub="${s.id}" style="cursor:pointer;background:${SUB_ST[s.status][2]}"><td>${esc(s.item)}</td><td><b>${esc(s.title)}</b>${subFiles(s.id).length ? ' <span title="Has attachments">📎</span>' : ''}<div class="small muted">${esc([s.kind, s.para && '¶ ' + s.para].filter(Boolean).join(' · '))}</div></td><td style="white-space:nowrap">${esc(s.gc_no || '')}</td><td>${esc(s.vendor || '')}</td><td>${mdy(s.sent_on)}</td><td>${subOpen(s) ? mdy(s.due_on) : ''}</td><td>${mdy(s.returned_on)}</td><td>${subPill(s)}</td></tr>`; }).join('')}</table></div>`
+        : `<p class="muted">${D.sub.length ? 'No submittals match.' : "No submittals yet. Click Import… to bring in a job's list, or + New submittal to add one."}</p>`}</div>`;
+  if ($('#s-jobs')) $('#s-jobs').onclick = () => { f.job = ''; f.q = ''; render(); }; $$('[data-pickjob]').forEach(e => e.onclick = () => { f.job = e.dataset.pickjob; f.show = 'ours'; f.q = ''; render(); window.scrollTo(0, 0); }); $$('[data-sshow]').forEach(b => b.onclick = () => { f.show = b.dataset.sshow; render(); });
+  if ($('#s-q')) $('#s-q').oninput = () => { f.q = $('#s-q').value; clearTimeout(viewSub.t); viewSub.t = setTimeout(() => { if (A.tab !== 'submittals' || A.sub) return; const at = $('#s-q').selectionStart; render(); const e = $('#s-q'); e.focus(); e.setSelectionRange(at, at); }, 250); };
+  $$('[data-sub]').forEach(tr => tr.onclick = () => { A.sub = { s: { ...D.sub.find(x => x.id === tr.dataset.sub) }, y: window.scrollY }; render(); window.scrollTo(0, 0); });
+  const logRows = () => [['Job', 'Spec', 'Item', 'Submittal', 'Type', "GC's no", 'Vendor', 'Sent', 'Due back', 'Returned', 'Code', 'Status', 'Paragraph', 'Review', 'Material needed by', 'Comments', 'Note']].concat(rows.map(s => [job(s.job_id).code || '', s.spec, s.item, s.title, s.kind || '', s.gc_no || '', s.vendor || '', mdy(s.sent_on), subOpen(s) ? mdy(s.due_on) : '', mdy(s.returned_on), s.code || '', SUB_ST[s.status][0] + (subLate(s) ? ' (overdue)' : ''), s.para || '', s.review || '', mdy(s.needed_on), s.comments || '', s.note || '']));
+  $('#s-csv').onclick = () => download(`submittal-log-${today()}.csv`, csvText(logRows()));
+  $('#s-print').onclick = () => { const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000); const lr = logRows();
+    w.document.write(`<!DOCTYPE html><html><head><title>Submittal log</title><style>@page{size:landscape;margin:.4in}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}body{font-family:Arial,Helvetica,sans-serif;font-size:11px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #bbb;padding:4px 5px;text-align:left;vertical-align:top}th{background:#1A4780;color:#fff}tr{break-inside:avoid}</style></head><body>
+      <h2 style="color:#1A4780;margin:0 0 4px">Submittal log</h2><div>${esc(S().company.split('\n')[0])} · ${job(f.job).id ? 'Job ' + esc(jobLabel(f.job)) : 'All jobs'}${all ? '' : ' · ' + esc(shows[f.show] ? shows[f.show][0] : SUB_ST[f.show][0])} · ${mdy(today())}</div>
+      <table style="margin-top:10px"><thead><tr>${lr[0].slice(0, 12).map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead>${lr.slice(1).map((r, i) => `<tr style="background:${SUB_ST[rows[i].status][2]}">${r.slice(0, 12).map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</table>
+      <script>setTimeout(function(){print()},300)<\/script></body></html>`); w.document.close(); };
+  $('#s-imp').onclick = () => { $('#s-imp-file').value = ''; $('#s-imp-file').click(); };
+  $('#s-imp-file').onchange = async ev => { const fl = ev.target.files[0]; if (!fl) return; let list; try { list = JSON.parse(await fl.text()); if (!Array.isArray(list) || !list.length || list.some(x => !x || !x.spec || x.item == null || !x.title)) throw 0; } catch (e) { return toast('That file is not a submittal import file.', 'bad', 5000); } subImport(list); };
+  if ($('#s-load')) $('#s-load').onclick = () => subLoad(miss);
+  $('#s-new').onclick = () => { const m = modal(`<h2>New submittal</h2><label>Job</label><select id="sn-job"><option value="">Choose the job</option>${D.jobs.filter(j => j.active).map(j => `<option value="${j.id}" ${f.job === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select>
+      <div class="grid"><div><label>Spec section</label><input id="sn-spec" maxlength="30" placeholder="e.g. 23 30 00"></div><div><label>Item no</label><input id="sn-item" maxlength="12" placeholder="e.g. 50"></div></div>
+      <label>What it is</label><input id="sn-title" maxlength="200" placeholder="e.g. Fire dampers"><div class="err" id="sn-err"></div>
+      <div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="sn-go">Create</button></div>`);
+    $('#sn-go', m.el).onclick = async () => { const v = k => $('#sn-' + k, m.el).value.trim(), e = t => { $('#sn-err', m.el).textContent = t; }, jb = v('job'); if (!jb) return e('Choose the job.'); if (!v('spec') || !v('item') || !v('title')) return e('Fill in the spec section, item number and what it is.');
+      const same = D.sub.filter(s => s.job_id === jb && subKey(s.spec) === subKey(v('spec'))); if (same.some(s => subKey(s.item) === subKey(v('item')))) return e(`Item ${v('item')} is already there for ${v('spec')}.`);
+      const near = same.length ? Math.max(...same.map(s => s.sort)) : Math.max(0, ...D.sub.filter(s => s.job_id === jb).map(s => s.sort)) + 1;
+      const r = await sb.from('submittals').insert({ job_id: jb, spec: v('spec'), spec_title: same.length ? same[0].spec_title : null, item: v('item'), title: v('title'), sort: near }).select('id').single(); if (r.error) return e(errMsg(r.error));
+      m.close(); await loadAll(); A.sub = { s: { ...D.sub.find(x => x.id === r.data.id) } }; render(); }; };
+}
+const subKey = v => String(v == null ? '' : v).trim().toLowerCase();
+// Brings in a job's register. Items already here are updated from the file (status, dates, comments); notes and vendors typed here are kept.
+function subImport(list) {
+  const byCode = c => D.jobs.find(j => String(j.code).trim() === String(c).trim()), str = (v, n) => String(v == null ? '' : v).trim().slice(0, n) || null, dt = v => /^\d{4}-\d\d-\d\d$/.test(v || '') ? v : null;
+  const seen = new Set(), at = new Map(D.sub.map(s => [s.job_id + '|' + subKey(s.spec) + '|' + subKey(s.item), s])), FIELDS = ['status', 'code', 'gc_no', 'sent_on', 'due_on', 'returned_on', 'comments', 'link'];
+  const rows = list.map(x => { const j = byCode(x.job), key = j && j.id + '|' + subKey(x.spec) + '|' + subKey(x.item), cur = key && at.get(key), dup = key && seen.has(key); if (key) seen.add(key);
+    const n = { spec: str(x.spec, 30), spec_title: str(x.spec_title, 200), item: str(x.item, 12), title: str(x.title, 200), para: str(x.para, 60), kind: str(x.kind, 100), review: str(x.review, 40), status: SUB_ST[x.status] ? x.status : 'todo', code: str(x.code, 2), gc_no: str(x.gc_no, 60), vendor: str(x.vendor, 100), sent_on: dt(x.sent_on), due_on: dt(x.due_on), returned_on: dt(x.returned_on), needed_on: dt(x.needed_on), comments: str(x.comments, 20000), note: str(x.note, 2000), link: subLink(x.link) || null, revs: Array.isArray(x.revs) ? x.revs : [], want_files: Array.isArray(x.files) ? x.files.map(String) : [], sort: Math.round(Number(x.sort)) || 0 };
+    let up = null; if (cur) { up = {}; for (const k of FIELDS) if ((n[k] || null) !== (cur[k] || null)) up[k] = n[k]; for (const k of ['vendor', 'note']) if (!cur[k] && n[k]) up[k] = n[k]; for (const k of ['revs', 'want_files']) if (subJson(n[k]) !== subJson(cur[k] || [])) up[k] = n[k]; if (!Object.keys(up).length) up = null; }
+    return { x, j, n, cur, up, why: !j ? `job ${x.job} is not in the time clock's job list` : dup ? 'listed twice in the file' : cur && !up ? 'no change' : '' }; });
+  const ok = rows.filter(r => !r.why), add = ok.filter(r => !r.cur), upd = ok.filter(r => r.cur), bad = rows.filter(r => r.why && r.why !== 'no change'), same = rows.length - ok.length - bad.length, cnt = k => rows.filter(r => r.n.status === k).length;
+  const m = modal(`<h2>Import submittals</h2><p><b>${add.length}</b> new${upd.length ? `, <b>${upd.length}</b> updated` : ''}${same ? `, ${same} with no change` : ''}${bad.length ? `, <b>${bad.length}</b> skipped (${esc(bad[0].why)})` : ''}.</p>
+    <div class="row" style="gap:6px;margin-bottom:10px">${Object.entries(SUB_ST).filter(([k]) => cnt(k)).map(([k, v]) => `<span class="pill" style="background:${v[1]};color:#fff">${v[0]}: ${cnt(k)}</span>`).join('')}</div>
+    ${upd.length ? `<div class="tablewrap" style="max-height:300px;overflow:auto"><table><tr><th>Item</th><th>Submittal</th><th>Change</th></tr>${upd.map(r => `<tr><td style="white-space:nowrap">${esc(r.n.spec)} #${esc(r.n.item)}</td><td>${esc(r.cur.title.slice(0, 60))}</td><td class="small">${r.up.status ? esc(SUB_ST[r.cur.status][0]) + ' → <b>' + esc(SUB_ST[r.n.status][0]) + '</b>' : 'Details'}</td></tr>`).join('')}</table></div>` : ''}
+    <div class="err" id="si-err2"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button>${ok.length ? `<button type="button" id="si-go2">${add.length && upd.length ? `Import ${add.length} and update ${upd.length}` : add.length ? `Import ${add.length}` : `Update ${upd.length}`}</button>` : ''}</div>`);
+  if (!ok.length) return;
+  $('#si-go2', m.el).onclick = async () => { const btn = $('#si-go2', m.el); btn.disabled = true;
+    try { const todo = add.filter(r => !r.done); for (let i = 0; i < todo.length; i += 50) { const part = todo.slice(i, i + 50); btn.textContent = `Importing ${i + 1} of ${todo.length}…`; must(await sb.from('submittals').insert(part.map(r => ({ job_id: r.j.id, ...r.n })))); part.forEach(r => r.done = true); }
+      for (const r of upd) { if (r.done) continue; must(await sb.from('submittals').update(r.up).eq('id', r.cur.id)); r.done = true; }
+      m.close(); A.sf = { job: ok[0].j.id, show: 'ours', q: '' }; await refresh(); toast(`${add.length ? add.length + ' imported' : ''}${add.length && upd.length ? ', ' : ''}${upd.length ? upd.length + ' updated' : ''}`, 'ok', 5000);
+    } catch (e) { $('#si-err2', m.el).textContent = errMsg(e); btn.disabled = false; btn.textContent = 'Try the rest again'; } };
+}
+// The database hands jsonb back with its keys in another order, so compare with the keys sorted.
+const subJson = v => JSON.stringify(v, (k, x) => x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(q => [q, x[q]])) : x);
+// Attachments come from the job's own Submittals folder: pick the folder once, and only the files the list asks for are sent.
+function subLoad(list) {
+  const want = new Map(); list.forEach(s => (s.want_files || []).forEach(w => { if (!subFiles(s.id).some(f => f.name === subBase(w))) want.set(w, (want.get(w) || []).concat(s)); }));
+  const can = 'webkitdirectory' in document.createElement('input') && !/iPhone|iPad|Android/i.test(navigator.userAgent), jb = [...new Set(list.map(s => s.job_id))];
+  const m = modal(`<h2>Load attachments</h2>${can ? `<p>Pick the job's <b>Submittals</b> folder on this computer (${esc(jb.map(jobLabel).join(', '))}). It looks for <b>${want.size} files</b> and leaves everything else in the folder alone.</p><p class="small muted">Your browser may ask if you want to upload everything in the folder. Say yes: only the ${want.size} files on the list are sent. Keep this page open until it finishes.</p>` : '<p>Do this one on a computer that has the job folder. Phones and iPads cannot pick a folder.</p>'}
+    <div id="sl-info" class="small"></div><div class="err" id="sl-err"></div><input type="file" id="sl-dir" webkitdirectory multiple hidden>
+    <div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close id="sl-no">Cancel</button>${can ? '<button type="button" id="sl-pick">Choose the folder…</button><button type="button" id="sl-go" hidden></button>' : ''}</div>`);
+  if (!can) return;
+  const info = h => { $('#sl-info', m.el).innerHTML = h; }, err = t => { $('#sl-err', m.el).textContent = t || ''; }; let found = [], stop = false; $('#sl-no', m.el).onclick = () => { stop = true; m.close(); };
+  $('#sl-pick', m.el).onclick = () => { $('#sl-dir', m.el).value = ''; $('#sl-dir', m.el).click(); };
+  $('#sl-dir', m.el).onchange = async ev => { const all = [...ev.target.files]; err(); found = []; const none = [], big = [];
+    for (const [w, subs] of want) { const p = '/' + w.toLowerCase(), h = all.find(f => ('/' + (f.webkitRelativePath || f.name)).toLowerCase().endsWith(p)); if (!h) none.push(w); else if (h.size > SUB_MAX) big.push(h); else found.push({ f: h, w, subs }); }
+    const mb = found.reduce((t, x) => t + x.f.size, 0), u = await sb.rpc('po_storage_used'), used = u.error || u.data == null ? null : Number(u.data);
+    if (!found.length) { info(''); return err('None of the files are in that folder. Pick the folder named Submittals inside the job folder.'); }
+    info(`<p><b>${found.length} files found</b>, ${fileSize(mb)}.${used != null ? ` The program holds ${fileSize(used)} of documents now, so this makes ${fileSize(used + mb)}.` : ''}</p>${used != null && used + mb > 950 * 1048576 ? '<p class="ai w"><b>Check your Supabase plan first.</b> The free plan holds about 1 GB of files. Going over can get the time clock restricted, so be on the Pro plan before you load these.</p>' : ''}
+      ${big.length ? `<p>Too big to load (over 100 MB), so they stay in the job folder: ${big.map(f => esc(f.name)).join('; ')}</p>` : ''}${none.length ? `<details><summary>${none.length} not in that folder</summary>${none.map(esc).join('<br>')}</details>` : ''}`);
+    $('#sl-pick', m.el).className = 'sec'; $('#sl-go', m.el).hidden = false; $('#sl-go', m.el).textContent = `Load ${found.length} files`; };
+  $('#sl-go', m.el).onclick = async () => { const btn = $('#sl-go', m.el); btn.disabled = true; $('#sl-pick', m.el).disabled = true; err(); let n = found.filter(x => x.done).length;
+    try { for (const x of found) { if (x.done) continue; if (stop) break; btn.textContent = `Loading ${n + 1} of ${found.length}…`; await subPut(x.f, x.subs.map(s => s.id), x.subs[0].id, subBase(x.w)); x.done = true; n++; }
+      m.close(); await refresh(); toast(`${n} file${n === 1 ? '' : 's'} loaded`, 'ok', 5000);
+    } catch (e) { btn.disabled = false; btn.textContent = 'Load the rest'; err(`Stopped after ${n} of ${found.length}: ${errMsg(e)}`); await loadAll(); } };
+}
+// Puts one file in storage (in pieces when it is big) and hangs it on each submittal it covers.
+async function subPut(f, ids, home, name) {
+  const safe = name.replace(/[^\w.\- ]+/g, '_').slice(-120), path = `sub/${home}/${(crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random().toString(36).slice(2))}-${safe}`, parts = Math.ceil(f.size / SUB_PART) || 1, put = [];
+  const mime = f.type || (/\.pdf$/i.test(name) ? 'application/pdf' : 'application/octet-stream');
+  try { for (let i = 0; i < parts; i++) { const p = parts === 1 ? path : `${path}.${i + 1}`, up = await sb.storage.from(BUCKET).upload(p, parts === 1 ? f : f.slice(i * SUB_PART, (i + 1) * SUB_PART, mime), { contentType: mime, upsert: false }); if (up.error) throw up.error; put.push(p); }
+    must(await sb.from('submittal_files').insert(ids.map(id => ({ submittal_id: id, name: name.slice(0, 200), path, parts, size: f.size, mime }))));
+  } catch (e) { if (put.length) await sb.storage.from(BUCKET).remove(put); throw e; }
+}
+const subPaths = x => x.parts > 1 ? Array.from({ length: x.parts }, (_, i) => `${x.path}.${i + 1}`) : [x.path];
+// Removes the stored copy only when no other submittal still uses it.
+async function subDrop(files) { const ids = new Set(files.map(x => x.id)), gone = [...new Map(files.filter(x => !D.subf.some(y => y.path === x.path && !ids.has(y.id))).map(x => [x.path, x])).values()].flatMap(subPaths); if (gone.length) { const r = await sb.storage.from(BUCKET).remove(gone); if (r.error) throw r.error; } }
+async function subOpenFile(x, err) {
+  const w = window.open('', '_blank');
+  try { const urls = []; for (const p of subPaths(x)) { const q = await sb.storage.from(BUCKET).createSignedUrl(p, 600); if (q.error) throw q.error; urls.push(q.data.signedUrl); }
+    let u = urls[0]; if (urls.length > 1) { if (w) w.document.write('<p style="font-family:Arial;padding:20px">Opening a big file. This can take a minute…</p>'); const bits = []; for (const v of urls) { const r = await fetch(v); if (!r.ok) throw new Error('Could not open the file. Try again.'); bits.push(await r.blob()); } u = URL.createObjectURL(new Blob(bits, { type: x.mime || 'application/pdf' })); }
+    if (w) w.location = u; else location.href = u;
+  } catch (e) { if (w) w.close(); err(errMsg(e)); }
+}
+function viewSubEdit() {
+  const s = A.sub.s, v = k => esc(s[k] == null ? '' : s[k]), st = SUB_ST[s.status], files = subFiles(s.id), revs = (Array.isArray(s.revs) ? s.revs : []).filter(x => x && x.no), link = subLink(s.link);
+  $('#view').innerHTML = `<div class="card" style="border-top:8px solid ${st[1]};background:linear-gradient(${st[2]},#fff 120px)">
+    <div class="row" style="align-items:center"><button type="button" class="sec sm" id="s-back">← Back to the list</button><h1 style="margin:0">${esc(s.spec)} · Item ${esc(s.item)}</h1>${subPill(s)}<span class="grow"></span>${link ? `<a class="btnlink" href="${esc(link)}" target="_blank" rel="noopener">Open in Newforma</a>` : ''}</div>
+    <div class="small muted" style="margin:4px 0 0">${esc(jobLabel(s.job_id))} · ${esc(s.spec_title || '')}</div><div class="small" style="margin-top:4px">${esc(st[3])}</div>
+    ${s.comments ? `<h3>Reviewer's comments</h3><div style="background:#fff;border:1px solid var(--line);border-left:5px solid ${st[1]};border-radius:8px;padding:10px 12px;white-space:pre-wrap">${esc(s.comments)}</div>` : ''}
+    <label>What it is</label><input id="s-title" maxlength="200" value="${v('title')}">
+    <div class="grid"><div><label>Status</label><select id="s-status">${Object.entries(SUB_ST).map(([k, x]) => `<option value="${k}" ${s.status === k ? 'selected' : ''}>${x[0]}</option>`).join('')}</select></div>
+      <div><label>Code they gave it</label><select id="s-code"><option value=""></option>${Object.entries(SUB_CODES).map(([k, x]) => `<option value="${k}" ${s.code === k ? 'selected' : ''}>${k} - ${x}</option>`).join('')}</select></div>
+      <div><label>GC's no</label><input id="s-gcno" maxlength="60" value="${v('gc_no')}" placeholder="e.g. 23 30 00-0021-00"></div><div><label>Vendor</label><input id="s-ven" maxlength="100" value="${v('vendor')}"></div></div>
+    <div class="grid"><div><label>Sent</label><input type="date" id="s-sent" value="${v('sent_on')}"></div><div><label>Due back</label><input type="date" id="s-due" value="${v('due_on')}"></div><div><label>Returned</label><input type="date" id="s-ret" value="${v('returned_on')}"></div><div><label>Material needed by</label><input type="date" id="s-need" value="${v('needed_on')}"></div></div>
+    <div class="grid"><div><label>Type</label><input id="s-kind" list="dl-skind" maxlength="100" value="${v('kind')}"><datalist id="dl-skind">${SUB_KINDS.map(x => `<option value="${esc(x)}">`).join('')}</datalist></div><div><label>Spec paragraph</label><input id="s-para" maxlength="60" value="${v('para')}"></div><div><label>Review</label><input id="s-rev" maxlength="40" value="${v('review')}" placeholder="e.g. G AE"></div></div>
+    ${s.comments ? '<details style="margin-top:10px"><summary class="small muted" style="cursor:pointer">Change the reviewer\'s comments</summary>' : "<label>Reviewer's comments</label>"}<textarea id="s-com" rows="6">${v('comments')}</textarea>${s.comments ? '</details>' : ''}
+    <label>Office note</label><input id="s-note" maxlength="2000" value="${v('note')}">
+    <div class="err" id="s-err"></div><div class="row" style="margin-top:8px"><button type="button" id="s-save">Save</button><span class="grow"></span><button type="button" class="ghost" id="s-del">Delete</button></div></div>
+    <div class="card" id="s-docs"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Attachments</h2><input type="file" id="sd-file" multiple hidden><button type="button" id="sd-add">+ Attach files</button></div>
+      ${files.length ? `<table>${files.map(x => { const n = D.subf.filter(y => y.path === x.path).length; return `<tr><td><a href="#" data-sopen="${x.id}"><b>${esc(x.name)}</b></a>${n > 1 ? `<div class="small muted">Covers ${n} submittals</div>` : ''}</td><td class="small muted">${fileSize(x.size)}</td><td class="small muted">${esc(String(x.uploaded_by || '').split('@')[0])} ${mdy(x.uploaded_at)}</td><td class="num"><button type="button" class="ghost sm" data-srm="${x.id}">Remove</button></td></tr>`; }).join('')}</table>` : '<p class="muted">Nothing attached yet.</p>'}
+      <div class="err" id="sd-err"></div></div>
+    ${revs.length ? `<div class="card"><h2>Every time it was sent</h2><div class="tablewrap"><table><tr><th>GC's no</th><th>To the Corps</th><th>Returned</th><th>Result</th></tr>${revs.map(x => `<tr><td style="white-space:nowrap">${subLink(x.link) ? `<a href="${esc(subLink(x.link))}" target="_blank" rel="noopener">${esc(x.no)}</a>` : esc(x.no)}</td><td>${mdy(x.sent) || '<span class="small muted">Not sent on</span>'}</td><td>${mdy(x.returned)}</td><td>${esc(x.result || '')}${x.comments && x.comments !== s.comments ? `<div class="small muted" style="white-space:pre-wrap">${esc(x.comments)}</div>` : ''}</td></tr>`).join('')}</table></div></div>` : ''}`;
+  const err = t => { $('#s-err').textContent = t || ''; }, derr = t => { $('#sd-err').textContent = t || ''; };
+  const read = () => Object.assign(s, { title: $('#s-title').value.trim(), status: $('#s-status').value, code: $('#s-code').value || null, gc_no: $('#s-gcno').value.trim() || null, vendor: $('#s-ven').value.trim() || null, sent_on: $('#s-sent').value || null, due_on: $('#s-due').value || null, returned_on: $('#s-ret').value || null, needed_on: $('#s-need').value || null, kind: $('#s-kind').value.trim() || null, para: $('#s-para').value.trim() || null, review: $('#s-rev').value.trim() || null, comments: $('#s-com').value.trim() || null, note: $('#s-note').value.trim() || null });
+  $('#s-back').onclick = () => { const y = A.sub.y || 0; A.sub = null; render(); window.scrollTo(0, y); };
+  $('#s-code').onchange = () => { const k = SUB_BYCODE[$('#s-code').value]; if (k) $('#s-status').value = k; };
+  $('#s-save').onclick = async () => { read(); err(); if (!s.title) return err('Type what it is.'); const row = {}; for (const k of ['title', 'status', 'code', 'gc_no', 'vendor', 'sent_on', 'due_on', 'returned_on', 'needed_on', 'kind', 'para', 'review', 'comments', 'note']) row[k] = s[k];
+    try { must(await sb.from('submittals').update(row).eq('id', s.id)); await loadAll(); A.sub.s = { ...D.sub.find(x => x.id === s.id) }; render(); toast('Saved', 'ok'); } catch (e) { err(errMsg(e)); } };
+  $('#s-del').onclick = async () => { if (!await confirmBox('Delete submittal', `Delete ${s.spec} item ${s.item}, ${s.title}, and its attachments for good? If it just doesn't apply, set the status to Not applicable instead.`, 'Delete', true)) return;
+    try { await subDrop(files); must(await sb.from('submittals').delete().eq('id', s.id)); A.sub = null; await refresh(); toast('Deleted', 'ok'); } catch (e) { err(errMsg(e)); } };
+  $('#sd-add').onclick = () => $('#sd-file').click();
+  $('#sd-file').onchange = async ev => { const fs = [...ev.target.files]; ev.target.value = ''; if (!fs.length) return; derr(); const big = fs.find(x => x.size > SUB_MAX); if (big) return derr(`"${big.name}" is over 100 MB.`);
+    read(); $('#sd-add').disabled = true; $('#sd-add').textContent = 'Loading…'; let e0 = '';
+    try { for (const f of fs) await subPut(f, [s.id], s.id, f.name); toast(`${fs.length} file${fs.length === 1 ? '' : 's'} attached`, 'ok'); } catch (x) { e0 = errMsg(x); }
+    try { D.subf = must(await sb.from('submittal_files').select('*').order('uploaded_at')); } catch (x) { await loadAll(); } render(); if (e0) $('#sd-err').textContent = e0; };
+  $$('[data-sopen]').forEach(a => a.onclick = ev => { ev.preventDefault(); subOpenFile(D.subf.find(y => y.id === a.dataset.sopen), derr); });
+  $$('[data-srm]').forEach(b => b.onclick = async () => { const x = D.subf.find(y => y.id === b.dataset.srm); if (!await confirmBox('Remove attachment', `Remove "${x.name}" from this submittal?`, 'Remove', true)) return;
+    read(); try { await subDrop([x]); must(await sb.from('submittal_files').delete().eq('id', x.id)); D.subf = D.subf.filter(y => y.id !== x.id); render(); } catch (e) { derr(errMsg(e)); } });
+}
+
 /* ---------- RFIs to the GC (their own program, like change orders) ---------- */
 const RFI_STATUS = { draft: ['Draft', ''], submitted: ['Submitted', 'blue'], in_review: ['In review', 'warn'], answered: ['Answered', 'ok'], void: ['Void', 'bad'] };
 const RFI_REASONS = ['Design Clarification', 'Design Change', 'Field Condition', 'Coordination', 'Substitution', 'Other'], RFI_PRI = ['Low', 'Normal', 'High'];
@@ -1360,28 +1529,34 @@ const rfiIsOpen = r => r.status === 'submitted' || r.status === 'in_review', rfi
 // The GC's own RFIs have no number of ours, only theirs.
 const rfiName = r => r.rfi_no == null ? `GC ${r.gc_ref || 'RFI'}` : `RFI ${r.rfi_no}`, rfiSort = (a, b) => (a.rfi_no == null) - (b.rfi_no == null) || (a.rfi_no || 0) - (b.rfi_no || 0) || String(a.gc_ref || '').localeCompare(String(b.gc_ref || ''), undefined, { numeric: true });
 const rfiPill = r => `<span class="pill ${RFI_STATUS[r.status][1]}">${RFI_STATUS[r.status][0]}</span>${rfiLate(r) ? ' <span class="pill bad">Overdue</span>' : ''}`;
+// The first screen of RFIs and Submittals: one line per job with its counts. Active jobs come first.
+function jobTable(ids, cols, list) {
+  const jobs = ids.map(job).filter(j => j.id).sort((a, b) => (b.active ? 1 : 0) - (a.active ? 1 : 0) || String(a.code).localeCompare(String(b.code), undefined, { numeric: true }));
+  const cells = rows => cols.map(([, fn, c]) => { const n = rows.filter(fn).length; return `<td class="num">${c && n ? `<span class="pill ${c.startsWith('#') ? '' : c}" ${c.startsWith('#') ? `style="background:${c};color:#fff"` : ''}>${n}</span>` : n || '<span class="muted">0</span>'}</td>`; }).join('');
+  return `<div class="tablewrap"><table><tr><th>Job</th>${cols.map(c => `<th class="num">${c[0]}</th>`).join('')}<th></th></tr>${jobs.map(j => `<tr class="click" data-pickjob="${j.id}"><td><b style="color:var(--brand)">${esc(jobLabel(j.id))}</b>${j.active ? '' : ' <span class="small muted">(inactive)</span>'}</td>${cells(list.filter(x => x.job_id === j.id))}<td class="num muted">›</td></tr>`).join('')}${jobs.length > 1 ? `<tr class="click" data-pickjob="all"><td>Every job together</td>${cells(list)}<td class="num muted">›</td></tr>` : ''}</table></div>`;
+}
 function viewRfi() {
   if (D.dbv < 31) { $('#view').innerHTML = '<div class="card"><h2>RFIs</h2><p>One more step: open the time clock admin, click <b>Copy database script</b> on the yellow bar, and run it in Supabase. Then reload this page.</p></div>'; return; }
   if (A.rfi) return viewRfiEdit();
   const f = A.rf = A.rf || { job: '', show: '' };
-  const inJob = D.rfi.filter(r => !f.job || r.job_id === f.job), shows = { '': ['All', () => true], open: ['Open', rfiIsOpen], late: ['Overdue', rfiLate], answered: ['Answered', r => r.status === 'answered'], draft: ['Drafts', r => r.status === 'draft'], ...(D.rfi.some(r => r.rfi_no == null) ? { gc: ['From the GC', r => r.rfi_no == null] } : {}) };
-  if (!shows[f.show]) f.show = '';
+  const all = !f.job, inJob = D.rfi.filter(r => all || f.job === 'all' || r.job_id === f.job), shows = { '': ['All', () => true], open: ['Open', rfiIsOpen], late: ['Overdue', rfiLate], answered: ['Answered', r => r.status === 'answered'], draft: ['Drafts', r => r.status === 'draft'], ...(D.rfi.some(r => r.rfi_no == null) ? { gc: ['From the GC', r => r.rfi_no == null] } : {}) };
+  if (all || !shows[f.show]) f.show = '';
   const rows = inJob.filter(shows[f.show][1]).sort((a, b) => (job(a.job_id).code || '').localeCompare(job(b.job_id).code || '', undefined, { numeric: true }) || rfiSort(a, b)), jobsWith = [...new Set(D.rfi.map(r => r.job_id))];
   $('#view').innerHTML = `<div class="card"><div class="row">
-      <div><label>Job</label><select id="r-job"><option value="">All jobs</option>${D.jobs.filter(j => j.active || jobsWith.includes(j.id)).map(j => `<option value="${j.id}" ${f.job === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select></div>
-      <div><label>Show</label><div class="row" style="gap:6px">${Object.entries(shows).map(([k, v]) => `<button type="button" class="${f.show === k ? '' : 'sec'} sm" data-show="${k}">${v[0]} (${inJob.filter(v[1]).length})</button>`).join('')}</div></div>
-      <span class="grow"></span><input type="file" id="r-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="r-imp" title="Brings in RFIs from a file, keeping their numbers">Import…</button><button type="button" class="sec" id="r-csv">Download log (CSV)</button><button type="button" class="sec" id="r-print">Print log</button><button type="button" id="r-new">+ New RFI</button></div></div>
-    <div class="card">${rows.length ? `<div class="tablewrap"><table><tr><th>Job</th><th>RFI no</th><th>Title</th><th>Date</th><th>Respond by</th><th>GC's no</th><th>From</th><th>Status</th></tr>
-        ${rows.map(r => `<tr class="click" data-rfi="${r.id}"><td>${esc(jobLabel(r.job_id))}</td><td>${r.rfi_no == null ? '<span class="small muted" title="The GC wrote this one, so it has only their number">GC\'s</span>' : `<b>${r.rfi_no}</b>`}</td><td>${esc(r.title)}${D.rfif.some(x => x.rfi_id === r.id) ? ' <span title="Has documents">📎</span>' : ''}</td><td>${mdy(r.rfi_date)}</td><td>${mdy(r.due_date)}</td><td>${esc(r.gc_ref || '')}</td><td>${esc(r.sent_from || '')}</td><td>${rfiPill(r)}</td></tr>`).join('')}</table></div>`
+      ${all ? '<div><h1 style="margin:0">RFIs by job</h1><div class="small muted">Click a job to see its RFIs.</div></div>' : `<div><button type="button" class="sec sm" id="r-jobs">← All jobs</button><h1 style="margin:8px 0 0">${f.job === 'all' ? 'Every job' : esc(jobLabel(f.job))}</h1></div>`}
+      <span class="grow"></span><input type="file" id="r-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="r-imp" title="Brings in RFIs from a file, keeping their numbers">Import…</button><button type="button" class="sec" id="r-csv">Download log (CSV)</button><button type="button" class="sec" id="r-print">Print log</button><button type="button" id="r-new">+ New RFI</button></div>
+      ${all ? '' : `<div class="row" style="gap:6px;margin-top:12px">${Object.entries(shows).map(([k, v]) => `<button type="button" class="${f.show === k ? '' : 'sec'} sm" data-show="${k}">${v[0]} (${inJob.filter(v[1]).length})</button>`).join('')}</div>`}</div>
+    <div class="card">${all && D.rfi.length ? jobTable(jobsWith, [['RFIs', () => true], ['Open', rfiIsOpen, 'blue'], ['Overdue', rfiLate, 'bad'], ['Answered', r => r.status === 'answered', 'ok'], ['Drafts', r => r.status === 'draft', 'warn']], D.rfi) : rows.length ? `<div class="tablewrap"><table><tr>${f.job === 'all' ? '<th>Job</th>' : ''}<th>RFI no</th><th>Title</th><th>Date</th><th>Respond by</th><th>GC's no</th><th>From</th><th>Status</th></tr>
+        ${rows.map(r => `<tr class="click" data-rfi="${r.id}">${f.job === 'all' ? `<td>${esc(jobLabel(r.job_id))}</td>` : ''}<td>${r.rfi_no == null ? '<span class="small muted" title="The GC wrote this one, so it has only their number">GC\'s</span>' : `<b>${r.rfi_no}</b>`}</td><td>${esc(r.title)}${D.rfif.some(x => x.rfi_id === r.id) ? ' <span title="Has documents">📎</span>' : ''}</td><td>${mdy(r.rfi_date)}</td><td>${mdy(r.due_date)}</td><td>${esc(r.gc_ref || '')}</td><td>${esc(r.sent_from || '')}</td><td>${rfiPill(r)}</td></tr>`).join('')}</table></div>`
         : `<p class="muted">${D.rfi.length ? 'No RFIs match.' : 'No RFIs yet. Click + New RFI to write the first one.'}</p>`}</div>`;
-  $('#r-job').onchange = () => { f.job = $('#r-job').value; render(); }; $$('[data-show]').forEach(b => b.onclick = () => { f.show = b.dataset.show; render(); });
+  if ($('#r-jobs')) $('#r-jobs').onclick = () => { f.job = ''; render(); }; $$('[data-pickjob]').forEach(e => e.onclick = () => { f.job = e.dataset.pickjob; f.show = ''; render(); window.scrollTo(0, 0); }); $$('[data-show]').forEach(b => b.onclick = () => { f.show = b.dataset.show; render(); });
   $$('[data-rfi]').forEach(tr => tr.onclick = () => rfiOpenEdit(tr.dataset.rfi));
   const logRows = () => [['Job', 'RFI no', 'Title', 'Status', 'Date', 'Respond by', 'Date sent', "GC's no", 'From', 'Sent to', 'Priority', 'Reason', 'Drawings', 'Specifications', 'Cost impact', 'Schedule impact', 'Answered on', 'Question', 'Answer']].concat(rows.map(r =>
     [jobLabel(r.job_id), r.rfi_no == null ? "GC's" : r.rfi_no, r.title, RFI_STATUS[r.status][0] + (rfiLate(r) ? ' (overdue)' : ''), mdy(r.rfi_date), mdy(r.due_date), mdy(r.sent_date), r.gc_ref || '', r.sent_from || '', [r.gc_name, r.sent_to].filter(Boolean).join(', '), r.priority || '', r.reason || '', r.ref_drawings || '', r.ref_specs || '', r.cost_impact || '', r.sched_impact || '', mdy(r.answered_on), r.question || '', r.answer || '']));
   $('#r-csv').onclick = () => download(`rfi-log-${today()}.csv`, csvText(logRows()));
   $('#r-print').onclick = () => { const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000); const lr = logRows();
     w.document.write(`<!DOCTYPE html><html><head><title>RFI log</title><style>body{font-family:Arial,Helvetica,sans-serif;font-size:12px;margin:24px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #ccc;padding:5px 6px;text-align:left;vertical-align:top}th{background:#1A4780;color:#fff}</style></head><body>
-      <h2 style="color:#1A4780;margin:0 0 4px">RFI log</h2><div>${esc(S().company.split('\n')[0])} · ${f.job ? 'Job ' + esc(jobLabel(f.job)) : 'All jobs'}${f.show ? ' · ' + shows[f.show][0] : ''} · ${mdy(today())}</div>
+      <h2 style="color:#1A4780;margin:0 0 4px">RFI log</h2><div>${esc(S().company.split('\n')[0])} · ${job(f.job).id ? 'Job ' + esc(jobLabel(f.job)) : 'All jobs'}${f.show ? ' · ' + shows[f.show][0] : ''} · ${mdy(today())}</div>
       <table style="margin-top:10px"><tr>${lr[0].slice(0, 9).map(h => `<th>${esc(h)}</th>`).join('')}</tr>${lr.slice(1).map(r => `<tr>${r.slice(0, 9).map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</table>
       <script>setTimeout(function(){print()},300)<\/script></body></html>`); w.document.close(); };
   $('#r-imp').onclick = () => { $('#r-imp-file').value = ''; $('#r-imp-file').click(); };
@@ -1430,7 +1605,7 @@ function viewRfiEdit() {
   const r = A.rfi.r, locked = r.status === 'void', dis = locked ? 'disabled' : '', v = k => esc(r[k] == null ? '' : r[k]);
   const opt = (list, cur) => ['', ...list, ...(cur && !list.includes(cur) ? [cur] : [])].map(x => `<option value="${esc(x)}" ${x === (cur || '') ? 'selected' : ''}>${esc(x)}</option>`).join('');
   $('#view').innerHTML = `<div class="card">
-    <div class="row" style="align-items:center"><button type="button" class="sec sm" id="r-back">← All RFIs</button><h1 style="margin:0">Job ${esc(job(r.job_id).code || '')} · ${esc(rfiName(r))}</h1>${rfiPill(r)}<span class="grow"></span><button type="button" class="sec sm" id="r-pdf">Print / PDF</button></div>
+    <div class="row" style="align-items:center"><button type="button" class="sec sm" id="r-back">← Back to the list</button><h1 style="margin:0">Job ${esc(job(r.job_id).code || '')} · ${esc(rfiName(r))}</h1>${rfiPill(r)}<span class="grow"></span><button type="button" class="sec sm" id="r-pdf">Print / PDF</button></div>
     <div class="small muted" style="margin:4px 0 0">${esc(jobLabel(r.job_id))}</div>
     <label>Title</label><input id="r-title" maxlength="200" value="${v('title')}" ${dis}>
     <div class="grid"><div><label>Date</label><input type="date" id="r-date" value="${v('rfi_date')}" ${dis}></div>
@@ -1538,7 +1713,7 @@ async function start() {
     D.dbv = v.data;
     await loadAll();
   } catch (e) { $('#out').hidden = false; return err(errMsg(e)); }
-  if (/^#(pos|tickets|gc|rfi|vendors|export|settings)$/.test(location.hash) && !start.linked) { A.tab = location.hash.slice(1); start.linked = true; }
+  if (/^#(pos|tickets|gc|rfi|submittals|vendors|export|settings)$/.test(location.hash) && !start.linked) { A.tab = location.hash.slice(1); start.linked = true; }
   $('#signin').hidden = true; $('#app').hidden = false; $('#out').hidden = false; $('#nav').hidden = false; $('#who').textContent = session.user.email; render();
 }
 $('#si').onsubmit = async e => {
@@ -1554,7 +1729,7 @@ $('#si').onsubmit = async e => {
 // Signing out here signs the time clock and the forms page out on this computer too (and only on this computer)
 $('#out').onclick = async () => { await sb.auth.signOut({ scope: 'local' }); A.edit = null; start(); };
 // The Purchase orders and Change orders buttons switch programs without leaving the page
-window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (!/^(pos|gc|rfi|tickets|vendors|export|settings)$/.test(h) || $('#app').hidden || h === A.tab) return; A.tab = h; A.edit = null; A.gc = null; A.rfi = null; render(); });
+window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (!/^(pos|gc|rfi|submittals|tickets|vendors|export|settings)$/.test(h) || $('#app').hidden || h === A.tab) return; A.tab = h; A.edit = null; A.gc = null; A.rfi = null; A.sub = null; render(); });
 sb.auth.onAuthStateChange(ev => { if (ev === 'SIGNED_OUT' && !$('#app').hidden) setTimeout(() => { A.edit = null; start(); }, 0); });
 start();
 </script>
