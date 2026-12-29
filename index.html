@@ -3269,7 +3269,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.79';
+const APP_VERSION = '2.80';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -3435,6 +3435,7 @@ function setupLink() {
 }
 
 async function boot() {
+  if (/(^|[#&])(type=recovery|error_code=otp_expired)(&|$)/.test(location.hash)) return location.replace('reset.html' + location.hash);
   stopKiosk();
   watchForUpdates();
   readSetupLink();
@@ -3543,7 +3544,7 @@ function renderLogin() {
     <label>Email</label><input id="lg-email" type="email" autocapitalize="off" autocorrect="off" autocomplete="username" required>
     <label>Password</label><input id="lg-pw" type="password" autocomplete="current-password" required>
     <div class="err" id="lg-err"></div>
-    <div class="row" style="margin-top:14px"><button type="submit" id="lg-go">Sign in</button><span class="grow"></span>
+    <div class="row" style="margin-top:14px"><button type="submit" id="lg-go">Sign in</button><a href="reset.html" class="small">Forgot password?</a><span class="grow"></span>
     <button type="button" class="ghost" id="lg-reset">Change database</button></div>
   </form>${employeeLinksHTML()}</div>`;
   $('#lg').onsubmit = async e => {

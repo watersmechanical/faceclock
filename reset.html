@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>Set a new password · Waters Mechanical</title>
+<style>
+  :root { --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --soft:#f1f5f9; --brand:#1A4780; --ok:#15803d; --bad:#b91c1c; --warn:#b45309; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:17px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--soft); }
+  header { background:#0f172a; color:#fff; padding:14px 20px; display:flex; gap:12px; align-items:center; }
+  header b { font-size:18px; } header span { color:#cbd5e1; }
+  main { max-width:560px; margin:20px auto; padding:0 14px 40px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:18px; margin-bottom:16px; }
+  h1 { font-size:24px; margin:0 0 4px; } h2 { font-size:19px; margin:0 0 8px; }
+  label { display:block; font-weight:600; margin:14px 0 4px; font-size:15px; }
+  input, select, textarea { width:100%; font:inherit; padding:11px 12px; border:1px solid #cbd5e1; border-radius:10px; background:#fff; }
+  textarea { min-height:70px; resize:vertical; }
+  .row { display:flex; gap:12px; } .row > * { flex:1; }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:13px 18px; background:var(--brand); color:#fff; cursor:pointer; width:100%; margin-top:16px; }
+  button.sec { background:#e2e8f0; color:var(--ink); } button.big { padding:22px 18px; font-size:19px; }
+  button:disabled { opacity:.6; cursor:default; }
+  .muted { color:var(--muted); } .small { font-size:14px; }
+  .err { color:var(--bad); font-weight:600; margin-top:10px; min-height:1em; }
+  .done { border-left:6px solid var(--ok); } .wait { border-left:6px solid var(--warn); }
+  .thumbs { display:flex; gap:10px; flex-wrap:wrap; margin-top:12px; }
+  .thumb { position:relative; width:104px; height:136px; border:1px solid var(--line); border-radius:10px; overflow:hidden; background:#f8fafc; }
+  .thumb img { width:100%; height:100%; object-fit:cover; display:block; }
+  .thumb button { position:absolute; top:4px; right:4px; width:30px; height:30px; padding:0; margin:0; border-radius:99px; background:rgba(15,23,42,.8); font-size:17px; line-height:1; }
+  .yn { display:flex; gap:10px; } .yn label { flex:1; margin:0; font-weight:600; border:2px solid #cbd5e1; border-radius:10px; padding:12px; text-align:center; cursor:pointer; }
+  .yn input { position:absolute; opacity:0; width:0; } .yn input:checked + span { color:#fff; }
+  .yn label:has(input:checked) { background:var(--ok); border-color:var(--ok); color:#fff; } .yn label.no:has(input:checked) { background:var(--warn); border-color:var(--warn); }
+  .opt { display:flex; gap:10px; align-items:center; font-weight:400; margin:0; padding:11px 0; border-bottom:1px solid var(--line); cursor:pointer; } .opt input { width:22px; height:22px; flex:none; }
+  canvas { width:100%; height:150px; border:2px dashed #94a3b8; border-radius:12px; background:#fff; touch-action:none; display:block; }
+  .link { background:none; color:var(--brand); padding:6px; margin:4px 0 0; width:auto; } .ack { background:var(--soft); border-radius:10px; padding:12px; font-size:15px; margin-top:18px; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header><b>Waters Mechanical</b><span>Set a new password</span></header>
+<main>
+  <div class="card" id="load">Checking your link…</div>
+  <form class="card" id="ask" hidden>
+    <h1>Forgot your password?</h1>
+    <p class="muted" style="margin:0">This is for office and iPad logins that use an email. Employees use a PIN and call the office.</p>
+    <div class="err" id="ask-note" hidden></div>
+    <label for="email">Email you sign in with</label><input id="email" type="email" autocomplete="username" autocapitalize="off" autocorrect="off" required>
+    <div class="err" id="ask-err"></div>
+    <button type="submit" id="ask-go">Email me a link</button>
+  </form>
+  <div class="card done" id="sent" hidden><h2>Check your email</h2><p style="margin:0">If that email has a login, a link is on its way. Open the <b>newest</b> email and use the link once, within an hour. Look in Junk too.</p></div>
+  <div class="card" id="open" hidden><h1>Set a new password</h1><p class="muted" style="margin:0">Tap to continue. The link works one time.</p><div class="err" id="open-err"></div><button type="button" id="open-go">Continue</button></div>
+  <form class="card" id="set" hidden>
+    <h1>Set a new password</h1><p class="muted" style="margin:0">For <b id="who"></b></p>
+    <input type="text" id="un" autocomplete="username" hidden>
+    <label for="p1">New password (at least 10 characters)</label><input id="p1" type="password" autocomplete="new-password" minlength="10" required>
+    <label for="p2">Type it again</label><input id="p2" type="password" autocomplete="new-password" required>
+    <div id="mfa" hidden><label for="code">6-digit code from your authenticator app</label><input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></div>
+    <div class="err" id="set-err"></div>
+    <button type="submit" id="set-go">Save new password</button>
+  </form>
+  <div class="card done" id="done" hidden><h2>Password changed</h2><p>Sign in with the new password. Other computers or iPads that use this same login may need to sign in again too.</p><a href="./"><button type="button" style="margin-top:0">Go to sign in</button></a></div>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const show = id => ['load', 'ask', 'sent', 'open', 'set', 'done'].forEach(x => $(x).hidden = x !== id);
+// Kept apart from the device's own sign-in, and never saved, so using this page does not change who is signed in here
+const sb = supabase.createClient('https://tzjwkevdyhhfazcxidrr.supabase.co', 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL', { auth: { storageKey: 'wm-reset', persistSession: false, autoRefreshToken: false, detectSessionInUrl: false } });
+const h = new URLSearchParams(location.hash.slice(1)), q = new URLSearchParams(location.search);
+const from = k => h.get(k) || q.get(k);
+const link = { access: h.get('access_token'), refresh: h.get('refresh_token'), hash: from('token_hash'), type: from('type'), bad: from('error_code') || from('error') };
+if (location.hash || location.search) history.replaceState(null, '', location.pathname);   // take the one-time link out of the address bar
+const words = e => { const m = String((e && e.message) || e || ''), c = (e && e.code) || '';
+  if (/fetch|network/i.test(m)) return 'No internet connection. Check it and try again.';
+  if (/rate|too many|security purposes/i.test(m + c)) return 'Too many tries. Wait a while, then try again.';
+  if (/same_password|different from the old/i.test(m + c)) return 'That is the old password. Pick a new one.';
+  if (/weak/i.test(m + c)) return 'That password is too easy to guess. Make it longer or mix in numbers and symbols.';
+  if (/mfa|totp|factor/i.test(m + c)) return 'That code did not work. Use the newest code in your authenticator app.';
+  return m || 'Something went wrong. Try again.'; };
+let factor = null;
+function ask(note) { show('ask'); $('ask-note').hidden = !note; $('ask-note').textContent = note || ''; }
+async function ready() {
+  const { data, error } = await sb.auth.getUser(); if (error || !data.user) return ask('That link did not work. Get a new one here.');
+  $('who').textContent = data.user.email || ''; $('un').value = data.user.email || '';
+  factor = (data.user.factors || []).find(f => f.factor_type === 'totp' && f.status === 'verified') || null;
+  $('mfa').hidden = !factor; $('code').required = !!factor; show('set'); $('p1').focus();
+}
+(async () => {
+  try {
+    if (link.bad) return ask('That link was already used or has expired. Get a new one here.');
+    if (link.hash) return show('open');   // waits for a tap, so an email scanner opening the link does not use it up
+    if (link.access && link.refresh) { const { error } = await sb.auth.setSession({ access_token: link.access, refresh_token: link.refresh }); if (error) return ask('That link was already used or has expired. Get a new one here.'); return ready(); }
+    ask('');
+  } catch (e) { ask(words(e)); }
+})();
+$('open-go').onclick = async () => {
+  $('open-go').disabled = true; $('open-err').textContent = '';
+  try { const { error } = await sb.auth.verifyOtp({ token_hash: link.hash, type: link.type || 'recovery' });
+    if (error) { if (/fetch|network/i.test(error.message)) throw error; ask('That link was already used or has expired. Get a new one here.'); } else await ready();
+  } catch (e) { $('open-err').textContent = words(e); }
+  $('open-go').disabled = false;
+};
+$('ask').onsubmit = async ev => {
+  ev.preventDefault(); $('ask-go').disabled = true; $('ask-err').textContent = '';
+  try { const { error } = await sb.auth.resetPasswordForEmail($('email').value.trim(), { redirectTo: location.origin + '/reset' }); if (error) throw error; show('sent'); }
+  catch (e) { $('ask-err').textContent = words(e); }
+  $('ask-go').disabled = false;
+};
+$('set').onsubmit = async ev => {
+  ev.preventDefault(); const p = $('p1').value, err = t => { $('set-err').textContent = t; }; err('');
+  if (p.length < 10) return err('Use at least 10 characters.'); if (p !== $('p2').value) return err('The two passwords do not match.');
+  $('set-go').disabled = true;
+  try {
+    if (factor) { const a = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
+      if (!a.data || a.data.currentLevel !== 'aal2') { const m = await sb.auth.mfa.challengeAndVerify({ factorId: factor.id, code: $('code').value.trim() }); if (m.error) throw Object.assign(new Error('mfa ' + m.error.message), { code: /fetch/i.test(m.error.message) ? '' : 'mfa' }); } }
+    const { error } = await sb.auth.updateUser({ password: p }); if (error) throw error;
+    $('p1').value = $('p2').value = ''; try { await sb.auth.signOut({ scope: 'local' }); } catch (e) { }
+    show('done');
+  } catch (e) { err(words(e)); }
+  $('set-go').disabled = false;
+};
+</script>
+</body>
+</html>
