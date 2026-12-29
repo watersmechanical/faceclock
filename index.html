@@ -3498,8 +3498,13 @@ begin new.created_by := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid():
 drop trigger if exists po_invoice_stamp on public.po_invoices;
 create trigger po_invoice_stamp before insert on public.po_invoices for each row execute function public.po_invoice_stamp();
 
+-- Submittals: a link to the spec section itself, so it opens from the section heading.
+alter table public.submittals add column if not exists spec_url text;
+alter table public.submittals drop constraint if exists submittals_spec_url_check;
+alter table public.submittals add constraint submittals_spec_url_check check (spec_url is null or (spec_url ~* '^https://' and length(spec_url) <= 1500));
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 48 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 49 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -3508,7 +3513,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.87';
+const APP_VERSION = '2.88';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5401,7 +5406,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday', smwdp: 'SMWDP' };   // employees can only ask for Sick; the office adds the others
-const SCHEMA_VERSION = 48;
+const SCHEMA_VERSION = 49;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);

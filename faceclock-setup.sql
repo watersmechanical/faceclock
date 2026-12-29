@@ -3390,8 +3390,13 @@ begin new.created_by := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid():
 drop trigger if exists po_invoice_stamp on public.po_invoices;
 create trigger po_invoice_stamp before insert on public.po_invoices for each row execute function public.po_invoice_stamp();
 
+-- Submittals: a link to the spec section itself, so it opens from the section heading.
+alter table public.submittals add column if not exists spec_url text;
+alter table public.submittals drop constraint if exists submittals_spec_url_check;
+alter table public.submittals add constraint submittals_spec_url_check check (spec_url is null or (spec_url ~* '^https://' and length(spec_url) <= 1500));
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 48 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 49 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
