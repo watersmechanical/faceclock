@@ -3272,8 +3272,14 @@ do $$ begin
 exception when others then raise notice 'Could not schedule the forms email: %', sqlerrm;
 end $$;
 
+-- ===== Version 2.85: RFIs the GC wrote, which have only the GC's number =====
+alter table public.rfis alter column rfi_no drop not null;
+alter table public.rfis drop constraint if exists rfis_has_a_number;
+alter table public.rfis add constraint rfis_has_a_number check (rfi_no is not null or coalesce(trim(gc_ref), '') <> '');
+create unique index if not exists rfis_gc_only on public.rfis (job_id, lower(trim(gc_ref))) where rfi_no is null;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 45 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 46 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

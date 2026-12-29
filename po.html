@@ -1357,24 +1357,27 @@ async function gcPrint(c, lines) {
 const RFI_STATUS = { draft: ['Draft', ''], submitted: ['Submitted', 'blue'], in_review: ['In review', 'warn'], answered: ['Answered', 'ok'], void: ['Void', 'bad'] };
 const RFI_REASONS = ['Design Clarification', 'Design Change', 'Field Condition', 'Coordination', 'Substitution', 'Other'], RFI_PRI = ['Low', 'Normal', 'High'];
 const rfiIsOpen = r => r.status === 'submitted' || r.status === 'in_review', rfiLate = r => rfiIsOpen(r) && !!r.due_date && r.due_date < today();
+// The GC's own RFIs have no number of ours, only theirs.
+const rfiName = r => r.rfi_no == null ? `GC ${r.gc_ref || 'RFI'}` : `RFI ${r.rfi_no}`, rfiSort = (a, b) => (a.rfi_no == null) - (b.rfi_no == null) || (a.rfi_no || 0) - (b.rfi_no || 0) || String(a.gc_ref || '').localeCompare(String(b.gc_ref || ''), undefined, { numeric: true });
 const rfiPill = r => `<span class="pill ${RFI_STATUS[r.status][1]}">${RFI_STATUS[r.status][0]}</span>${rfiLate(r) ? ' <span class="pill bad">Overdue</span>' : ''}`;
 function viewRfi() {
   if (D.dbv < 31) { $('#view').innerHTML = '<div class="card"><h2>RFIs</h2><p>One more step: open the time clock admin, click <b>Copy database script</b> on the yellow bar, and run it in Supabase. Then reload this page.</p></div>'; return; }
   if (A.rfi) return viewRfiEdit();
   const f = A.rf = A.rf || { job: '', show: '' };
-  const inJob = D.rfi.filter(r => !f.job || r.job_id === f.job), shows = { '': ['All', () => true], open: ['Open', rfiIsOpen], late: ['Overdue', rfiLate], answered: ['Answered', r => r.status === 'answered'], draft: ['Drafts', r => r.status === 'draft'] };
-  const rows = inJob.filter(shows[f.show][1]).sort((a, b) => (job(a.job_id).code || '').localeCompare(job(b.job_id).code || '', undefined, { numeric: true }) || a.rfi_no - b.rfi_no), jobsWith = [...new Set(D.rfi.map(r => r.job_id))];
+  const inJob = D.rfi.filter(r => !f.job || r.job_id === f.job), shows = { '': ['All', () => true], open: ['Open', rfiIsOpen], late: ['Overdue', rfiLate], answered: ['Answered', r => r.status === 'answered'], draft: ['Drafts', r => r.status === 'draft'], ...(D.rfi.some(r => r.rfi_no == null) ? { gc: ['From the GC', r => r.rfi_no == null] } : {}) };
+  if (!shows[f.show]) f.show = '';
+  const rows = inJob.filter(shows[f.show][1]).sort((a, b) => (job(a.job_id).code || '').localeCompare(job(b.job_id).code || '', undefined, { numeric: true }) || rfiSort(a, b)), jobsWith = [...new Set(D.rfi.map(r => r.job_id))];
   $('#view').innerHTML = `<div class="card"><div class="row">
       <div><label>Job</label><select id="r-job"><option value="">All jobs</option>${D.jobs.filter(j => j.active || jobsWith.includes(j.id)).map(j => `<option value="${j.id}" ${f.job === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select></div>
       <div><label>Show</label><div class="row" style="gap:6px">${Object.entries(shows).map(([k, v]) => `<button type="button" class="${f.show === k ? '' : 'sec'} sm" data-show="${k}">${v[0]} (${inJob.filter(v[1]).length})</button>`).join('')}</div></div>
       <span class="grow"></span><input type="file" id="r-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="r-imp" title="Brings in RFIs from a file, keeping their numbers">Import…</button><button type="button" class="sec" id="r-csv">Download log (CSV)</button><button type="button" class="sec" id="r-print">Print log</button><button type="button" id="r-new">+ New RFI</button></div></div>
     <div class="card">${rows.length ? `<div class="tablewrap"><table><tr><th>Job</th><th>RFI no</th><th>Title</th><th>Date</th><th>Respond by</th><th>GC's no</th><th>From</th><th>Status</th></tr>
-        ${rows.map(r => `<tr class="click" data-rfi="${r.id}"><td>${esc(jobLabel(r.job_id))}</td><td><b>${r.rfi_no}</b></td><td>${esc(r.title)}${D.rfif.some(x => x.rfi_id === r.id) ? ' <span title="Has documents">📎</span>' : ''}</td><td>${mdy(r.rfi_date)}</td><td>${mdy(r.due_date)}</td><td>${esc(r.gc_ref || '')}</td><td>${esc(r.sent_from || '')}</td><td>${rfiPill(r)}</td></tr>`).join('')}</table></div>`
+        ${rows.map(r => `<tr class="click" data-rfi="${r.id}"><td>${esc(jobLabel(r.job_id))}</td><td>${r.rfi_no == null ? '<span class="small muted" title="The GC wrote this one, so it has only their number">GC\'s</span>' : `<b>${r.rfi_no}</b>`}</td><td>${esc(r.title)}${D.rfif.some(x => x.rfi_id === r.id) ? ' <span title="Has documents">📎</span>' : ''}</td><td>${mdy(r.rfi_date)}</td><td>${mdy(r.due_date)}</td><td>${esc(r.gc_ref || '')}</td><td>${esc(r.sent_from || '')}</td><td>${rfiPill(r)}</td></tr>`).join('')}</table></div>`
         : `<p class="muted">${D.rfi.length ? 'No RFIs match.' : 'No RFIs yet. Click + New RFI to write the first one.'}</p>`}</div>`;
   $('#r-job').onchange = () => { f.job = $('#r-job').value; render(); }; $$('[data-show]').forEach(b => b.onclick = () => { f.show = b.dataset.show; render(); });
   $$('[data-rfi]').forEach(tr => tr.onclick = () => rfiOpenEdit(tr.dataset.rfi));
   const logRows = () => [['Job', 'RFI no', 'Title', 'Status', 'Date', 'Respond by', 'Date sent', "GC's no", 'From', 'Sent to', 'Priority', 'Reason', 'Drawings', 'Specifications', 'Cost impact', 'Schedule impact', 'Answered on', 'Question', 'Answer']].concat(rows.map(r =>
-    [jobLabel(r.job_id), r.rfi_no, r.title, RFI_STATUS[r.status][0] + (rfiLate(r) ? ' (overdue)' : ''), mdy(r.rfi_date), mdy(r.due_date), mdy(r.sent_date), r.gc_ref || '', r.sent_from || '', [r.gc_name, r.sent_to].filter(Boolean).join(', '), r.priority || '', r.reason || '', r.ref_drawings || '', r.ref_specs || '', r.cost_impact || '', r.sched_impact || '', mdy(r.answered_on), r.question || '', r.answer || '']));
+    [jobLabel(r.job_id), r.rfi_no == null ? "GC's" : r.rfi_no, r.title, RFI_STATUS[r.status][0] + (rfiLate(r) ? ' (overdue)' : ''), mdy(r.rfi_date), mdy(r.due_date), mdy(r.sent_date), r.gc_ref || '', r.sent_from || '', [r.gc_name, r.sent_to].filter(Boolean).join(', '), r.priority || '', r.reason || '', r.ref_drawings || '', r.ref_specs || '', r.cost_impact || '', r.sched_impact || '', mdy(r.answered_on), r.question || '', r.answer || '']));
   $('#r-csv').onclick = () => download(`rfi-log-${today()}.csv`, csvText(logRows()));
   $('#r-print').onclick = () => { const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000); const lr = logRows();
     w.document.write(`<!DOCTYPE html><html><head><title>RFI log</title><style>body{font-family:Arial,Helvetica,sans-serif;font-size:12px;margin:24px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #ccc;padding:5px 6px;text-align:left;vertical-align:top}th{background:#1A4780;color:#fff}</style></head><body>
@@ -1382,11 +1385,11 @@ function viewRfi() {
       <table style="margin-top:10px"><tr>${lr[0].slice(0, 9).map(h => `<th>${esc(h)}</th>`).join('')}</tr>${lr.slice(1).map(r => `<tr>${r.slice(0, 9).map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</table>
       <script>setTimeout(function(){print()},300)<\/script></body></html>`); w.document.close(); };
   $('#r-imp').onclick = () => { $('#r-imp-file').value = ''; $('#r-imp-file').click(); };
-  $('#r-imp-file').onchange = async ev => { const fl = ev.target.files[0]; if (!fl) return; let list; try { list = JSON.parse(await fl.text()); if (!Array.isArray(list) || !list.length || list.some(x => x == null || x.rfi_no == null)) throw 0; } catch (e) { return toast('That file is not an RFI import file.', 'bad', 5000); } rfiImport(list); };
+  $('#r-imp-file').onchange = async ev => { const fl = ev.target.files[0]; if (!fl) return; let list; try { list = JSON.parse(await fl.text()); if (!Array.isArray(list) || !list.length || list.some(x => x == null || (x.rfi_no == null && !x.gc_ref))) throw 0; } catch (e) { return toast('That file is not an RFI import file.', 'bad', 5000); } rfiImport(list); };
   $('#r-new').onclick = () => { const m = modal(`<h2>New RFI</h2><label>Job</label><select id="rn-job"><option value="">Choose the job</option>${D.jobs.filter(j => j.active).map(j => `<option value="${j.id}" ${f.job === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select>
       <label>Title</label><input id="rn-title" maxlength="200" placeholder="e.g. Louver sizes on MD401"><div class="small muted" id="rn-no"></div><div class="err" id="rn-err"></div>
       <div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="rn-go">Create</button></div>`);
-    const no = () => { const j = $('#rn-job', m.el).value; $('#rn-no', m.el).textContent = j ? `This will be RFI ${Math.max(0, ...D.rfi.filter(r => r.job_id === j).map(r => r.rfi_no)) + 1} on this job.` : ''; }; $('#rn-job', m.el).onchange = no; no();
+    const no = () => { const j = $('#rn-job', m.el).value; $('#rn-no', m.el).textContent = j ? `This will be RFI ${Math.max(0, ...D.rfi.filter(r => r.job_id === j).map(r => r.rfi_no || 0)) + 1} on this job.` : ''; }; $('#rn-job', m.el).onchange = no; no();
     $('#rn-go', m.el).onclick = async () => { const r = await sb.rpc('rfi_new', { p_job: $('#rn-job', m.el).value || null, p_title: $('#rn-title', m.el).value });
       if (r.error) return $('#rn-err', m.el).textContent = errMsg(r.error); m.close(); await loadAll(); rfiOpenEdit(r.data); }; };
 }
@@ -1401,11 +1404,11 @@ function rfiImport(list) {
     if (on && !r.answered_on) u.answered_on = on;
     if (note && (!old || note.startsWith(old) || /no answer was typed there/.test(old))) u.note = note;
     return u; };
-  const rows = list.map(x => { const j = byCode(x.job), no = Math.round(Number(x.rfi_no)), st = RFI_STATUS[x.status] ? x.status : 'draft', cur = j && D.rfi.find(r => r.job_id === j.id && r.rfi_no === no), up = fill(x, cur);
-    return { x, j, no, st, cur, up, why: up ? '' : !j ? `job ${x.job} is not in the time clock's job list` : !(no > 0) ? 'no RFI number' : !String(x.title || '').trim() ? 'no title' : cur ? 'already here' : '' }; });
+  const rows = list.map(x => { const j = byCode(x.job), gc = x.rfi_no == null, no = gc ? null : Math.round(Number(x.rfi_no)), key = v => String(v || '').trim().toLowerCase(), st = RFI_STATUS[x.status] ? x.status : 'draft', cur = j && D.rfi.find(r => r.job_id === j.id && (gc ? r.rfi_no == null && key(r.gc_ref) === key(x.gc_ref) : r.rfi_no === no)), up = fill(x, cur);
+    return { x, j, no, st, cur, up, why: up ? '' : !j ? `job ${x.job} is not in the time clock's job list` : gc && D.dbv < 46 ? 'tap the yellow bar on the time clock first' : !gc && !(no > 0) ? 'no RFI number' : !String(x.title || '').trim() ? 'no title' : cur ? 'already here' : '' }; });
   const ok = rows.filter(r => !r.why), skip = rows.filter(r => r.why), nUp = ok.filter(r => r.up).length, nNew = ok.length - nUp;
   const m = modal(`<h2>Import RFIs</h2><p><b>${nNew}</b> to bring in${nUp ? `, <b>${nUp}</b> already here get an answer` : ''}${skip.length ? `, <b>${skip.length}</b> skipped` : ''}. Numbers are kept, so the next new one on each job carries on from the highest.</p>
-    <div class="tablewrap" style="max-height:340px;overflow:auto"><table><tr><th>Job</th><th>RFI</th><th>Title</th><th>Status</th><th></th></tr>${rows.map(r => `<tr${r.why ? ' class="muted"' : ''}><td>${esc(r.j ? r.j.code : r.x.job)}</td><td>${r.no || ''}</td><td>${esc(String(r.x.title || '').slice(0, 70))}</td><td>${RFI_STATUS[r.st][0]}</td><td class="small">${r.why ? 'Skipped: ' + esc(r.why) : r.up ? 'Adds the answer' : nUp ? 'New' : ''}</td></tr>`).join('')}</table></div>
+    <div class="tablewrap" style="max-height:340px;overflow:auto"><table><tr><th>Job</th><th>RFI</th><th>Title</th><th>Status</th><th></th></tr>${rows.map(r => `<tr${r.why ? ' class="muted"' : ''}><td>${esc(r.j ? r.j.code : r.x.job)}</td><td>${r.no || esc('GC ' + (r.x.gc_ref || ''))}</td><td>${esc(String(r.x.title || '').slice(0, 70))}</td><td>${RFI_STATUS[r.st][0]}</td><td class="small">${r.why ? 'Skipped: ' + esc(r.why) : r.up ? 'Adds the answer' : nUp ? 'New' : ''}</td></tr>`).join('')}</table></div>
     <div class="err" id="ri-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button>${ok.length ? `<button type="button" id="ri-go">${!nNew ? `Add ${nUp} answer${nUp === 1 ? '' : 's'}` : nUp ? `Import ${nNew} and add ${nUp} answer${nUp === 1 ? '' : 's'}` : `Import ${nNew}`}</button>` : ''}</div>`);
   if (!ok.length) return;
   $('#ri-go', m.el).onclick = async () => { const btn = $('#ri-go', m.el); btn.disabled = true; let done = ok.filter(r => r.done).length;
@@ -1420,14 +1423,14 @@ function rfiImport(list) {
 }
 function rfiOpenEdit(id) {
   const r = D.rfi.find(x => x.id === id); if (!r) return;
-  const prev = D.rfi.filter(x => x.job_id === r.job_id && x.id !== r.id).sort((a, b) => b.rfi_no - a.rfi_no), last = k => (prev.find(x => x[k]) || {})[k] || '', fresh = r.status === 'draft' && !r.question;
+  const prev = D.rfi.filter(x => x.job_id === r.job_id && x.id !== r.id && x.rfi_no != null).sort((a, b) => b.rfi_no - a.rfi_no), last = k => (prev.find(x => x[k]) || {})[k] || '', fresh = r.status === 'draft' && !r.question;
   A.rfi = { r: { ...r, gc_name: r.gc_name || last('gc_name'), sent_to: r.sent_to || (fresh ? last('sent_to') : ''), sent_from: r.sent_from || (fresh ? last('sent_from') : ''), cc: r.cc || (fresh ? last('cc') : '') } }; render();
 }
 function viewRfiEdit() {
   const r = A.rfi.r, locked = r.status === 'void', dis = locked ? 'disabled' : '', v = k => esc(r[k] == null ? '' : r[k]);
   const opt = (list, cur) => ['', ...list, ...(cur && !list.includes(cur) ? [cur] : [])].map(x => `<option value="${esc(x)}" ${x === (cur || '') ? 'selected' : ''}>${esc(x)}</option>`).join('');
   $('#view').innerHTML = `<div class="card">
-    <div class="row" style="align-items:center"><button type="button" class="sec sm" id="r-back">← All RFIs</button><h1 style="margin:0">Job ${esc(job(r.job_id).code || '')} · RFI ${r.rfi_no}</h1>${rfiPill(r)}<span class="grow"></span><button type="button" class="sec sm" id="r-pdf">Print / PDF</button></div>
+    <div class="row" style="align-items:center"><button type="button" class="sec sm" id="r-back">← All RFIs</button><h1 style="margin:0">Job ${esc(job(r.job_id).code || '')} · ${esc(rfiName(r))}</h1>${rfiPill(r)}<span class="grow"></span><button type="button" class="sec sm" id="r-pdf">Print / PDF</button></div>
     <div class="small muted" style="margin:4px 0 0">${esc(jobLabel(r.job_id))}</div>
     <label>Title</label><input id="r-title" maxlength="200" value="${v('title')}" ${dis}>
     <div class="grid"><div><label>Date</label><input type="date" id="r-date" value="${v('rfi_date')}" ${dis}></div>
@@ -1468,6 +1471,7 @@ function viewRfiEdit() {
     read(); err(); if (!r.title.trim()) return err('Give the RFI a title.'); if (!r.rfi_date) return err('Enter the date.');
     const status = to || r.status, t = k => String(r[k] || '').trim() || null;
     if (status !== 'draft' && status !== 'void' && !t('question')) return err('Type the question first.');
+    if (r.rfi_no == null && !t('gc_ref')) return err("This RFI came from the GC, so it needs their RFI number.");
     if (to === 'answered' && !t('answer')) return err('Type the answer first, or attach the GC\'s response and set the status to Answered.');
     const row = { title: r.title.trim().slice(0, 200), rfi_date: r.rfi_date, status, due_date: r.due_date || null, sent_date: r.sent_date || (to === 'submitted' ? today() : null), priority: t('priority'), reason: t('reason'), sent_from: t('sent_from'), gc_ref: t('gc_ref'), gc_name: t('gc_name'), sent_to: t('sent_to'), cc: t('cc'),
       ref_drawings: t('ref_drawings'), ref_specs: t('ref_specs'), location: t('location'), disciplines: t('disciplines'), question: t('question'), solution: t('solution'), cost_impact: t('cost_impact'), sched_impact: t('sched_impact'), originated_by: t('originated_by'), answer: t('answer'), answered_by: t('answered_by'),
@@ -1476,7 +1480,7 @@ function viewRfiEdit() {
   };
   if ($('#r-save')) $('#r-save').onclick = () => save(); if ($('#r-send')) $('#r-send').onclick = () => save('submitted'); if ($('#r-answered')) $('#r-answered').onclick = () => save('answered');
   if (locked) $('#r-status').onchange = async () => { try { must(await sb.from('rfis').update({ status: $('#r-status').value }).eq('id', r.id)); await loadAll(); rfiOpenEdit(r.id); } catch (e) { err(errMsg(e)); } };
-  $('#r-del').onclick = async () => { if (!await confirmBox('Delete RFI', `Delete RFI ${r.rfi_no} on job ${job(r.job_id).code} and its documents for good? If it went to the GC, mark it Void instead so the number stays in the log.`, 'Delete', true)) return;
+  $('#r-del').onclick = async () => { if (!await confirmBox('Delete RFI', `Delete ${rfiName(r)} on job ${job(r.job_id).code} and its documents for good? If it went to the GC, mark it Void instead so the number stays in the log.`, 'Delete', true)) return;
     try { const paths = D.rfif.filter(x => x.rfi_id === r.id).map(x => x.path); if (paths.length) await sb.storage.from(BUCKET).remove(paths); must(await sb.from('rfis').delete().eq('id', r.id)); A.rfi = null; await refresh(); toast('Deleted', 'ok'); } catch (e) { err(errMsg(e)); } };
   $('#r-pdf').onclick = () => { if (!locked) read(); rfiPrint(r); };
   const derr = t => { $('#rd-err').textContent = t || ''; };
@@ -1498,13 +1502,13 @@ async function rfiPrint(r) {
   const s = S(), nl = x => esc(x || '').replace(/\n/g, '<br>'), files = D.rfif.filter(x => x.rfi_id === r.id);
   const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000);
   const logo = s.printLogo ? await logoData() : '', refs = [['Drawings', r.ref_drawings], ['Specifications', r.ref_specs], ['Location', r.location], ['Disciplines', r.disciplines]].filter(x => String(x[1] || '').trim());
-  w.document.write(`<!DOCTYPE html><html><head><title>RFI ${r.rfi_no} - Job ${esc(job(r.job_id).code || '')}</title><style>
+  w.document.write(`<!DOCTYPE html><html><head><title>${esc(rfiName(r))} - Job ${esc(job(r.job_id).code || '')}</title><style>
     body{font-family:Arial,Helvetica,sans-serif;font-size:12.5px;color:#000;margin:28px}h1{font-size:22px;margin:0;color:#1A4780}table{border-collapse:collapse;width:100%}
     .top td{vertical-align:top;border:0;padding:0}.box{border:1px solid #999;padding:8px 10px;min-height:70px}.lbl{font-size:10px;text-transform:uppercase;color:#555;letter-spacing:.04em;margin-bottom:3px}
     .sec{border:1px solid #999;margin-top:12px;break-inside:avoid}.sec .hd{background:#1A4780;color:#fff;padding:5px 8px;font-size:11px;font-weight:bold;text-transform:uppercase;letter-spacing:.04em}.sec .bd{padding:8px 10px;line-height:1.45}.r{text-align:right}
     .ln{border-bottom:1px solid #999;height:24px}@media print{body{margin:10mm}}</style></head><body>
     <table class="top"><tr><td style="width:55%">${logo ? `<img src="${logo}" alt="" style="height:64px;display:block;margin-bottom:6px">` : ''}<div style="${logo ? 'font-weight:bold' : 'font-size:18px;font-weight:bold;color:#1A4780'}">${nl(s.company.split('\n')[0])}</div><div>${nl(s.company.split('\n').slice(1).join('\n'))}</div></td>
-      <td class="r"><h1>REQUEST FOR INFORMATION</h1><div style="font-size:16px;margin-top:4px"><b>RFI No. ${r.rfi_no}</b></div><div>Date: ${mdy(r.rfi_date)}</div>${r.due_date ? `<div><b>Respond by: ${mdy(r.due_date)}</b></div>` : ''}${r.gc_ref ? `<div>Contractor's RFI no.: ${esc(r.gc_ref)}</div>` : ''}${r.priority ? `<div>Priority: ${esc(r.priority)}</div>` : ''}
+      <td class="r"><h1>REQUEST FOR INFORMATION</h1><div style="font-size:16px;margin-top:4px"><b>${r.rfi_no == null ? `Contractor's RFI no. ${esc(r.gc_ref || '')}` : `RFI No. ${r.rfi_no}`}</b></div><div>Date: ${mdy(r.rfi_date)}</div>${r.due_date ? `<div><b>Respond by: ${mdy(r.due_date)}</b></div>` : ''}${r.gc_ref && r.rfi_no != null ? `<div>Contractor's RFI no.: ${esc(r.gc_ref)}</div>` : ''}${r.priority ? `<div>Priority: ${esc(r.priority)}</div>` : ''}
         ${r.status === 'void' ? '<div style="color:#b91c1c;font-weight:bold;font-size:20px">VOID</div>' : r.status === 'draft' ? '<div style="color:#b45309;font-weight:bold">DRAFT</div>' : ''}</td></tr></table>
     <table class="top" style="margin-top:14px"><tr><td style="width:49%"><div class="box"><div class="lbl">To</div><b>${esc(r.gc_name || '')}</b>${r.sent_to ? '<br>Attn: ' + esc(r.sent_to) : ''}${r.cc ? '<br>Copies to: ' + esc(r.cc) : ''}<div class="lbl" style="margin-top:6px">From</div>${esc(r.sent_from || s.company.split('\n')[0])}${r.originated_by ? '<br>Originated by: ' + esc(r.originated_by) : ''}</div></td><td style="width:2%"></td>
       <td style="width:49%"><div class="box"><div class="lbl">Project</div><b>${esc(job(r.job_id).name || '')}</b><br>Our job no. ${esc(job(r.job_id).code || '')}${r.reason ? '<br>Reason: ' + esc(r.reason) : ''}${refs.map(x => `<br>${x[0]}: ${esc(x[1])}`).join('')}</div></td></tr></table>
