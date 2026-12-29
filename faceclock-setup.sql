@@ -3399,8 +3399,23 @@ alter table public.submittals add column if not exists spec_url text;
 alter table public.submittals drop constraint if exists submittals_spec_url_check;
 alter table public.submittals add constraint submittals_spec_url_check check (spec_url is null or (spec_url ~* '^https://' and length(spec_url) <= 1500));
 
+-- ===== Version 2.89: the wording of each spec paragraph a submittal points to =====
+create table if not exists public.spec_paras (
+  id      uuid primary key default gen_random_uuid(),
+  job_id  uuid not null references public.jobs(id),
+  spec    text not null check (length(spec) <= 30),
+  para    text not null check (length(para) <= 60),
+  body    text not null check (length(body) <= 60000),
+  unique (job_id, spec, para)
+);
+alter table public.spec_paras enable row level security;
+revoke all on public.spec_paras from anon, authenticated;
+grant select, insert, update, delete on public.spec_paras to authenticated;
+drop policy if exists fc_admin_all on public.spec_paras;
+create policy fc_admin_all on public.spec_paras for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin());
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 49 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 50 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

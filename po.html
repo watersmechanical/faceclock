@@ -1475,7 +1475,7 @@ function subNew(jobId) {
 }
 const subKey = v => String(v == null ? '' : v).trim().toLowerCase();
 // Brings in a job's register. Items already here are updated from the file (status, dates, comments); notes and vendors typed here are kept.
-function subImport(list) {
+async function subImport(list) {
   const byCode = c => D.jobs.find(j => String(j.code).trim() === String(c).trim()), str = (v, n) => String(v == null ? '' : v).trim().slice(0, n) || null, dt = v => /^\d{4}-\d\d-\d\d$/.test(v || '') ? v : null;
   const seen = new Set(), at = new Map(D.sub.map(s => [s.job_id + '|' + subKey(s.spec) + '|' + subKey(s.item), s])), FIELDS = ['status', 'code', 'gc_no', 'sent_on', 'due_on', 'returned_on', 'comments', 'link'].concat(D.dbv < 49 ? [] : ['spec_url', 'gov_no']);
   const rows = list.map(x => { const j = byCode(x.job), key = j && j.id + '|' + subKey(x.spec) + '|' + subKey(x.item), cur = key && at.get(key), dup = key && seen.has(key); if (key) seen.add(key);
@@ -1483,15 +1483,20 @@ function subImport(list) {
     let up = null; if (cur) { up = {}; for (const k of FIELDS) if ((n[k] || null) !== (cur[k] || null)) up[k] = n[k]; for (const k of ['vendor', 'note']) if (!cur[k] && n[k]) up[k] = n[k]; for (const k of ['revs', 'want_files']) if (subJson(n[k]) !== subJson(cur[k] || [])) up[k] = n[k]; if (!Object.keys(up).length) up = null; }
     return { x, j, n, cur, up, why: !j ? `job ${x.job} is not in the time clock's job list` : dup ? 'listed twice in the file' : cur && !up ? 'no change' : '' }; });
   const ok = rows.filter(r => !r.why), add = ok.filter(r => !r.cur), upd = ok.filter(r => r.cur), bad = rows.filter(r => r.why && r.why !== 'no change'), same = rows.length - ok.length - bad.length, cnt = k => rows.filter(r => r.n.status === k).length;
-  const m = modal(`<h2>Import submittals</h2><p><b>${add.length}</b> new${upd.length ? `, <b>${upd.length}</b> updated` : ''}${same ? `, ${same} with no change` : ''}${bad.length ? `, <b>${bad.length}</b> skipped (${esc(bad[0].why)})` : ''}.</p>
+  // wording of the spec paragraphs, one copy per paragraph
+  const paras = new Map(); if (D.dbv >= 50) { rows.forEach(r => { if (r.j && r.n.spec && r.n.para && r.x.spec_text) paras.set(r.j.id + '|' + r.n.spec + '|' + r.n.para, { job_id: r.j.id, spec: r.n.spec, para: r.n.para, body: String(r.x.spec_text).slice(0, 60000) }); });
+    for (const j of new Set([...paras.values()].map(x => x.job_id))) { const q = await pages(() => sb.from('spec_paras').select('*').eq('job_id', j).order('id')); if (q.error) return toast(errMsg(q.error), 'bad', 6000); q.data.forEach(x => { const k = x.job_id + '|' + x.spec + '|' + x.para, n = paras.get(k); if (n && n.body === x.body) paras.delete(k); }); } }
+  const news = [...paras.values()], some = ok.length || news.length;
+  const m = modal(`<h2>Import submittals</h2><p><b>${add.length}</b> new${upd.length ? `, <b>${upd.length}</b> updated` : ''}${same ? `, ${same} with no change` : ''}${bad.length ? `, <b>${bad.length}</b> skipped (${esc(bad[0].why)})` : ''}.${news.length ? ` Plus the wording of <b>${news.length}</b> spec paragraphs.` : ''}</p>
     <div class="row" style="gap:6px;margin-bottom:10px">${Object.entries(SUB_ST).filter(([k]) => cnt(k)).map(([k, v]) => `<span class="pill" style="background:${v[1]};color:#fff">${v[0]}: ${cnt(k)}</span>`).join('')}</div>
     ${upd.length ? `<div class="tablewrap" style="max-height:300px;overflow:auto"><table><tr><th>Item</th><th>Submittal</th><th>Change</th></tr>${upd.map(r => `<tr><td style="white-space:nowrap">${esc(r.n.spec)} #${esc(r.n.item)}</td><td>${esc(r.cur.title.slice(0, 60))}</td><td class="small">${r.up.status ? esc(SUB_ST[r.cur.status][0]) + ' → <b>' + esc(SUB_ST[r.n.status][0]) + '</b>' : 'Details'}</td></tr>`).join('')}</table></div>` : ''}
-    <div class="err" id="si-err2"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button>${ok.length ? `<button type="button" id="si-go2">${add.length && upd.length ? `Import ${add.length} and update ${upd.length}` : add.length ? `Import ${add.length}` : `Update ${upd.length}`}</button>` : ''}</div>`);
-  if (!ok.length) return;
+    <div class="err" id="si-err2"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button>${some ? `<button type="button" id="si-go2">${!ok.length ? 'Add the wording' : add.length && upd.length ? `Import ${add.length} and update ${upd.length}` : add.length ? `Import ${add.length}` : `Update ${upd.length}`}</button>` : ''}</div>`);
+  if (!some) return;
   $('#si-go2', m.el).onclick = async () => { const btn = $('#si-go2', m.el); btn.disabled = true;
     try { const todo = add.filter(r => !r.done); for (let i = 0; i < todo.length; i += 50) { const part = todo.slice(i, i + 50); btn.textContent = `Importing ${i + 1} of ${todo.length}…`; must(await sb.from('submittals').insert(part.map(r => ({ job_id: r.j.id, ...r.n })))); part.forEach(r => r.done = true); }
       for (const r of upd) { if (r.done) continue; must(await sb.from('submittals').update(r.up).eq('id', r.cur.id)); r.done = true; }
-      m.close(); A.sf = { job: ok[0].j.id, show: 'ours', q: '' }; await refresh(); toast(`${add.length ? add.length + ' imported' : ''}${add.length && upd.length ? ', ' : ''}${upd.length ? upd.length + ' updated' : ''}`, 'ok', 5000);
+      for (let i = 0; i < news.length; i += 40) { btn.textContent = `Adding spec wording ${i + 1} of ${news.length}…`; must(await sb.from('spec_paras').upsert(news.slice(i, i + 40), { onConflict: 'job_id,spec,para' })); }
+      m.close(); A.sf = { job: ok.length ? ok[0].j.id : news[0].job_id, show: 'ours', q: '' }; await refresh(); toast(`${!ok.length ? 'Spec wording added' : ''}${add.length ? add.length + ' imported' : ''}${add.length && upd.length ? ', ' : ''}${upd.length ? upd.length + ' updated' : ''}`, 'ok', 5000);
     } catch (e) { $('#si-err2', m.el).textContent = errMsg(e); btn.disabled = false; btn.textContent = 'Try the rest again'; } };
 }
 // The database hands jsonb back with its keys in another order, so compare with the keys sorted.
@@ -1536,6 +1541,20 @@ async function subOpenFile(x, err) {
     if (w) w.location = u; else location.href = u;
   } catch (e) { if (w) w.close(); err(errMsg(e)); }
 }
+// The wording of the item's spec paragraph, at the bottom of its page. Read only when a submittal is opened, so the list stays quick.
+async function specPara(s) {
+  const box = () => A.sub && A.sub.s.id === s.id ? $('#s-para-card') : null, para = String(s.para || '').trim(), head = `<h2 style="margin:0" class="grow">What the spec says${para ? ` · ${esc(s.spec)} ¶ ${esc(para)}` : ''}</h2>`;
+  if (!para) { box().innerHTML = head + '<p class="muted" style="margin:6px 0 0">No spec paragraph is filled in for this item. Fill in Spec paragraph above and save, then you can paste the wording here.</p>'; return; }
+  box().innerHTML = head + '<p class="muted" style="margin:6px 0 0">Loading…</p>';
+  const q = await sb.from('spec_paras').select('*').eq('job_id', s.job_id).eq('spec', s.spec).eq('para', para), el = box(); if (!el) return;
+  if (q.error) { el.innerHTML = head + `<p class="err">${esc(errMsg(q.error))}</p>`; return; }
+  const cur = q.data[0], text = cur ? cur.body : '';
+  const show = () => { el.innerHTML = `<div class="row" style="align-items:center">${head}<button type="button" class="sec sm" id="sp-edit">${text ? 'Edit' : 'Paste it in'}</button></div>${text ? `<div id="sp-text" style="margin-top:10px;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.5 Consolas,Menlo,monospace;background:#fff;border:1px solid var(--line);border-radius:8px;padding:12px;max-height:70vh;overflow:auto">${esc(text)}</div>` : '<p class="muted" style="margin:6px 0 0">The wording of this paragraph has not been brought in.</p>'}`;
+    $('#sp-edit').onclick = () => { el.innerHTML = `${head}<textarea id="sp-body" rows="14" maxlength="60000" style="margin-top:10px;font:13px/1.5 Consolas,Menlo,monospace">${esc(text)}</textarea><div class="small muted">Used for every item that points to ${esc(s.spec)} ¶ ${esc(para)}.</div><div class="err" id="sp-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" id="sp-no">Cancel</button><button type="button" id="sp-save">Save the wording</button></div>`;
+      $('#sp-no').onclick = show; $('#sp-save').onclick = async () => { const b = $('#sp-body').value.trim(); if (!b) { $('#sp-err').textContent = 'Paste the wording first.'; return; }
+        const w = await sb.from('spec_paras').upsert({ job_id: s.job_id, spec: s.spec, para, body: b }, { onConflict: 'job_id,spec,para' }); if (w.error) { $('#sp-err').textContent = errMsg(w.error); return; } toast('Saved', 'ok'); specPara(s); }; }; };
+  show();
+}
 function viewSubEdit() {
   const s = A.sub.s, v = k => esc(s[k] == null ? '' : s[k]), st = SUB_ST[s.status], files = subFiles(s.id), revs = (Array.isArray(s.revs) ? s.revs : []).filter(x => x && x.no), link = subLink(s.link);
   $('#view').innerHTML = `<div class="card" style="border-top:8px solid ${st[1]};background:linear-gradient(${st[2]},#fff 120px)">
@@ -1556,7 +1575,8 @@ function viewSubEdit() {
       ${subLinks(s).length ? `<table>${subLinks(s).map((u, i) => `<tr><td><a href="${esc(u)}" target="_blank" rel="noopener"><b>${esc(subLinkName(u))}</b></a></td><td class="small muted">On the shared drive</td><td class="num"><button type="button" class="ghost sm" data-slrm="${i}">Remove link</button></td></tr>`).join('')}</table>` : ''}
       ${files.length ? `<table>${files.map(x => { const n = D.subf.filter(y => y.path === x.path).length; return `<tr><td><a href="#" data-sopen="${x.id}"><b>${esc(x.name)}</b></a>${n > 1 ? `<div class="small muted">Covers ${n} submittals</div>` : ''}</td><td class="small muted">${fileSize(x.size)}</td><td class="small muted">${esc(String(x.uploaded_by || '').split('@')[0])} ${mdy(x.uploaded_at)}</td><td class="num"><button type="button" class="ghost sm" data-srm="${x.id}">Remove</button></td></tr>`; }).join('')}</table>` : subLinks(s).length ? '' : '<p class="muted">Nothing attached yet.</p>'}
       <div class="err" id="sd-err"></div></div>
-    ${revs.length ? `<div class="card"><h2>Every time it was sent</h2><div class="tablewrap"><table><tr><th>GC's no</th><th>To the Corps</th><th>Returned</th><th>Result</th></tr>${revs.map(x => `<tr><td style="white-space:nowrap">${subLink(x.link) ? `<a href="${esc(subLink(x.link))}" target="_blank" rel="noopener">${esc(x.no)}</a>` : esc(x.no)}</td><td>${mdy(x.sent) || '<span class="small muted">Not sent on</span>'}</td><td>${mdy(x.returned)}</td><td>${esc(x.result || '')}${x.comments && x.comments !== s.comments ? `<div class="small muted" style="white-space:pre-wrap">${esc(x.comments)}</div>` : ''}</td></tr>`).join('')}</table></div></div>` : ''}`;
+    ${revs.length ? `<div class="card"><h2>Every time it was sent</h2><div class="tablewrap"><table><tr><th>GC's no</th><th>To the Corps</th><th>Returned</th><th>Result</th></tr>${revs.map(x => `<tr><td style="white-space:nowrap">${subLink(x.link) ? `<a href="${esc(subLink(x.link))}" target="_blank" rel="noopener">${esc(x.no)}</a>` : esc(x.no)}</td><td>${mdy(x.sent) || '<span class="small muted">Not sent on</span>'}</td><td>${mdy(x.returned)}</td><td>${esc(x.result || '')}${x.comments && x.comments !== s.comments ? `<div class="small muted" style="white-space:pre-wrap">${esc(x.comments)}</div>` : ''}</td></tr>`).join('')}</table></div></div>` : ''}${D.dbv >= 50 ? '<div class="card" id="s-para-card"></div>' : ''}`;
+  if (D.dbv >= 50) specPara(s);
   const err = t => { $('#s-err').textContent = t || ''; }, derr = t => { $('#sd-err').textContent = t || ''; };
   const read = () => Object.assign(s, { title: $('#s-title').value.trim(), status: $('#s-status').value, code: $('#s-code').value || null, gc_no: $('#s-gcno').value.trim() || null, vendor: $('#s-ven').value.trim() || null, sent_on: $('#s-sent').value || null, due_on: $('#s-due').value || null, returned_on: $('#s-ret').value || null, needed_on: $('#s-need').value || null, kind: $('#s-kind').value.trim() || null, para: $('#s-para').value.trim() || null, review: $('#s-rev').value.trim() || null, comments: $('#s-com').value.trim() || null, note: $('#s-note').value.trim() || null }, $('#s-govno') ? { gov_no: $('#s-govno').value.trim() || null } : {});
   $('#s-back').onclick = () => { const y = A.sub.y || 0; A.sub = null; render(); window.scrollTo(0, y); };
