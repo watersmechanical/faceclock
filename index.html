@@ -3269,7 +3269,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.81';
+const APP_VERSION = '2.82';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5785,9 +5785,9 @@ async function lockWeek(ws, ended, exported) {
   toast(`${label} locked`, 'ok'); tabTime();
 }
 // What still needs fixing before payroll. Opens from the Foundation button.
-async function payrollItems(ts) {
+async function payrollItems(ts, sel) {
   const st = settings(), names = f => ts.filter(f).map(t => ({ id: t.emp.id, name: t.emp.name })), out = [];
-  const add = (who, bad, good, text) => out.push({ who, title: who.length ? bad : good, text });
+  const add = (who, bad, good, text) => { if (sel) who = who.filter(w => sel.has(w.id)); if (who.length || good) out.push({ who, title: who.length ? bad : good, text }); };
   const mine = t => t.shifts.filter(s => ymd(s.in) >= A.from && ymd(s.in) <= A.to && !(s.punches || []).some(p => String(p.note || '').startsWith(FL_NOTE)));
   const ap = new Map(ts.map(t => [t.emp.id, mine(t).length ? apprCell(t) : '']));
   add(names(t => t.issues), 'Missing or odd punches', 'No missing punches', 'Tap a name to fix them.');
@@ -5858,22 +5858,60 @@ function perDiemForm(x) {
   };
   if ($('#pf-del', m.el)) $('#pf-del', m.el).onclick = async () => { if (!(await confirmBox('Stop per diem', 'Take this person off per diem pay? Their hours are not touched.', 'Stop per diem', true))) return; const r = await db().from('per_diem').delete().eq('employee_id', x.employee_id); if (r.error) return err(errMsg(r.error)); m.close(); perDiemCard(); };
 }
+// People whose hours were sent ahead of everyone else (a final check, say) are remembered, so the regular file does not pay them twice.
+const fdnSent = () => (settings().fdnSent || []).filter(x => x.f <= A.to && x.t >= A.from);
+async function freshSettings() { const r = await db().from('settings').select('data').eq('id', 1).maybeSingle(); if (r.error) throw r.error; return (r.data && r.data.data) || {}; }
+async function rememberSent(people) {
+  const data = await freshSettings(), old = ymd(addDays(new Date(), -120)), ids = new Set(people.map(p => p.id));
+  const list = (data.fdnSent || []).filter(x => x.t >= old && !(ids.has(x.e) && x.f === A.from && x.t === A.to)).concat(people.map(p => ({ e: p.id, f: A.from, t: A.to, m: p.min, at: new Date().toISOString() })));
+  const u = await db().from('settings').update({ data: { ...data, fdnSent: list } }).eq('id', 1); if (u.error) throw u.error;
+  S.data.settings.fdnSent = list;
+}
 async function payrollCheck(ts) {
-  let pd = [], pdErr = ''; try { pd = ((await perDiemPay()) || []).filter(p => p.list.length || p.noJob.length); } catch (e) { pdErr = errMsg(e); }
-  const items = await payrollItems(ts), bad = items.filter(x => x.who.length), good = items.filter(x => !x.who.length);
+  try { S.data.settings.fdnSent = (await freshSettings()).fdnSent || []; } catch (e) { throw new Error('Could not check what was already sent: ' + errMsg(e)); }
+  let pdAll = [], pdErr = ''; try { pdAll = ((await perDiemPay()) || []).filter(p => p.list.length || p.noJob.length); } catch (e) { pdErr = errMsg(e); }
+  const lines = await fdnLines(ts), sent = fdnSent(), by = new Map();
+  for (const L of lines) { const p = by.get(L.id) || { id: L.id, name: L.name, min: 0, emp: empById(L.id) || {} }; p.min += L.min; by.set(L.id, p); }
+  const people = [...by.values()].sort((a, b) => a.name.localeCompare(b.name)); for (const p of people) p.sent = sent.filter(x => x.e === p.id);
+  const inact = people.filter(p => !p.emp.active), was = people.filter(p => p.sent.length), sentTxt = p => p.sent.map(x => `${(x.m / 60).toFixed(2)} hours sent ${fmtDate(new Date(x.at))}`).join(', ');
   const st = settings(), ws = weekStartOf(parseYmd(A.from), st.weekStart), week = ymd(ws) === A.from && ymd(addDays(ws, 6)) === A.to, ended = addDays(parseYmd(A.to), 1) <= startOfDay(new Date());
   const heads = []; if (A.site) heads.push(`Only ${siteName(A.site)} is showing, so the file will leave out everyone's other hours. Set the site to all sites first.`); if (!ended) heads.push('These dates are not over yet.');
+  let mode = 'all'; const picked = new Set();
+  const selected = () => mode === 'all' ? people.filter(p => !p.sent.length) : mode === 'inactive' ? inact.filter(p => !p.sent.length) : people.filter(p => picked.has(p.id));
   const m = openModal(`${modalHead('Ready for payroll?')}<p class="muted" style="margin-top:0">${esc(fmtDate(parseYmd(A.from)))} to ${esc(fmtDate(parseYmd(A.to)))}</p>
-    ${heads.map(t => `<p class="pill warn" style="display:block;white-space:normal">${esc(t)}</p>`).join('')}
-    ${pdErr ? `<p class="pill bad" style="display:block;white-space:normal">Could not work out per diem: ${esc(pdErr)}</p>` : ''}${pd.map(p => `<div style="border-left:4px solid var(--brand,#1d4ed8);padding:6px 12px;margin:10px 0"><b>Per diem for ${esc(p.emp.name)}: ${usd(p.total)}</b><div class="small muted">Not in this file. Enter it in Foundation, earn code ${esc(p.rule.earn_code)}.</div><table>${perDiemLines(p)}</table>${perDiemNote(p)}</div>`).join('')}
-    ${bad.length ? bad.map(x => `<div style="border-left:4px solid var(--warn);padding:6px 12px;margin:10px 0"><b>${esc(x.title)}</b>${x.who[0].name ? ` (${x.who.length})` : ''}${x.text ? `<div class="small muted">${esc(x.text)}</div>` : ''}<div>${x.who.filter(w => w.name).map(w => `<button type="button" class="ghost sm" data-pc="${w.id}">${esc(w.name)}</button>`).join(' ')}</div></div>`).join('') : '<p class="pill ok" style="display:block">Everything looks good.</p>'}
-    ${good.length ? `<p class="small muted">${good.map(x => '✓ ' + esc(x.title)).join('<br>')}</p>` : ''}
-    <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>${bad.length ? 'Go back and fix' : 'Cancel'}</button><button type="button" id="pc-go">${bad.length ? 'Make the file anyway' : 'Make the Foundation file'}</button></div>`);
-  $$('[data-pc]', m.el).forEach(b => b.onclick = () => { m.close(); if (!ts.some(t => t.emp.id === b.dataset.pc)) return renderAdmin('leave'); openEmpSheet(b.dataset.pc); });
-  $('#pc-go', m.el).onclick = async () => {
-    $('#pc-go', m.el).disabled = true; const ok = await exportFoundation(ts); m.close();
-    if (ok && week && ended && !A.site && A.locks && !A.locks.length) lockWeek(ws, true, true);
+    <label for="pc-who">Who goes in the file</label><select id="pc-who"><option value="all">Everyone</option><option value="inactive" ${inact.length ? '' : 'disabled'}>Only inactive employees (${inact.length})</option><option value="pick">Pick people…</option></select>
+    <div id="pc-list"></div><div id="pc-body" class="muted" style="margin-top:10px">Checking…</div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close id="pc-no">Cancel</button><button type="button" id="pc-go" disabled>Make the Foundation file</button></div>`, { sticky: true });
+  const $m = q => $(q, m.el); let run = 0;
+  const check = async () => {
+    const me = ++run, sel = selected(), ids = new Set(sel.map(p => p.id)), all = mode === 'all', items = await payrollItems(ts, all ? (was.length ? { has: id => !was.some(p => p.id === id) } : null) : ids); if (me !== run || !$m('#pc-body')) return;
+    const bad = items.filter(x => x.who.length), good = items.filter(x => !x.who.length), pd = pdAll.filter(p => all || ids.has(p.emp.id));
+    const more = was.filter(p => !ids.has(p.id)).map(p => { const inside = p.sent.every(x => x.f >= A.from && x.t <= A.to), d = inside ? p.min - p.sent.reduce((a, x) => a + x.m, 0) : 0; return `<li>${esc(p.name)}: ${esc(sentTxt(p))}${Math.abs(d) >= 1 ? `. <b>These dates now show ${(p.min / 60).toFixed(2)}, so ${(Math.abs(d) / 60).toFixed(2)} ${d > 0 ? 'more is not in any file' : 'less than was sent'}.</b>` : ''}</li>`; });
+    $m('#pc-body').classList.remove('muted');
+    $m('#pc-body').innerHTML = `${all ? '' : `<p style="margin:0 0 8px"><b>${sel.length} ${sel.length === 1 ? 'person' : 'people'}, ${(sel.reduce((a, p) => a + p.min, 0) / 60).toFixed(2)} hours</b>${mode === 'inactive' && sel.length ? ': ' + esc(sel.map(p => p.name).join(', ')) : ''}</p>${sel.length ? '<p class="small muted" style="margin:0 0 8px">When you make the regular file for these dates, they are left out so nobody is paid twice.</p>' : ''}`}
+      ${more.length && mode !== 'pick' ? `<div style="border-left:4px solid var(--brand,#1d4ed8);padding:6px 12px;margin:10px 0"><b>Left out, already sent</b><ul style="margin:4px 0;padding-left:18px">${more.join('')}</ul><div class="small muted">To send someone again, choose "Pick people".</div></div>` : ''}
+      ${heads.map(t => `<p class="pill warn" style="display:block;white-space:normal">${esc(t)}</p>`).join('')}
+      ${pdErr ? `<p class="pill bad" style="display:block;white-space:normal">Could not work out per diem: ${esc(pdErr)}</p>` : ''}${pd.map(p => `<div style="border-left:4px solid var(--brand,#1d4ed8);padding:6px 12px;margin:10px 0"><b>Per diem for ${esc(p.emp.name)}: ${usd(p.total)}</b><div class="small muted">Not in this file. Enter it in Foundation, earn code ${esc(p.rule.earn_code)}.</div><table>${perDiemLines(p)}</table>${perDiemNote(p)}</div>`).join('')}
+      ${!all && !sel.length ? '' : bad.length ? bad.map(x => `<div style="border-left:4px solid var(--warn);padding:6px 12px;margin:10px 0"><b>${esc(x.title)}</b>${x.who[0].name ? ` (${x.who.length})` : ''}${x.text ? `<div class="small muted">${esc(x.text)}</div>` : ''}<div>${x.who.filter(w => w.name).map(w => `<button type="button" class="ghost sm" data-pc="${w.id}">${esc(w.name)}</button>`).join(' ')}</div></div>`).join('') : '<p class="pill ok" style="display:block">Everything looks good.</p>'}
+      ${good.length && (all || sel.length) ? `<p class="small muted">${good.map(x => '✓ ' + esc(x.title)).join('<br>')}</p>` : ''}`;
+    $m('#pc-no').textContent = bad.length ? 'Go back and fix' : 'Cancel'; $m('#pc-go').textContent = bad.length ? 'Make the file anyway' : 'Make the Foundation file'; $m('#pc-go').disabled = !all && !sel.length;
+    $$('[data-pc]', m.el).forEach(b => b.onclick = () => { m.close(); if (!ts.some(t => t.emp.id === b.dataset.pc)) return renderAdmin('leave'); openEmpSheet(b.dataset.pc); });
   };
+  const oops = e => { if ($m('#pc-body')) $m('#pc-body').innerHTML = `<p class="err">${esc(errMsg(e))}</p>`; };
+  $m('#pc-who').onchange = () => {
+    mode = $m('#pc-who').value; $m('#pc-go').disabled = true;
+    $m('#pc-list').innerHTML = mode !== 'pick' ? '' : `<div style="max-height:34vh;overflow:auto;border:1px solid var(--line,#ddd);border-radius:8px;padding:4px 10px;margin-top:8px">${people.map(p => `<label class="chk" style="margin:4px 0"><input type="checkbox" data-pp1="${p.id}" ${picked.has(p.id) ? 'checked' : ''}> <span>${esc(p.name)} <span class="muted small">${(p.min / 60).toFixed(2)} hours</span>${p.emp.active ? '' : ' <span class="pill">inactive</span>'}${p.sent.length ? ` <span class="pill warn">${esc(sentTxt(p))}</span>` : ''}</span></label>`).join('') || '<p class="muted">Nobody has hours in these dates.</p>'}</div>`;
+    $$('[data-pp1]', m.el).forEach(b => b.onchange = () => { b.checked ? picked.add(b.dataset.pp1) : picked.delete(b.dataset.pp1); $m('#pc-go').disabled = true; check().catch(oops); }); check().catch(oops);
+  };
+  $m('#pc-go').onclick = async () => {
+    const sel = selected(), ids = new Set(sel.map(p => p.id)), part = mode !== 'all', again = sel.filter(p => p.sent.length);
+    if (again.length && !await confirmBox('Send again?', `${again.map(p => p.name).join(', ')} already went in a file for these dates. Importing both files in Foundation pays them twice.`, 'Send again', true)) return;
+    $m('#pc-go').disabled = true;
+    if (part) try { await rememberSent(sel); } catch (e) { $m('#pc-go').disabled = false; return toast('The file was not made, because this could not be saved: ' + errMsg(e), 'bad', 8000); }
+    const ok = exportFoundation(lines.filter(L => ids.has(L.id)), mode === 'inactive' ? 'inactive' : mode === 'pick' ? 'picked' : ''); m.close();
+    if (ok && !part && week && ended && !A.site && A.locks && !A.locks.length) lockWeek(ws, true, true);
+  };
+  await check();
 }
 function renderOtWarn(ts) {
   const el = $('#t-ot'); if (!el) return;
@@ -5921,38 +5959,38 @@ async function fdnSickLines(ts, st) {
   }
   return out;
 }
-async function exportFoundation(ts) {
-  const st = settings();
-  const ws = weekStartOf(parseYmd(A.from), st.weekStart);
-  const lines = new Map(); const noCode = new Set();
+// Every line that would go in the Foundation file, with whose it is
+async function fdnLines(ts) {
+  const st = settings(), lines = new Map();
   const md = d => { const x = new Date(d); return `${String(x.getMonth() + 1).padStart(2, '0')}/${String(x.getDate()).padStart(2, '0')}/${x.getFullYear()}`; };
   for (const t of ts) {
     for (const s of t.shifts) {
       if (ymd(s.in) < A.from || ymd(s.in) > A.to || !s.workMin) continue;
       if ((s.punches || []).some(p => String(p.note || '').startsWith(FL_NOTE))) continue;   // already paid through Field Log
-      if (!t.emp.emp_code) noCode.add(t.emp.name);
       const reg = s.regMin || 0, ot = s.otMin || 0;
       const j = S.data.jobs.find(x => x.id === s.job);
       for (const [earn, min] of [[st.fdnReg, reg], [st.fdnOt, ot]]) {
         if (min <= 0) continue;
         const cc = s.cc || st.fdnCC || '';
         const key = [ymd(s.in), t.emp.id, s.job || '', cc, earn].join('|');
-        const L = lines.get(key) || { date: md(s.in), emp: t.emp.emp_code || '', job: j ? j.code : '', cc, earn, min: 0, name: t.emp.name };
+        const L = lines.get(key) || { date: md(s.in), emp: t.emp.emp_code || '', job: j ? j.code : '', cc, earn, min: 0, name: t.emp.name, id: t.emp.id };
         L.min += min; lines.set(key, L);
       }
     }
   }
-  const noJob = new Set(); let sick = [];
-  try { sick = await fdnSickLines(ts, st); } catch (e) { return toast('Could not read the time off: ' + errMsg(e), 'bad', 8000); }
+  let sick; try { sick = await fdnSickLines(ts, st); } catch (e) { throw new Error('Could not read the time off: ' + errMsg(e)); }
   for (const x of sick) {
-    if (!x.emp.emp_code) noCode.add(x.emp.name); if (!x.job) noJob.add(x.emp.name);
-    const key = [x.day, x.emp.id, x.job, x.cc, x.earn].join('|'), L = lines.get(key) || { date: md(parseYmd(x.day)), emp: x.emp.emp_code || '', job: x.job, cc: x.cc, earn: x.earn, min: 0, name: x.emp.name };
+    const key = [x.day, x.emp.id, x.job, x.cc, x.earn].join('|'), L = lines.get(key) || { date: md(parseYmd(x.day)), emp: x.emp.emp_code || '', job: x.job, cc: x.cc, earn: x.earn, min: 0, name: x.emp.name, id: x.emp.id, off: true };
     L.min += x.min; lines.set(key, L);
   }
-  if (!lines.size) return toast('No hours to export for these dates', 'bad');
+  return [...lines.values()];
+}
+function exportFoundation(lines, tag) {
+  if (!lines.length) return toast('No hours to export for these dates', 'bad');
+  const noCode = new Set(lines.filter(L => !L.emp).map(L => L.name)), noJob = new Set(lines.filter(L => L.off && !L.job).map(L => L.name));
   const rows = [['Date', 'Employee No', 'Job No', 'Cost Code', 'Earn Code', 'Hours', 'Employee Name']];
-  for (const L of [...lines.values()].sort((a, b) => a.name.localeCompare(b.name) || a.date.localeCompare(b.date))) rows.push([L.date, L.emp, L.job, L.cc, L.earn, (L.min / 60).toFixed(2), L.name]);
-  download(`foundation-timecards-${A.from}-to-${A.to}.csv`, csv(rows));
+  for (const L of lines.slice().sort((a, b) => a.name.localeCompare(b.name) || a.date.localeCompare(b.date))) rows.push([L.date, L.emp, L.job, L.cc, L.earn, (L.min / 60).toFixed(2), L.name]);
+  download(`foundation-timecards-${tag ? tag + '-' : ''}${A.from}-to-${A.to}.csv`, csv(rows));
   const warn = [];
   if (noCode.size) warn.push(`No Employee # for: ${[...noCode].join(', ')}. Add it under Employee list → Edit so Foundation can match them.`);
   if (noJob.size) warn.push(`Time off for ${[...noJob].join(', ')} has no job number, because they have never clocked in on a job. Type the job on those lines before importing.`);
@@ -6409,7 +6447,7 @@ async function tabAttendance() {
     const a = { start: $('#ah-s').value || '07:00', end: $('#ah-e').value || '15:30', grace: Math.max(0, Math.min(60, Number($('#ah-g').value) || 0)), countFrom: $('#ah-cf').value || '2026-12-29', countDays: Math.max(7, Math.min(366, Number($('#ah-cd').value) || 90)), sites: {} };
     for (const x of sites) { const s = $(`[data-ahs="${x.id}"]`).value, e = $(`[data-ahe="${x.id}"]`).value; if (s || e) a.sites[x.id] = { start: s || a.start, end: e || a.end }; }
     if (hm(a.end) <= hm(a.start) || Object.values(a.sites).some(v => hm(v.end) <= hm(v.start))) return $('#ah-err').textContent = 'End time has to be after start time.';
-    const { error } = await db().from('settings').update({ data: { ...(S.data.settings || {}), att: a } }).eq('id', 1);
+    const { error } = await db().from('settings').update({ data: { ...(await freshSettings()), att: a } }).eq('id', 1);
     if (error) return $('#ah-err').textContent = errMsg(error);
     await refreshData(); toast('Site hours saved', 'ok'); tabAttendance();
   };
@@ -7502,7 +7540,7 @@ function tabSettings() {
     const n = (id, min) => { const v = Number($(id).value); return isFinite(v) && v >= min ? v : null; };
     const data = { company: $('#s-company').value.trim(), otWeekly: n('#s-ot', 0), weekStart: Number($('#s-ws').value), matchThreshold: Number($('#s-thr').value), cooldownSec: n('#s-cd', 0), missedOutHours: n('#s-mo', 4), blinkCheck: $('#s-blink').checked, requireApproval: $('#s-reqappr').checked, consentText: $('#s-consent').value.trim(), requireLocation: $('#s-reqloc').checked, requireFace: $('#s-reqface').checked, newHireCode: $('#s-nhc').value.trim(), autoLunch: $('#s-lunch').checked, autoLunchMinutes: n('#s-lunchm', 0), autoLunchAfterHours: n('#s-lunchh', 0), savePhotos: $('#s-photo').checked, photoDays: n('#s-pd', 1), gps: $('#s-gps').checked, otWarn: n('#s-otw', 0), fdnReg: $('#s-fr').value.trim() || 'REG', fdnOt: $('#s-fo').value.trim() || 'OT', fdnSick: $('#s-fs').value.trim(), fdnVac: $('#s-fv').value.trim(), fdnHol: $('#s-fh').value.trim(), fdnSmw: $('#s-fw').value.trim(), fdnCC: $('#s-fcc').value.trim() };
     if (Object.values(data).some(v => v === null)) return $('#s-err').textContent = 'Check the numbers: one of them is not valid.';
-    if (S.data.settings && S.data.settings.att) data.att = S.data.settings.att;   // site hours are set on the Attendance tab
+    try { const now = await freshSettings(); for (const k of ['att', 'fdnSent']) if (now[k]) data[k] = now[k]; } catch (e) { return $('#s-err').textContent = errMsg(e); }   // these are set on other screens
     const { error } = await db().from('settings').update({ data }).eq('id', 1);
     if (error) return $('#s-err').textContent = errMsg(error);
     await refreshData(); A.from = null; toast('Settings saved', 'ok'); renderAdmin('settings');
