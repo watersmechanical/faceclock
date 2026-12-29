@@ -1594,7 +1594,7 @@ begin
   if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
   return (select jsonb_build_object(
       'email', a.email, 'morning', a.morning, 'backup', a.backup, 'from_addr', a.from_addr,
-      'overtime', a.overtime, 'ot_near', a.ot_near, 'ot_over', a.ot_over, 'problems', a.problems, 'leave', a.leave_mail, 'writeup', a.writeup_mail,
+      'overtime', a.overtime, 'ot_near', a.ot_near, 'ot_over', a.ot_over, 'problems', a.problems, 'leave', a.leave_mail, 'writeup', a.writeup_mail, 'forms', to_jsonb(a) -> 'forms_mail',
       'has_key', exists (select 1 from vault.decrypted_secrets where name = 'resend_api_key' and decrypted_secret not like 'PASTE_%'),
       'cron', exists (select 1 from pg_extension where extname = 'pg_cron'))
     from public.fc_alerts a where a.id = 1);
@@ -1606,6 +1606,7 @@ begin
   if p_name = 'problems' then update public.fc_alerts set problems = coalesce(p_on, true) where id = 1;
   elsif p_name = 'leave' then update public.fc_alerts set leave_mail = coalesce(p_on, true) where id = 1;
   elsif p_name = 'writeup' then update public.fc_alerts set writeup_mail = coalesce(p_on, true) where id = 1;
+  elsif p_name = 'forms' then update public.fc_alerts set forms_mail = coalesce(p_on, true) where id = 1;
   else raise exception 'Unknown setting.'; end if;
 end $$;
 revoke all on function public.set_alert_flag(text, boolean) from public, anon;
@@ -1661,6 +1662,7 @@ begin
   if p_which = 'problems' then return public.fc_issue_alert(true); end if;
   if p_which = 'leave' then return public.fc_leave_alert(true); end if;
   if p_which = 'writeup' then return public.fc_writeup_alert(true); end if;
+  if p_which = 'forms' then return public.fc_forms_alert(true); end if;
   return public.fc_morning_alert(true);
 end $$;
 
@@ -3197,6 +3199,78 @@ begin
 end $$;
 revoke all on function public.po_import(jsonb) from public, anon;
 grant execute on function public.po_import(jsonb) to authenticated;
+
+-- ===== Version 2.83: email when someone signs up as a new hire or sends in a form =====
+alter table public.fc_alerts add column if not exists forms_mail boolean not null default true;
+-- New hires the office was already told about
+do $$ begin
+  if to_regclass('public.fc_signup_mailed') is null then
+    create table public.fc_signup_mailed (employee_id uuid primary key references public.employees(id) on delete cascade, at timestamptz not null default now());
+    insert into public.fc_signup_mailed (employee_id) select id from public.employees where pending;
+  end if;
+end $$;
+alter table public.fc_signup_mailed enable row level security;
+revoke all on public.fc_signup_mailed from anon, authenticated;
+-- The forms table comes from its own script, so it may not be here. Forms already in it are not emailed.
+do $$ begin
+  if to_regclass('public.employee_forms') is not null then
+    if not exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'employee_forms' and column_name = 'emailed_at') then
+      alter table public.employee_forms add column emailed_at timestamptz;
+      update public.employee_forms set emailed_at = now() where emailed_at is null;
+    end if;
+    drop trigger if exists fc_form_submitted_email on public.employee_forms;   -- the older one-email-per-form script
+  end if;
+end $$;
+-- One email per person, sent once they have stopped sending forms for 10 minutes (or after an hour). It never has SSNs, bank numbers or what is on the form.
+create or replace function public.fc_forms_alert(p_force boolean default false) returns text
+language plpgsql security definer set search_path = public, extensions as $$
+declare
+  tz constant text := 'America/New_York';
+  v_on boolean; r record; v_list text; v_kinds text[]; v_all text[]; v_miss text; v_bank boolean; n int := 0;
+  v_names constant jsonb := '{"w4":"W-4 (federal tax)","g4":"G-4 (Georgia tax)","i9":"I-9","direct_deposit":"Direct deposit","info_change":"Address or info change","documents":"ID and document photos","handbook":"Employee handbook"}';
+begin
+  if p_force then
+    return case when public.fc_send('Time clock: test of the forms email', '<div style="font-family:Arial,sans-serif;font-size:14px"><p>This is a test. When someone signs up as a new hire or sends in a form, you get an email like this with their name and which forms. It never has SSNs, bank numbers or what is on the form.</p><p><a href="https://clock.watersmechanical.net/forms-admin.html">Open employee forms</a></p></div>') then 'sent' else 'email not set up' end;
+  end if;
+  select forms_mail into v_on from public.fc_alerts where id = 1;
+  if not coalesce(v_on, false) then return 'off'; end if;
+  if to_regclass('public.employee_forms') is null then return 'forms not set up'; end if;
+  for r in
+    select e.id, e.name, e.pending, (e.pending and m.employee_id is null) as signup, f.ids
+    from public.employees e
+    left join public.fc_signup_mailed m on m.employee_id = e.id
+    left join lateral (select array_agg(x.id) as ids, min(x.signed_at) as first_at, max(x.signed_at) as last_at from public.employee_forms x where x.employee_id = e.id and x.emailed_at is null) f on true
+    where ((e.pending and m.employee_id is null) or f.ids is not null)
+      and (greatest(case when e.pending and m.employee_id is null then e.created_at end, f.last_at) < now() - interval '10 minutes'
+        or least(case when e.pending and m.employee_id is null then e.created_at end, f.first_at) < now() - interval '60 minutes')
+    order by e.name limit 20
+  loop
+    select string_agg('<li>' || fc_html(coalesce(v_names ->> x.kind, x.kind)) || ', ' || to_char(x.signed_at at time zone tz, 'Mon FMDD FMHH12:MI AM') || '</li>', '' order by x.signed_at), array_agg(distinct x.kind)
+      into v_list, v_kinds from public.employee_forms x where x.id = any(r.ids);
+    v_bank := coalesce('direct_deposit' = any(v_kinds), false); v_miss := null;
+    if r.pending then
+      select coalesce(array_agg(distinct x.kind), '{}') into v_all from public.employee_forms x where x.employee_id = r.id;
+      select string_agg(v_names ->> k, ', ') into v_miss from unnest(array['w4', 'g4', 'i9', 'direct_deposit', 'documents', 'handbook']) k where k <> all(v_all);
+    end if;
+    if not public.fc_send(
+        case when r.signup then 'New hire: ' || r.name || case when v_list is not null then ' signed up and sent forms' else ' signed up' end else 'Forms: ' || r.name || ' sent ' || case when cardinality(r.ids) = 1 then coalesce(v_names ->> v_kinds[1], v_kinds[1]) else cardinality(r.ids) || ' forms' end end,
+        '<div style="font-family:Arial,sans-serif;font-size:14px"><h3 style="margin:0 0 6px">' || fc_html(r.name) || case when r.signup then ' signed up as a new hire' else ' sent in ' || case when cardinality(r.ids) = 1 then 'a form' else 'forms' end end || '</h3>' ||
+        case when v_list is not null then '<ul>' || v_list || '</ul>' else '' end ||
+        case when v_bank then '<p><b>Direct deposit:</b> before you change their bank account, call them at the number you already have to make sure it was them.</p>' else '' end ||
+        case when v_miss is not null then '<p><b>Not sent yet:</b> ' || fc_html(v_miss) || '</p>' else '' end ||
+        case when r.pending then '<p>They can''t clock in until you approve them under Employee list.</p>' else '' end ||
+        '<p><a href="https://clock.watersmechanical.net/forms-admin.html">Open employee forms</a> · <a href="https://clock.watersmechanical.net/">Open the time clock</a></p></div>') then return 'email not set up'; end if;
+    update public.employee_forms set emailed_at = now() where id = any(r.ids);
+    if r.signup then insert into public.fc_signup_mailed (employee_id) values (r.id) on conflict do nothing; end if;
+    n := n + 1;
+  end loop;
+  return case when n = 0 then 'nothing new' else 'sent' end;
+end $$;
+revoke all on function public.fc_forms_alert(boolean) from public, anon, authenticated;
+do $$ begin
+  perform cron.schedule('fc-forms-alert', '*/5 * * * *', 'select public.fc_forms_alert(false)');
+exception when others then raise notice 'Could not schedule the forms email: %', sqlerrm;
+end $$;
 
 -- Lets the app check this script has been run (bump when the script changes)
 create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 45 $$;
