@@ -1393,19 +1393,28 @@ function viewRfi() {
 // Brings in RFIs that already exist somewhere else (Project HQ), keeping their numbers so new ones carry on from the last.
 function rfiImport(list) {
   const byCode = c => D.jobs.find(j => String(j.code).trim().toLowerCase() === String(c == null ? '' : c).trim().toLowerCase());
-  const rows = list.map(x => { const j = byCode(x.job), no = Math.round(Number(x.rfi_no)), st = RFI_STATUS[x.status] ? x.status : 'draft';
-    return { x, j, no, st, why: !j ? `job ${x.job} is not in the time clock's job list` : !(no > 0) ? 'no RFI number' : !String(x.title || '').trim() ? 'no title' : D.rfi.some(r => r.job_id === j.id && r.rfi_no === no) ? 'already here' : '' }; });
-  const ok = rows.filter(r => !r.why), skip = rows.filter(r => r.why);
-  const m = modal(`<h2>Import RFIs</h2><p><b>${ok.length}</b> to bring in${skip.length ? `, <b>${skip.length}</b> skipped` : ''}. Numbers are kept, so the next new one on each job carries on from the highest.</p>
-    <div class="tablewrap" style="max-height:340px;overflow:auto"><table><tr><th>Job</th><th>RFI</th><th>Title</th><th>Status</th><th></th></tr>${rows.map(r => `<tr${r.why ? ' class="muted"' : ''}><td>${esc(r.j ? r.j.code : r.x.job)}</td><td>${r.no || ''}</td><td>${esc(String(r.x.title || '').slice(0, 70))}</td><td>${RFI_STATUS[r.st][0]}</td><td class="small">${r.why ? 'Skipped: ' + esc(r.why) : ''}</td></tr>`).join('')}</table></div>
-    <div class="err" id="ri-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button>${ok.length ? `<button type="button" id="ri-go">Import ${ok.length}</button>` : ''}</div>`);
+  const str = (v, n) => { const t = String(v == null ? '' : v).trim(); return t ? t.slice(0, n) : null; }, dt = v => /^\d{4}-\d\d-\d\d$/.test(String(v || '')) ? v : null;
+  // An RFI already here that has no answer gets the answer from the file. Only blanks are filled, so nothing typed here is replaced. Void ones are left alone.
+  const fill = (x, r) => { if (!r || r.status === 'void' || !str(x.answer, 20000) || str(r.answer, 20000)) return null;
+    const u = { answer: str(x.answer, 20000), status: 'answered' }, on = dt(x.answered_on), note = str(x.note, 2000), old = str(r.note, 2000);
+    for (const [k, n] of [['answered_by', 200], ['gc_ref', 60], ['question', 20000], ['solution', 20000], ['ref_drawings', 500]]) if (!str(r[k], n) && str(x[k], n)) u[k] = str(x[k], n);
+    if (on && !r.answered_on) u.answered_on = on;
+    if (note && (!old || note.startsWith(old) || /no answer was typed there/.test(old))) u.note = note;
+    return u; };
+  const rows = list.map(x => { const j = byCode(x.job), no = Math.round(Number(x.rfi_no)), st = RFI_STATUS[x.status] ? x.status : 'draft', cur = j && D.rfi.find(r => r.job_id === j.id && r.rfi_no === no), up = fill(x, cur);
+    return { x, j, no, st, cur, up, why: up ? '' : !j ? `job ${x.job} is not in the time clock's job list` : !(no > 0) ? 'no RFI number' : !String(x.title || '').trim() ? 'no title' : cur ? 'already here' : '' }; });
+  const ok = rows.filter(r => !r.why), skip = rows.filter(r => r.why), nUp = ok.filter(r => r.up).length, nNew = ok.length - nUp;
+  const m = modal(`<h2>Import RFIs</h2><p><b>${nNew}</b> to bring in${nUp ? `, <b>${nUp}</b> already here get an answer` : ''}${skip.length ? `, <b>${skip.length}</b> skipped` : ''}. Numbers are kept, so the next new one on each job carries on from the highest.</p>
+    <div class="tablewrap" style="max-height:340px;overflow:auto"><table><tr><th>Job</th><th>RFI</th><th>Title</th><th>Status</th><th></th></tr>${rows.map(r => `<tr${r.why ? ' class="muted"' : ''}><td>${esc(r.j ? r.j.code : r.x.job)}</td><td>${r.no || ''}</td><td>${esc(String(r.x.title || '').slice(0, 70))}</td><td>${RFI_STATUS[r.st][0]}</td><td class="small">${r.why ? 'Skipped: ' + esc(r.why) : r.up ? 'Adds the answer' : nUp ? 'New' : ''}</td></tr>`).join('')}</table></div>
+    <div class="err" id="ri-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button>${ok.length ? `<button type="button" id="ri-go">${!nNew ? `Add ${nUp} answer${nUp === 1 ? '' : 's'}` : nUp ? `Import ${nNew} and add ${nUp} answer${nUp === 1 ? '' : 's'}` : `Import ${nNew}`}</button>` : ''}</div>`);
   if (!ok.length) return;
-  $('#ri-go', m.el).onclick = async () => { const btn = $('#ri-go', m.el); btn.disabled = true; let done = 0; const str = (v, n) => { const t = String(v == null ? '' : v).trim(); return t ? t.slice(0, n) : null; }, dt = v => /^\d{4}-\d\d-\d\d$/.test(String(v || '')) ? v : null;
-    try { for (const r of ok) { btn.textContent = `Importing ${done + 1} of ${ok.length}…`; const x = r.x;
+  $('#ri-go', m.el).onclick = async () => { const btn = $('#ri-go', m.el); btn.disabled = true; let done = ok.filter(r => r.done).length;
+    try { for (const r of ok) { if (r.done) continue; btn.textContent = `Importing ${done + 1} of ${ok.length}…`; const x = r.x;
+        if (r.up) { must(await sb.from('rfis').update(r.up).eq('id', r.cur.id)); r.done = true; done++; continue; }
         must(await sb.from('rfis').insert({ job_id: r.j.id, rfi_no: r.no, title: str(x.title, 200), status: r.st, priority: str(x.priority, 20), reason: str(x.reason, 100), rfi_date: dt(x.rfi_date) || today(), due_date: dt(x.due_date), sent_date: dt(x.sent_date), sent_from: str(x.sent_from, 200), gc_name: str(x.gc_name, 200), sent_to: str(x.sent_to, 200), cc: str(x.cc, 500), gc_ref: str(x.gc_ref, 60),
           disciplines: str(x.disciplines, 200), ref_drawings: str(x.ref_drawings, 500), ref_specs: str(x.ref_specs, 500), location: str(x.location, 200), originated_by: str(x.originated_by, 200), question: str(x.question, 20000), solution: str(x.solution, 20000), cost_impact: str(x.cost_impact, 200), sched_impact: str(x.sched_impact, 200),
-          answer: str(x.answer, 20000), answered_by: str(x.answered_by, 200), answered_on: dt(x.answered_on), note: str(x.note, 2000) })); done++; }
-      m.close(); await refresh(); toast(`${done} RFI${done === 1 ? '' : 's'} imported`, 'ok', 5000);
+          answer: str(x.answer, 20000), answered_by: str(x.answered_by, 200), answered_on: dt(x.answered_on), note: str(x.note, 2000) })); r.done = true; done++; }
+      m.close(); await refresh(); toast([nNew ? `${nNew} RFI${nNew === 1 ? '' : 's'} imported` : '', nUp ? `${nUp} answer${nUp === 1 ? '' : 's'} added` : ''].filter(Boolean).join(', '), 'ok', 5000);
     } catch (e) { $('#ri-err', m.el).textContent = `Stopped after ${done}: ${errMsg(e)}`; btn.disabled = false; btn.textContent = 'Try the rest again'; await loadAll(); }
   };
 }
