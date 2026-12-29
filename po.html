@@ -105,7 +105,7 @@ function download(name, text, type) { const a = document.createElement('a'); a.h
 function must(r) { if (r.error) throw r.error; return r.data; }
 
 /* ---------- data ---------- */
-const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [], gc: [], gcl: [], gcf: [], rfi: [], rfif: [], sub: [], subf: [], dbv: 0 };
+const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [], gc: [], gcl: [], gcf: [], rfi: [], rfif: [], sub: [], subf: [], inv: [], invBy: new Map(), dbv: 0 };
 const A = { tab: 'pos', f: { q: '', status: '', job: '' } };
 const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 9, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
   costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glAccounts: '', cardVendors: 'American Express\nQueensborough', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', gcRate: 1196.59, gcJobs: {},
@@ -150,6 +150,7 @@ async function loadAll() {
   if (D.dbv >= 27) { const [g1, g2, g3] = await Promise.all([pages(() => sb.from('gc_changes').select('*').order('co_no').order('id')), pages(() => sb.from('gc_change_lines').select('*').order('line_no').order('id')), pages(() => sb.from('gc_change_files').select('*').order('uploaded_at').order('id'))]);
     D.gc = g1.error ? [] : g1.data; D.gcl = g2.error ? [] : g2.data; D.gcf = g3.error ? [] : g3.data; }
   if (D.dbv >= 31) { const [r1, r2] = await Promise.all([pages(() => sb.from('rfis').select('*').order('rfi_no').order('id')), pages(() => sb.from('rfi_files').select('*').order('uploaded_at').order('id'))]); D.rfi = r1.error ? [] : r1.data; D.rfif = r2.error ? [] : r2.data; }
+  if (D.dbv >= 48) { const r = await pages(() => sb.from('po_invoices').select('*').order('inv_date').order('id')); D.inv = r.error ? [] : r.data; D.invBy = groupBy(D.inv, 'po_id'); }
   if (D.dbv >= 47) { const [s1, s2] = await Promise.all([pages(() => sb.from('submittals').select('*').order('sort').order('id')), pages(() => sb.from('submittal_files').select('*').order('uploaded_at').order('id'))]); D.sub = s1.error ? [] : s1.data; D.subf = s2.error ? [] : s2.data; }
   const ai = await sb.rpc('po_ai_status'); D.ai = (!ai.error && ai.data) || {};
   await sb.rpc('po_tickets_sync');   // picks up answers from the reader for tickets sent since last time
@@ -226,7 +227,7 @@ function viewList() {
     let tot = 0; for (const p of rows) if (p.status !== 'void') tot += totals(p).revised;
     const show = rows.slice(0, A.listN || 200);
     $('#list').innerHTML = rows.length ? `<table><tr><th>PO no</th><th>Date</th><th>Vendor</th><th>Job</th><th>Description</th><th class="num">Original</th><th class="num">Changes</th><th class="num">Revised</th><th>Status</th></tr>
-      ${show.map(p => { const t = totals(p); return `<tr class="click" data-po="${p.id}"><td><b>${esc(p.po_no)}</b>${p.kind === 'sub' ? ' <span class="pill">Sub</span>' : ''}</td><td style="white-space:nowrap">${mdy(p.po_date)}</td><td>${esc(vendor(p.vendor_id).name || '')}</td><td>${esc(jobLabel(p.job_id))}</td><td>${esc(p.description || '')}${D.files.some(f => f.po_id === p.id) ? ` <span class="small muted" title="Documents attached">📎${D.files.filter(f => f.po_id === p.id).length}</span>` : ''}</td>
+      ${show.map(p => { const t = totals(p); return `<tr class="click" data-po="${p.id}"><td><b>${esc(p.po_no)}</b>${p.kind === 'sub' ? ' <span class="pill">Sub</span>' : ''}</td><td style="white-space:nowrap">${mdy(p.po_date)}</td><td>${esc(vendor(p.vendor_id).name || '')}</td><td>${esc(jobLabel(p.job_id))}</td><td>${esc(p.description || '')}${D.files.some(f => f.po_id === p.id) ? ` <span class="small muted" title="Documents attached">📎${D.files.filter(f => f.po_id === p.id).length}</span>` : ''}${D.invBy.has(p.id) ? ` <span class="small muted" title="Invoices">🧾${D.invBy.get(p.id).length}</span>` : ''}</td>
         <td class="num">${money(t.orig)}</td><td class="num">${t.appr ? money(t.appr) : ''}${t.pend ? `<div class="small muted">${money(t.pend)} pending</div>` : ''}</td><td class="num"><b>${money(t.revised)}</b></td><td>${pill(p)}${deliveryPill(p)}</td></tr>`; }).join('')}
       <tr><td colspan="7"><b>${rows.length.toLocaleString()} PO${rows.length === 1 ? '' : 's'}</b> <span class="muted small">(total leaves out void)</span></td><td class="num"><b>${money(tot)}</b></td><td></td></tr></table>`
       : `<p class="muted">No purchase orders yet. Click <b>+ New PO</b> to start.${D.vendors.length ? '' : ' Add your vendors first under the Vendors tab.'}</p>`;
@@ -236,7 +237,7 @@ function viewList() {
   $('#f-q').oninput = () => { A.listN = 0; f.q = $('#f-q').value; draw(); };
   $('#f-st').onchange = () => { f.status = $('#f-st').value; draw(); }; $('#f-job').onchange = () => { f.job = $('#f-job').value; draw(); };
   if ($('#po-imp')) { $('#po-imp').onclick = () => $('#po-imp-file').click();
-    $('#po-imp-file').onchange = async ev => { const fl = ev.target.files[0]; ev.target.value = ''; if (!fl) return; let x; try { x = JSON.parse(await fl.text()); if (x.type !== 'phq-pos' || !Array.isArray(x.pos) || !x.pos.length) throw 0; } catch (e) { return toast('That file is not a PO import file.', 'bad', 5000); } poImport(x.pos); }; }
+    $('#po-imp-file').onchange = async ev => { const fl = ev.target.files[0]; ev.target.value = ''; if (!fl) return; let x; try { x = JSON.parse(await fl.text()); if (x.type === 'po-invoices' && Array.isArray(x.invoices) && x.invoices.length) return invImport(x.invoices); if (x.type !== 'phq-pos' || !Array.isArray(x.pos) || !x.pos.length) throw 0; } catch (e) { return toast('That file is not a PO import file.', 'bad', 5000); } poImport(x.pos); }; }
   $('#new-po').onclick = () => newPo('po'); $('#new-sub').onclick = () => newPo('sub');
   draw();
 }
@@ -384,7 +385,7 @@ function viewEdit() {
       ${!isNew && po.status === 'draft' ? '<button type="button" class="bad" id="delete">Delete draft</button>' : ''}</div>
     ${isNew ? '' : `<p class="small muted" style="margin:10px 0 0">Created by ${esc(String(po.created_by || '').split('@')[0])} ${mdy(po.created_at)}${po.exported_at ? ` · Sent to Foundation ${mdy(po.exported_at)}` : ''}</p>`}
   </div>
-  ${isNew ? '<p class="small muted">Save the PO first, then you can attach documents to it.</p>' : docsCard(po, 0)}
+  ${isNew ? '<p class="small muted">Save the PO first, then you can attach documents to it.</p>' : invCard(po) + docsCard(po, 0)}
   ${isNew || po.status === 'draft' ? '' : `<div class="card"><div class="row" style="align-items:center"><h2 style="margin:0">Change orders</h2><span class="grow"></span>${po.status === 'issued' ? '<button type="button" id="add-co">+ Add change order</button>' : ''}</div>
     ${t.cos.length ? `<div class="tablewrap"><table><tr><th>CO</th><th>Date</th><th>Description</th><th class="num">Amount</th><th>Status</th></tr>${t.cos.map(c => `<tr class="click" data-co="${c.co_no}"><td><b>${c.co_no}</b></td><td>${mdy(c.co_date)}</td><td>${esc(c.description || '')}</td><td class="num">${money(sum(linesOf(po.id, c.co_no)))}</td>
       <td><span class="pill ${c.status === 'approved' ? 'ok' : c.status === 'void' ? 'bad' : 'warn'}">${c.status[0].toUpperCase() + c.status.slice(1)}</span>${c.exported_at ? ' <span class="pill blue">In Foundation</span>' : ''}</td></tr>`).join('')}</table></div>` : '<p class="muted">No change orders on this PO.</p>'}</div>`}`;
@@ -460,7 +461,7 @@ function viewEdit() {
   if ($('#delete')) $('#delete').onclick = async () => { if (!await confirmBox('Delete draft', 'Delete this draft for good? Its number will not be reused.', 'Delete', true)) return; try { const paths = D.files.filter(f => f.po_id === po.id).map(f => f.path); if (paths.length) await sb.storage.from(BUCKET).remove(paths);
       must(await sb.from('pos').delete().eq('id', po.id)); A.edit = null; await refresh(); toast('Draft deleted', 'ok'); } catch (e) { err(errMsg(e)); } };
   if ($('#print')) { $('#print').onclick = () => printDoc(po.id, 0); $('#dl-pdf').onclick = ev => downloadPdf(ev.currentTarget, po.id, 0); }
-  if (!isNew) wireDocs(po, 0);
+  if (!isNew) { wireDocs(po, 0); wireInv(po); }
   $$('[data-co]').forEach(tr => tr.onclick = () => openPo(po.id, Number(tr.dataset.co)));
   if ($('#add-co')) $('#add-co').onclick = async () => {
     try { const n = Math.max(0, ...D.changes.filter(c => c.po_id === po.id).map(c => c.co_no)) + 1;
@@ -522,6 +523,34 @@ function viewCo() {
 /* ---------- attached documents ---------- */
 const BUCKET = 'po-docs', MAX_FILE = 25 * 1024 * 1024;
 const fileSize = n => n == null ? '' : n < 1024 * 1024 ? Math.max(1, Math.round(n / 1024)) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
+// Vendor invoices matched to the PO. The PDFs stay on the shared drive; this only keeps the link and the figures.
+const invLink = u => /^https:\/\//i.test(u || '') ? u : '';
+function invCard(po) {
+  const list = D.invBy.get(po.id) || []; if (!list.length) return '';
+  const tot = r2(list.reduce((s, x) => s + Number(x.amount || 0), 0)), rev = totals(po).revised, urls = [...new Set(list.map(x => invLink(x.url)).filter(Boolean))], over = rev > 0 && tot > rev * 1.1 + 1;
+  return `<div class="card" id="po-inv"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Invoices (${list.length})</h2>${urls.length === 1 ? `<a class="btnlink" href="${esc(urls[0])}" target="_blank" rel="noopener">Open the invoices (PDF)</a>` : ''}</div>
+    <p class="small muted" style="margin:4px 0 8px">From the job packets on the shared drive. You need to be signed in to the company's Microsoft account to open them.</p>
+    <div class="tablewrap"><table><tr><th>Invoice</th><th>Date</th><th>Vendor</th><th class="num">Amount</th><th>How it matched</th><th></th></tr>${list.map(x => `<tr><td>${urls.length > 1 && invLink(x.url) ? `<a href="${esc(invLink(x.url))}" target="_blank" rel="noopener"><b>${esc(x.invoice_no)}</b></a>` : `<b>${esc(x.invoice_no)}</b>`}${urls.length === 1 && list.length > 1 && x.page_no ? ` <span class="small muted">page ${x.page_no}</span>` : ''}</td><td>${mdy(x.inv_date)}</td><td>${esc(x.vendor || '')}</td><td class="num">${x.amount == null ? '' : money(Number(x.amount))}</td><td class="small muted">${esc(x.how || '')}</td><td class="num"><button type="button" class="ghost sm" data-invrm="${x.id}">Not this PO</button></td></tr>`).join('')}
+      <tr><td colspan="3"><b>Invoiced so far</b></td><td class="num"><b>${money(tot)}</b></td><td class="small">${rev ? `PO is ${money(rev)}${over ? ' <span class="pill warn">Over the PO</span>' : ''}` : ''}</td><td></td></tr></table></div><div class="err" id="inv-err"></div></div>`;
+}
+function wireInv(po) { $$('[data-invrm]').forEach(b => b.onclick = async () => { const x = D.inv.find(y => y.id === b.dataset.invrm); if (!await confirmBox('Take it off this PO', `Take invoice ${x.invoice_no} off PO ${po.po_no}? The PDF on the shared drive is not touched.`, 'Take it off', true)) return;
+  try { must(await sb.from('po_invoices').delete().eq('id', x.id)); await loadAll(); openPo(po.id); } catch (e) { $('#inv-err').textContent = errMsg(e); } }); }
+function invImport(list) {
+  if (D.dbv < 48) return toast('Tap the yellow bar on the time clock first, then reload this page.', 'bad', 6000);
+  const byNo = new Map(D.pos.map(p => [String(p.po_no).trim(), p])), key = (p, x) => [p, String(x.invoice_no || '').trim().toLowerCase(), x.inv_date || '', r2(Number(x.amount || 0))].join('|'), have = new Map(D.inv.map(x => [key(x.po_id, x), x])), seen = new Set();
+  const rows = list.map(x => { const p = byNo.get(String(x.po_no == null ? '' : x.po_no).trim()), k = p && key(p.id, x), cur = k && have.get(k), dup = k && seen.has(k); if (k) seen.add(k); const mv = cur && (cur.url !== x.url || (cur.page_no || null) !== (x.page_no || null));
+    return { x, p, cur, why: !p ? 'their PO is not in the program' : !x.invoice_no || !invLink(x.url) ? 'incomplete' : dup ? 'listed twice' : cur && !mv ? 'already here' : '' }; });
+  const ok = rows.filter(r => !r.why), add = ok.filter(r => !r.cur), upd = ok.filter(r => r.cur), skip = [...groupBy(rows.filter(r => r.why), 'why')], pos = new Set(ok.map(r => r.p.id)).size;
+  const m = modal(`<h2>Import invoices</h2><p><b>${add.length.toLocaleString()}</b> invoices to put on <b>${pos.toLocaleString()}</b> POs, ${money(add.reduce((s, r) => s + Number(r.x.amount || 0), 0))} in all.${upd.length ? ` <b>${upd.length}</b> already here get a new link.` : ''}</p>${skip.length ? `<p class="small muted">Left out: ${esc(skip.map(([w, a]) => `${a.length.toLocaleString()} ${w}`).join(', '))}.</p>` : ''}
+    <div class="err" id="iv-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button>${ok.length ? '<button type="button" id="iv-go">Import</button>' : ''}</div>`);
+  if (!ok.length) return;
+  $('#iv-go', m.el).onclick = async () => { const b = $('#iv-go', m.el); b.disabled = true;
+    try { const todo = add.filter(r => !r.done); for (let i = 0; i < todo.length; i += 200) { const part = todo.slice(i, i + 200); b.textContent = `Importing ${(i + part.length).toLocaleString()} of ${todo.length.toLocaleString()}…`;
+        must(await sb.from('po_invoices').insert(part.map(({ x, p }) => ({ po_id: p.id, invoice_no: String(x.invoice_no).trim().slice(0, 100), inv_date: /^\d{4}-\d\d-\d\d$/.test(x.inv_date || '') ? x.inv_date : null, amount: x.amount == null ? null : r2(Number(x.amount)), vendor: String(x.vendor || '').slice(0, 120) || null, pages: x.pages || null, page_no: x.page_no || null, url: x.url, how: String(x.how || '').slice(0, 200) || null })))); part.forEach(r => r.done = true); }
+      for (const r of upd) { if (r.done) continue; must(await sb.from('po_invoices').update({ url: r.x.url, page_no: r.x.page_no || null }).eq('id', r.cur.id)); r.done = true; }
+      m.close(); await refresh(); toast(`${add.length.toLocaleString()} invoices imported`, 'ok', 5000);
+    } catch (e) { $('#iv-err', m.el).textContent = errMsg(e); b.disabled = false; b.textContent = 'Try the rest again'; await loadAll(); } };
+}
 function docsCard(po, coNo) {
   const files = D.files.filter(f => f.po_id === po.id && f.co_no === coNo);
   return `<div class="card" id="docs"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Documents</h2><input type="file" id="doc-file" multiple hidden><button type="button" id="doc-add">+ Attach files</button></div>
@@ -1375,7 +1404,8 @@ const subOpen = s => s.status === 'submitted' || s.status === 'with_gc', subLate
 const subPill = s => `<span class="pill" style="background:${SUB_ST[s.status][1]};color:#fff" title="${esc(SUB_ST[s.status][3])}">${SUB_ST[s.status][0]}</span>${s.code ? ` <span class="pill" title="${esc(SUB_CODES[s.code] || '')}">${esc(s.code)}</span>` : ''}${subLate(s) ? ' <span class="pill bad">Overdue</span>' : ''}`;
 const subLink = u => /^https:\/\//i.test(u || '') ? u : '';
 const subFiles = id => D.subf.filter(f => f.submittal_id === id);
-const subMissing = list => list.filter(s => (s.want_files || []).some(w => !subFiles(s.id).some(f => f.name === subBase(w))));
+const subLinks = s => (s.want_files || []).filter(w => subLink(w)), subLinkName = u => { try { return decodeURIComponent(u.split(/[?#]/)[0].split('/').pop()); } catch (e) { return u; } };
+const subMissing = list => list.filter(s => (s.want_files || []).some(w => !subLink(w) && !subFiles(s.id).some(f => f.name === subBase(w))));
 const subBase = p => String(p).split('/').pop();
 function viewSub() {
   if (D.dbv < 47) { $('#view').innerHTML = '<div class="card"><h2>Submittals</h2><p>One more step: open the time clock and tap the yellow bar at the top to finish the update. Then reload this page.</p></div>'; return; }
@@ -1397,7 +1427,7 @@ function viewSub() {
       ${!all && miss.length ? `<div class="ai" style="margin-top:12px"><b>${miss.length} submittal${miss.length === 1 ? '' : 's'}</b> can get attachments from the job's Submittals folder. <button type="button" class="sm" id="s-load">Load attachments…</button></div>` : ''}</div>
     <div class="card">${all && D.sub.length ? jobTable(jobsWith, [['Ours', ours], ...['approved', 'submitted', 'with_gc', 'resubmit', 'disapproved', 'todo'].map(k => [SUB_ST[k][0], s => s.status === k, SUB_ST[k][1]])], D.sub) : rows.length ? `<div class="tablewrap"><table id="s-table"><tr><th>Item</th><th>Submittal</th><th>GC's no</th><th>Vendor</th><th>Sent</th><th>Due back</th><th>Returned</th><th>Status</th></tr>
         ${rows.map(s => { const k = s.job_id + s.spec, h = k === last ? '' : `<tr style="background:#334155;color:#fff"><td colspan="8"><b>${f.job === 'all' ? esc(job(s.job_id).code || '') + ' · ' : ''}${esc(s.spec)}</b> ${esc(s.spec_title || '')}</td></tr>`; last = k;
-          return h + `<tr data-sub="${s.id}" style="cursor:pointer;background:${SUB_ST[s.status][2]}"><td>${esc(s.item)}</td><td><b>${esc(s.title)}</b>${subFiles(s.id).length ? ' <span title="Has attachments">📎</span>' : ''}<div class="small muted">${esc([s.kind, s.para && '¶ ' + s.para].filter(Boolean).join(' · '))}</div></td><td style="white-space:nowrap">${esc(s.gc_no || '')}</td><td>${esc(s.vendor || '')}</td><td>${mdy(s.sent_on)}</td><td>${subOpen(s) ? mdy(s.due_on) : ''}</td><td>${mdy(s.returned_on)}</td><td>${subPill(s)}</td></tr>`; }).join('')}</table></div>`
+          return h + `<tr data-sub="${s.id}" style="cursor:pointer;background:${SUB_ST[s.status][2]}"><td>${esc(s.item)}</td><td><b>${esc(s.title)}</b>${subFiles(s.id).length || subLinks(s).length ? ' <span title="Has attachments">📎</span>' : ''}<div class="small muted">${esc([s.kind, s.para && '¶ ' + s.para].filter(Boolean).join(' · '))}</div></td><td style="white-space:nowrap">${esc(s.gc_no || '')}</td><td>${esc(s.vendor || '')}</td><td>${mdy(s.sent_on)}</td><td>${subOpen(s) ? mdy(s.due_on) : ''}</td><td>${mdy(s.returned_on)}</td><td>${subPill(s)}</td></tr>`; }).join('')}</table></div>`
         : `<p class="muted">${D.sub.length ? 'No submittals match.' : "No submittals yet. Click Import… to bring in a job's list, or + New submittal to add one."}</p>`}</div>`;
   if ($('#s-jobs')) $('#s-jobs').onclick = () => { f.job = ''; f.q = ''; render(); }; $$('[data-pickjob]').forEach(e => e.onclick = () => { f.job = e.dataset.pickjob; f.show = 'ours'; f.q = ''; render(); window.scrollTo(0, 0); }); $$('[data-sshow]').forEach(b => b.onclick = () => { f.show = b.dataset.sshow; render(); });
   if ($('#s-q')) $('#s-q').oninput = () => { f.q = $('#s-q').value; clearTimeout(viewSub.t); viewSub.t = setTimeout(() => { if (A.tab !== 'submittals' || A.sub) return; const at = $('#s-q').selectionStart; render(); const e = $('#s-q'); e.focus(); e.setSelectionRange(at, at); }, 250); };
@@ -1447,7 +1477,7 @@ function subImport(list) {
 const subJson = v => JSON.stringify(v, (k, x) => x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(q => [q, x[q]])) : x);
 // Attachments come from the job's own Submittals folder: pick the folder once, and only the files the list asks for are sent.
 function subLoad(list) {
-  const want = new Map(); list.forEach(s => (s.want_files || []).forEach(w => { if (!subFiles(s.id).some(f => f.name === subBase(w))) want.set(w, (want.get(w) || []).concat(s)); }));
+  const want = new Map(); list.forEach(s => (s.want_files || []).forEach(w => { if (!subLink(w) && !subFiles(s.id).some(f => f.name === subBase(w))) want.set(w, (want.get(w) || []).concat(s)); }));
   const can = 'webkitdirectory' in document.createElement('input') && !/iPhone|iPad|Android/i.test(navigator.userAgent), jb = [...new Set(list.map(s => s.job_id))];
   const m = modal(`<h2>Load attachments</h2>${can ? `<p>Pick the job's <b>Submittals</b> folder on this computer (${esc(jb.map(jobLabel).join(', '))}). It looks for <b>${want.size} files</b> and leaves everything else in the folder alone.</p><p class="small muted">Your browser may ask if you want to upload everything in the folder. Say yes: only the ${want.size} files on the list are sent. Keep this page open until it finishes.</p>` : '<p>Do this one on a computer that has the job folder. Phones and iPads cannot pick a folder.</p>'}
     <div id="sl-info" class="small"></div><div class="err" id="sl-err"></div><input type="file" id="sl-dir" webkitdirectory multiple hidden>
@@ -1500,8 +1530,9 @@ function viewSubEdit() {
     ${s.comments ? '<details style="margin-top:10px"><summary class="small muted" style="cursor:pointer">Change the reviewer\'s comments</summary>' : "<label>Reviewer's comments</label>"}<textarea id="s-com" rows="6">${v('comments')}</textarea>${s.comments ? '</details>' : ''}
     <label>Office note</label><input id="s-note" maxlength="2000" value="${v('note')}">
     <div class="err" id="s-err"></div><div class="row" style="margin-top:8px"><button type="button" id="s-save">Save</button><span class="grow"></span><button type="button" class="ghost" id="s-del">Delete</button></div></div>
-    <div class="card" id="s-docs"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Attachments</h2><input type="file" id="sd-file" multiple hidden><button type="button" id="sd-add">+ Attach files</button></div>
-      ${files.length ? `<table>${files.map(x => { const n = D.subf.filter(y => y.path === x.path).length; return `<tr><td><a href="#" data-sopen="${x.id}"><b>${esc(x.name)}</b></a>${n > 1 ? `<div class="small muted">Covers ${n} submittals</div>` : ''}</td><td class="small muted">${fileSize(x.size)}</td><td class="small muted">${esc(String(x.uploaded_by || '').split('@')[0])} ${mdy(x.uploaded_at)}</td><td class="num"><button type="button" class="ghost sm" data-srm="${x.id}">Remove</button></td></tr>`; }).join('')}</table>` : '<p class="muted">Nothing attached yet.</p>'}
+    <div class="card" id="s-docs"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Attachments</h2><input type="file" id="sd-file" multiple hidden><button type="button" class="sec" id="sd-link">+ Add a link</button><button type="button" id="sd-add">+ Attach files</button></div>
+      ${subLinks(s).length ? `<table>${subLinks(s).map((u, i) => `<tr><td><a href="${esc(u)}" target="_blank" rel="noopener"><b>${esc(subLinkName(u))}</b></a></td><td class="small muted">On the shared drive</td><td class="num"><button type="button" class="ghost sm" data-slrm="${i}">Remove link</button></td></tr>`).join('')}</table>` : ''}
+      ${files.length ? `<table>${files.map(x => { const n = D.subf.filter(y => y.path === x.path).length; return `<tr><td><a href="#" data-sopen="${x.id}"><b>${esc(x.name)}</b></a>${n > 1 ? `<div class="small muted">Covers ${n} submittals</div>` : ''}</td><td class="small muted">${fileSize(x.size)}</td><td class="small muted">${esc(String(x.uploaded_by || '').split('@')[0])} ${mdy(x.uploaded_at)}</td><td class="num"><button type="button" class="ghost sm" data-srm="${x.id}">Remove</button></td></tr>`; }).join('')}</table>` : subLinks(s).length ? '' : '<p class="muted">Nothing attached yet.</p>'}
       <div class="err" id="sd-err"></div></div>
     ${revs.length ? `<div class="card"><h2>Every time it was sent</h2><div class="tablewrap"><table><tr><th>GC's no</th><th>To the Corps</th><th>Returned</th><th>Result</th></tr>${revs.map(x => `<tr><td style="white-space:nowrap">${subLink(x.link) ? `<a href="${esc(subLink(x.link))}" target="_blank" rel="noopener">${esc(x.no)}</a>` : esc(x.no)}</td><td>${mdy(x.sent) || '<span class="small muted">Not sent on</span>'}</td><td>${mdy(x.returned)}</td><td>${esc(x.result || '')}${x.comments && x.comments !== s.comments ? `<div class="small muted" style="white-space:pre-wrap">${esc(x.comments)}</div>` : ''}</td></tr>`).join('')}</table></div></div>` : ''}`;
   const err = t => { $('#s-err').textContent = t || ''; }, derr = t => { $('#sd-err').textContent = t || ''; };
@@ -1513,6 +1544,10 @@ function viewSubEdit() {
   $('#s-del').onclick = async () => { if (!await confirmBox('Delete submittal', `Delete ${s.spec} item ${s.item}, ${s.title}, and its attachments for good? If it just doesn't apply, set the status to Not applicable instead.`, 'Delete', true)) return;
     try { await subDrop(files); must(await sb.from('submittals').delete().eq('id', s.id)); A.sub = null; await refresh(); toast('Deleted', 'ok'); } catch (e) { err(errMsg(e)); } };
   $('#sd-add').onclick = () => $('#sd-file').click();
+  const setLinks = async list => { read(); try { must(await sb.from('submittals').update({ want_files: list }).eq('id', s.id)); s.want_files = list; D.sub.find(x => x.id === s.id).want_files = list; render(); } catch (e) { derr(errMsg(e)); } };
+  $('#sd-link').onclick = () => { const m = modal(`<h2>Add a link</h2><p class="small muted">In the shared drive, right-click the file, choose Share, then Copy link, and paste it here. Nothing is copied, so it takes no room.</p><label>Link</label><input id="lk-u" placeholder="https://"><div class="err" id="lk-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="lk-go">Add</button></div>`);
+    $('#lk-go', m.el).onclick = () => { const u = $('#lk-u', m.el).value.trim(); if (!subLink(u)) { $('#lk-err', m.el).textContent = 'Paste a link that starts with https://'; return; } m.close(); if (!(s.want_files || []).includes(u)) setLinks([...(s.want_files || []), u]); }; };
+  $$('[data-slrm]').forEach(b => b.onclick = async () => { const u = subLinks(s)[b.dataset.slrm]; if (await confirmBox('Remove link', `Take "${subLinkName(u)}" off this submittal? The file on the shared drive is not touched.`, 'Remove', true)) setLinks(s.want_files.filter(w => w !== u)); });
   $('#sd-file').onchange = async ev => { const fs = [...ev.target.files]; ev.target.value = ''; if (!fs.length) return; derr(); const big = fs.find(x => x.size > SUB_MAX); if (big) return derr(`"${big.name}" is over 100 MB.`);
     read(); $('#sd-add').disabled = true; $('#sd-add').textContent = 'Loading…'; let e0 = '';
     try { for (const f of fs) await subPut(f, [s.id], s.id, f.name); toast(`${fs.length} file${fs.length === 1 ? '' : 's'} attached`, 'ok'); } catch (x) { e0 = errMsg(x); }

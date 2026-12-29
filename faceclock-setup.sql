@@ -3364,8 +3364,34 @@ end $$;
 revoke all on function public.po_storage_used() from public, anon;
 grant execute on function public.po_storage_used() to authenticated;
 
+-- ===== Version 2.87: vendor invoices on each PO, as links to the shared drive =====
+create table if not exists public.po_invoices (
+  id         uuid primary key default gen_random_uuid(),
+  po_id      uuid not null references public.pos(id) on delete cascade,
+  invoice_no text not null,
+  inv_date   date,
+  amount     numeric(14,2),
+  vendor     text,
+  pages      int,
+  page_no    int,
+  url        text not null check (url ~* '^https://'),
+  how        text,
+  created_by text,
+  created_at timestamptz not null default now()
+);
+create unique index if not exists po_invoices_once on public.po_invoices (po_id, lower(trim(invoice_no)), coalesce(inv_date, date '1900-01-01'), coalesce(amount, 0));
+alter table public.po_invoices enable row level security;
+revoke all on public.po_invoices from anon, authenticated;
+grant select, insert, update, delete on public.po_invoices to authenticated;
+drop policy if exists fc_admin_all on public.po_invoices;
+create policy fc_admin_all on public.po_invoices for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin());
+create or replace function public.po_invoice_stamp() returns trigger language plpgsql as $$
+begin new.created_by := coalesce(nullif(auth.jwt() ->> 'email', ''), auth.uid()::text); new.created_at := now(); return new; end $$;
+drop trigger if exists po_invoice_stamp on public.po_invoices;
+create trigger po_invoice_stamp before insert on public.po_invoices for each row execute function public.po_invoice_stamp();
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 47 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 48 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
