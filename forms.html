@@ -80,8 +80,8 @@
 
       <!-- W-4 -->
       <div data-form="w4">
-        <h2>Form W-4 (2026): Federal withholding</h2>
-        <p class="muted small" style="margin:0">This creates the official IRS Form W-4 with your signature. For the most accurate withholding, you can use the <a href="https://www.irs.gov/W4App" target="_blank" rel="noopener">IRS Tax Withholding Estimator</a> first.</p>
+        <h2>Form W-4 (2027): Federal withholding</h2>
+        <p class="muted small" style="margin:0">This creates the official IRS Form W-4 with your signature. For the most accurate withholding, you can use the <a href="https://www.irs.gov/W4App" target="_blank" rel="noopener">IRS Tax Withholding Estimator</a> first. <a href="forms/fw4-2027.pdf" target="_blank" rel="noopener">Read the full form, instructions and worksheets (PDF)</a>.</p>
         <h3>Step 1: Personal information</h3>
         <div class="row wrap"><div><label>First name and middle initial</label><input name="first" required maxlength="40"></div><div><label>Last name</label><input name="last" required maxlength="40"></div></div>
         <label>Social Security number</label><input name="ssn" data-ssn required inputmode="numeric" maxlength="11" placeholder="123-45-6789">
@@ -99,15 +99,16 @@
         <h3>Step 3: Dependents and other credits</h3>
         <p class="small muted" style="margin:0">Only if your total income will be $200,000 or less ($400,000 or less if married filing jointly).</p>
         <div class="row"><div><label>Children under 17</label><input name="kids" type="number" min="0" max="20" step="1" value="0"></div><div><label>Other dependents</label><input name="others" type="number" min="0" max="20" step="1" value="0"></div></div>
-        <label>Other credits ($, optional)</label><input name="othercredits" type="number" min="0" step="1" value="0">
+        <label>Other credits ($, optional; from the Credits Worksheet on pages 5 and 6)</label><input name="othercredits" type="number" min="0" step="1" value="0">
         <div class="total" id="w4total"></div>
 
         <h3>Step 4: Other adjustments (optional)</h3>
         <label>(a) Other income not from jobs, for the year ($)</label><input name="s4a" type="number" min="0" step="1" placeholder="0">
-        <label>(b) Deductions from the Deductions Worksheet ($)</label><input name="s4b" type="number" min="0" step="1" placeholder="0">
+        <label>(b) Deductions from the Deductions Worksheet on page 7 ($)</label><input name="s4b" type="number" min="0" step="1" placeholder="0">
         <label>(c) Extra withholding each pay period ($)</label><input name="s4c" type="number" min="0" step="0.01" placeholder="0">
         <details><summary>Exempt from withholding?</summary>
-          <label class="inline"><input type="checkbox" name="exempt"> I claim exemption from withholding for 2026, and I certify that I meet both of the conditions for exemption for 2026. I understand I will need to submit a new Form W-4 for 2027.</label>
+          <p class="small muted">If you claim exempt, the filing status and Steps 2 to 4 are left blank.</p>
+          <label class="inline"><input type="checkbox" name="exempt"> I claim exemption from withholding for 2027, and I certify that I meet both of the conditions for exemption for 2027: I had no federal income tax liability in 2026, and I expect to have none in 2027. I understand I will need to submit a new Form W-4 for 2028.</label>
         </details>
         <div class="legal" data-jurat>Under penalties of perjury, I declare that this certificate, to the best of my knowledge and belief, is true, correct, and complete.</div>
       </div>
@@ -301,9 +302,11 @@ const val = (k, n) => { const el = panel(k).querySelector(`[name="${n}"]`); retu
 const num = (k, n) => Math.max(0, Number(val(k, n)) || 0);
 const money = n => '$' + Number(n).toLocaleString('en-US', { maximumFractionDigits: 2 });
 
+const W4_YEAR = 2027, W4_CHILD = 2300, W4_OTHER = 500;   // Form W-4 year and its Step 3 amounts
 function recalc() {
   if (kind === 'w4') {
-    const a = num('w4', 'kids') * 2200, b = num('w4', 'others') * 500, t = a + b + num('w4', 'othercredits');
+    panel('w4').querySelectorAll('[name="status"]').forEach(r => r.required = !val('w4', 'exempt'));
+    const a = num('w4', 'kids') * W4_CHILD, b = num('w4', 'others') * W4_OTHER, t = a + b + num('w4', 'othercredits');
     $('w4total').textContent = `Step 3 total: ${money(t)}  (children ${money(a)} + other dependents ${money(b)})`;
   }
   if (kind === 'g4') {
@@ -356,10 +359,12 @@ function collect() {
     if (!val(k, 'first') || !val(k, 'last')) throw new Error('Enter your name.');
     if (ssn.length !== 9) throw new Error('Enter your full 9-digit Social Security number.');
     if (!val(k, 'address') || !val(k, 'citystatezip')) throw new Error('Enter your address.');
-    const st = panel(k).querySelector('[name="status"]:checked'); if (!st) throw new Error('Pick a filing status.');
+    const st = panel(k).querySelector('[name="status"]:checked'); if (!st && !val(k, 'exempt')) throw new Error('Pick a filing status.');
     const kids = num(k, 'kids'), others = num(k, 'others'), oc = num(k, 'othercredits');
-    return { year: 2026, first: val(k, 'first'), last: val(k, 'last'), ssn, address: val(k, 'address'), citystatezip: val(k, 'citystatezip'),
-      status: st.value, twojobs: val(k, 'twojobs'), kids, others, s3a: kids * 2200, s3b: others * 500, s3: kids * 2200 + others * 500 + oc,
+    if (val(k, 'exempt')) return { year: W4_YEAR, first: val(k, 'first'), last: val(k, 'last'), ssn, address: val(k, 'address'), citystatezip: val(k, 'citystatezip'),
+      status: '', twojobs: false, kids: 0, others: 0, s3a: 0, s3b: 0, s3: 0, s4a: 0, s4b: 0, s4c: 0, exempt: true };   // the IRS says to leave every other step blank
+    return { year: W4_YEAR, first: val(k, 'first'), last: val(k, 'last'), ssn, address: val(k, 'address'), citystatezip: val(k, 'citystatezip'),
+      status: st.value, twojobs: val(k, 'twojobs'), kids, others, s3a: kids * W4_CHILD, s3b: others * W4_OTHER, s3: kids * W4_CHILD + others * W4_OTHER + oc,
       s4a: num(k, 's4a'), s4b: num(k, 's4b'), s4c: num(k, 's4c'), exempt: val(k, 'exempt') };
   }
   if (k === 'g4') {

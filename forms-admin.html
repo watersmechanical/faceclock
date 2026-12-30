@@ -257,7 +257,7 @@ async function allForms(empId, name, btn) {
 }
 async function buildPdf(r) {
   const { PDFDocument, StandardFonts, rgb } = PDFLib;
-  const tpl = { documents: null, handbook: null, w4: 'forms/fw4-2026.pdf', g4: 'forms/g4.pdf', i9: 'forms/i9.pdf', direct_deposit: 'forms/direct-deposit.pdf', info_change: 'forms/employee-info-change.pdf' }[r.kind];
+  const tpl = { documents: null, handbook: null, w4: Number((r.data || {}).year) >= 2027 ? 'forms/fw4-2027.pdf' : 'forms/fw4-2026.pdf', g4: 'forms/g4.pdf', i9: 'forms/i9.pdf', direct_deposit: 'forms/direct-deposit.pdf', info_change: 'forms/employee-info-change.pdf' }[r.kind];
   const pdf = tpl ? await PDFDocument.load(await (await fetch(tpl)).arrayBuffer()) : await PDFDocument.create();
   const form = pdf.getForm(), d = r.data || {};
   if (!tpl) pdf.addPage([612, 792]);
@@ -307,9 +307,9 @@ async function buildPdf(r) {
     set(P + 'Step1a[0].f1_01[0]', d.first); set(P + 'Step1a[0].f1_02[0]', d.last);
     set(P + 'Step1a[0].f1_03[0]', d.address); set(P + 'Step1a[0].f1_04[0]', d.citystatezip);
     set(P + 'f1_05[0]', ssnFmt(d.ssn));
-    tick(P + `c1_1[${Number(d.status) - 1}]`, true);
+    tick(P + `c1_1[${Number(d.status) - 1}]`, !!d.status);
     tick(P + 'c1_2[0]', d.twojobs);
-    set(P + 'Step3_ReadOrder[0].f1_06[0]', dollars(d.s3a)); set(P + 'Step3_ReadOrder[0].f1_07[0]', dollars(d.s3b));
+    set(P + 'Step3_ReadOrder[0].f1_06[0]', dollars(d.s3a)); set(P + (Number(d.year) >= 2027 ? '' : 'Step3_ReadOrder[0].') + 'f1_07[0]', dollars(d.s3b));
     set(P + 'f1_08[0]', dollars(d.s3)); set(P + 'f1_09[0]', dollars(d.s4a)); set(P + 'f1_10[0]', dollars(d.s4b)); set(P + 'f1_11[0]', dollars(d.s4c));
     tick(P + 'c1_3[0]', d.exempt);
     set(P + 'f1_12[0]', erName); set(P + 'f1_14[0]', erEin);
