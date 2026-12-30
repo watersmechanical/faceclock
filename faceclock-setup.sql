@@ -2742,7 +2742,7 @@ begin
   if (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 minute') >= 40
      or (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 day') >= 600 then return; end if;
   v_page := case when v_fn in ('web_request_leave', 'web_my_requests', 'web_add_doc') then 'timeoff' when v_fn in ('web_ticket_open', 'web_add_ticket') then 'ticket' when v_fn in ('web_writeup_open', 'web_add_writeup') then 'writeup' when v_fn in ('web_writeup_mine', 'web_writeup_sign', 'web_writeup_refuse') then 'sign'
-                 when v_fn in ('web_subs_open', 'web_subs_job', 'web_subs_para') then 'submittals' when v_fn in ('web_my_week', 'web_approve_week') then 'mytime' when v_fn = 'web_save_face' then 'newhire'
+                 when v_fn in ('web_subs_open', 'web_subs_job', 'web_subs_para', 'web_subs_file') then 'submittals' when v_fn in ('web_my_week', 'web_approve_week') then 'mytime' when v_fn = 'web_save_face' then 'newhire'
                  when v_fn in ('web_forms_login', 'web_submit_form') then 'forms' end;
   if p_locked then
     v_msg := 'Too many wrong tries. They have to wait an hour.';
@@ -3464,8 +3464,81 @@ end $$;
 revoke all on function public.web_subs_open(text, text), public.web_subs_job(text, text, uuid), public.web_subs_para(text, text, uuid) from public;
 grant execute on function public.web_subs_open(text, text), public.web_subs_job(text, text, uuid), public.web_subs_para(text, text, uuid) to anon, authenticated;
 
+-- ===== Version 2.98: foremen open the spec sections and approved submittals with their PIN, from copies kept here =====
+alter table public.submittal_files add column if not exists src_url text;   -- the shared drive link this is a copy of, from an Approved folder
+create table if not exists public.spec_files (
+  id          uuid primary key default gen_random_uuid(),
+  job_id      uuid not null references public.jobs(id),
+  spec        text not null check (length(spec) <= 30),
+  name        text not null,
+  path        text not null,
+  size        bigint,
+  src_url     text not null,
+  uploaded_by text,
+  uploaded_at timestamptz not null default now(),
+  unique (job_id, spec)
+);
+alter table public.spec_files enable row level security;
+revoke all on public.spec_files from anon, authenticated;
+grant select, insert, update, delete on public.spec_files to authenticated;
+drop policy if exists fc_admin_all on public.spec_files;
+create policy fc_admin_all on public.spec_files for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin());
+drop trigger if exists spec_file_stamp on public.spec_files;
+create trigger spec_file_stamp before insert on public.spec_files for each row execute function public.rfi_file_stamp();
+-- When a foreman taps a file, that one file can be opened from a phone for the next two minutes. Nothing else can.
+create table if not exists public.file_passes (path text primary key, until timestamptz not null);
+alter table public.file_passes enable row level security;
+revoke all on public.file_passes from anon, authenticated;
+create or replace function public.fc_file_pass(p_path text) returns boolean
+language sql stable security definer set search_path = public as $$
+  select coalesce(current_setting('storage.operation', true), '') not like '%list%' and exists (select 1 from public.file_passes where path = p_path and until > now());
+$$;
+revoke all on function public.fc_file_pass(text) from public;
+grant execute on function public.fc_file_pass(text) to anon, authenticated;
+do $$ begin
+  drop policy if exists po_docs_pass on storage.objects;
+  create policy po_docs_pass on storage.objects for select to anon using (bucket_id = 'po-docs' and public.fc_file_pass(name));
+exception when others then raise notice 'Could not set up foreman files: %', sqlerrm;
+end $$;
+-- One job's list, now with the copies. Files show only while the submittal is approved, and only the copy that came from an Approved folder.
+create or replace function public.web_subs_job(p_emp_code text, p_pin text, p_job uuid) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare c record;
+begin
+  select * into c from public.fc_foreman_view(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  if not exists (select 1 from public.jobs j where j.id = p_job and j.active) then return jsonb_build_object('error', 'That job is not open. Pick another one.'); end if;
+  return jsonb_build_object('specs', coalesce((select jsonb_agg(f.spec) from public.spec_files f where f.job_id = p_job), '[]'::jsonb),
+    'list', coalesce((select jsonb_agg(jsonb_build_object('id', s.id, 'spec', s.spec, 'spec_title', s.spec_title, 'item', s.item, 'title', s.title, 'para', s.para, 'kind', s.kind, 'status', s.status, 'code', s.code,
+      'gc_no', s.gc_no, 'gov_no', s.gov_no, 'vendor', s.vendor, 'sent_on', s.sent_on, 'due_on', s.due_on, 'returned_on', s.returned_on, 'comments', s.comments, 'spec_url', s.spec_url,
+      'copies', case when s.status in ('approved', 'resubmit') then (select coalesce(jsonb_agg(jsonb_build_object('id', f.id, 'name', f.name, 'size', f.size) order by f.name), '[]'::jsonb) from public.submittal_files f where f.submittal_id = s.id and f.parts = 1 and l.links ? f.src_url) else '[]'::jsonb end,
+      'links', case when s.status in ('approved', 'resubmit') then (select coalesce(jsonb_agg(w), '[]'::jsonb) from jsonb_array_elements_text(l.links) w where w ~* '^https://' and w ~* '/approved[^/]*/' and not exists (select 1 from public.submittal_files f where f.submittal_id = s.id and f.parts = 1 and f.src_url = w)) else '[]'::jsonb end,
+      'files', (select coalesce(jsonb_agg(f.name order by f.name), '[]'::jsonb) from public.submittal_files f where f.submittal_id = s.id and f.src_url is null and s.status in ('approved', 'resubmit'))) order by s.sort, s.spec, s.id)
+    from public.submittals s cross join lateral (select case when jsonb_typeof(s.want_files) = 'array' then s.want_files else '[]'::jsonb end as links) l where s.job_id = p_job and s.status not in ('not_ours', 'na')), '[]'::jsonb));
+end $$;
+-- Opens one file: the spec section for a submittal ("spec"), or one approved copy ("copy").
+create or replace function public.web_subs_file(p_emp_code text, p_pin text, p_kind text, p_id uuid) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare c record; v_path text;
+begin
+  select * into c from public.fc_foreman_view(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  if p_kind = 'spec' then
+    select f.path into v_path from public.submittals s join public.jobs j on j.id = s.job_id and j.active join public.spec_files f on f.job_id = s.job_id and f.spec = s.spec where s.id = p_id and s.status not in ('not_ours', 'na');
+  elsif p_kind = 'copy' then
+    select f.path into v_path from public.submittal_files f join public.submittals s on s.id = f.submittal_id join public.jobs j on j.id = s.job_id and j.active
+     where f.id = p_id and f.parts = 1 and s.status in ('approved', 'resubmit') and jsonb_typeof(s.want_files) = 'array' and s.want_files ? f.src_url;
+  end if;
+  if v_path is null then return jsonb_build_object('error', 'That file is not here anymore. Go back to the jobs and open the list again.'); end if;
+  delete from public.file_passes where until < now();
+  insert into public.file_passes (path, until) values (v_path, now() + interval '2 minutes') on conflict (path) do update set until = excluded.until;
+  return jsonb_build_object('path', v_path);
+end $$;
+revoke all on function public.web_subs_job(text, text, uuid), public.web_subs_file(text, text, text, uuid) from public;
+grant execute on function public.web_subs_job(text, text, uuid), public.web_subs_file(text, text, text, uuid) to anon, authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 51 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 52 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

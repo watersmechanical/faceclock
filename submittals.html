@@ -76,7 +76,7 @@ const fname = u => { try { return decodeURIComponent(u.split(/[?#]/)[0].split('/
 // Same names and colors as the office's Submittals page
 const ST = { approved: ['Approved', '#15803d', '#dcfce7'], submitted: ['Waiting on the Corps', '#1d4ed8', '#dbeafe'], with_gc: ['With the GC', '#0e7490', '#cffafe'], resubmit: ['Approved, resubmit', '#b45309', '#fef3c7'], disapproved: ['Not approved', '#b91c1c', '#fee2e2'], todo: ['Not submitted', '#475569', '#ffffff'], after_install: ['After installation', '#7e22ce', '#f3e8ff'] };
 const CODES = { A: 'Approved as submitted', B: 'Approved, except as noted', C: 'Approved, resubmission required', E: 'Disapproved', F: 'Receipt acknowledged', G: 'Other', X: 'Receipt acknowledged, does not comply' };
-let creds = null, jobs = [], list = [];
+let creds = null, jobs = [], list = [], specs = new Set();
 
 async function rpc(fn, args) {
   let r;
@@ -105,7 +105,7 @@ $('out1').onclick = signOut; $('out2').onclick = signOut; $('back').onclick = ()
 
 async function openJob(id) {
   const mine = creds, r = await rpc('web_subs_job', { ...creds, p_job: id }); if (creds !== mine) return;
-  list = r.list || []; const j = jobs.find(x => x.id === id) || {}, n = k => list.filter(s => s.status === k).length;
+  list = r.list || []; specs = new Set(r.specs || []); const j = jobs.find(x => x.id === id) || {}, n = k => list.filter(s => s.status === k).length;
   $('jname').textContent = [j.code, j.name].filter(Boolean).join(' · '); $('q').value = '';
   $('st').innerHTML = `<option value="">All (${list.length})</option>` + Object.entries(ST).filter(([k]) => n(k)).map(([k, v]) => `<option value="${k}">${v[0]} (${n(k)})</option>`).join('');
   draw(); show('list');
@@ -121,15 +121,28 @@ function draw() {
 }
 function fill(d, s) {
   const box = d.querySelector('.body'), late = s.status === 'submitted' && s.due_on && s.due_on < today(), open = s.status === 'submitted' || s.status === 'with_gc', line = (l, v) => v ? `<div><span class="muted">${l}:</span> ${v}</div>` : '';
-  const links = (s.links || []).map(web).filter(Boolean), files = s.files || [];
+  const links = (s.links || []).map(web).filter(Boolean), files = s.files || [], copies = s.copies || [], here = specs.has(s.spec), drive = [!here && web(s.spec_url) ? [s.spec_url, 'Spec section ' + s.spec] : null, ...links.map(u => [u, fname(u)])].filter(Boolean), mb = n => n ? ` <span class="muted small">${n < 1048576 ? Math.max(1, Math.round(n / 1024)) + ' KB' : (n / 1048576).toFixed(1) + ' MB'}</span>` : '';
   box.innerHTML = line('Type', esc(s.kind)) + line('Vendor', esc(s.vendor)) + line('Code', s.code ? esc(s.code) + (CODES[s.code] ? ' - ' + esc(CODES[s.code]) : '') : '') + line('Sent', mdy(s.sent_on)) + line('Due back', open && s.due_on ? mdy(s.due_on) + (late ? ' <b style="color:var(--bad)">overdue</b>' : '') : '') + line('Returned', mdy(s.returned_on)) + line("GC's no", esc(s.gc_no)) + line("Government's no", esc(s.gov_no))
     + (s.comments ? `<div><b>Reviewer's comments</b></div><div style="white-space:pre-wrap">${esc(s.comments)}</div>` : '')
-    + (links.length || web(s.spec_url) ? `<div><b>Files</b></div>${web(s.spec_url) ? `<div><a href="${esc(s.spec_url)}" target="_blank" rel="noopener">Spec section ${esc(s.spec)}</a></div>` : ''}${links.map(u => `<div><a href="${esc(u)}" target="_blank" rel="noopener">${esc(fname(u))}</a></div>`).join('')}<div class="muted small">These are on the shared drive. They ask for a Waters Microsoft sign-in.</div>` : '')
+    + (here || copies.length ? `<div><b>Files</b></div>${here ? `<div><a href="#" data-open="spec" data-fid="${esc(s.id)}">Spec section ${esc(s.spec)}</a></div>` : ''}${copies.map(f => `<div><a href="#" data-open="copy" data-fid="${esc(f.id)}">${esc(f.name)}</a>${mb(f.size)}</div>`).join('')}${s.status === 'resubmit' && copies.length ? '<div style="color:var(--warn);font-weight:700">Approved, but they want a corrected copy. Check with the office before you order or install from it.</div>' : ''}<div class="err" data-ferr hidden></div>` : '')
+    + (drive.length ? `<div><b>On the shared drive</b></div>${drive.map(([u, n]) => `<div><a href="${esc(u)}" target="_blank" rel="noopener">${esc(n)}</a></div>`).join('')}<div class="muted small">These ask for a Waters Microsoft sign-in.</div>` : '')
     + (files.length ? `<div class="muted small">The office also has: ${files.map(esc).join(', ')}. Ask the office for a copy.</div>` : '')
     + (s.para ? `<button type="button" class="sec small-btn" data-says>What the spec says (¶ ${esc(s.para)})</button><div class="err" hidden></div>` : '');
   if (!box.innerHTML) box.innerHTML = '<div class="muted">Nothing more on this one yet.</div>';
+  box.querySelectorAll('[data-open]').forEach(a => a.onclick = ev => { ev.preventDefault(); openFile(a, box.querySelector('[data-ferr]')); });
   const b = box.querySelector('[data-says]'); if (!b) return; const er = box.querySelector('.err');
   b.onclick = () => { er.hidden = false; busy(b, er, async () => { const r = await rpc('web_subs_para', { ...creds, p_id: s.id }); const t = document.createElement('div'); t.className = r.body ? 'says' : 'muted'; t.textContent = r.body || 'The wording for this one has not been brought in.'; b.replaceWith(t); }); };
+}
+// The database lets this one file be opened for two minutes, then storage hands back a private link to it.
+async function openFile(a, er) {
+  if (a.dataset.busy) return; a.dataset.busy = '1'; er.hidden = true; er.textContent = '';
+  const w = window.open('', '_blank'); if (w) w.document.write('<p style="font:18px Arial;padding:24px">Opening…</p>');   // opened on the tap, so the phone does not block it
+  try {
+    const r = await rpc('web_subs_file', { ...creds, p_kind: a.dataset.open, p_id: a.dataset.fid }); let q;
+    try { q = await fetch(`${SUPABASE_URL}/storage/v1/object/sign/po-docs/${r.path.split('/').map(encodeURIComponent).join('/')}`, { method: 'POST', headers: { apikey: SUPABASE_KEY, Authorization: 'Bearer ' + SUPABASE_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify({ expiresIn: 600 }) }); } catch (e) { throw new Error('No connection. Check your signal and try again.'); }
+    const j = await q.json().catch(() => null); if (!q.ok || !j || !j.signedURL) throw new Error('That file could not be opened. Try again, or call the office.');
+    const u = SUPABASE_URL + '/storage/v1' + j.signedURL; if (w) w.location = u; else location.href = u;
+  } catch (e) { if (w) w.close(); er.textContent = e.message; er.hidden = false; } finally { delete a.dataset.busy; }
 }
 $('q').oninput = draw; $('st').onchange = draw;
 </script>

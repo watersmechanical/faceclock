@@ -51,6 +51,8 @@
   #toast.show { opacity:1; } #toast.bad { background:var(--bad); } #toast.ok { background:var(--ok); }
   .modalbg { position:fixed; inset:0; background:rgba(15,23,42,.5); display:flex; align-items:flex-start; justify-content:center; padding:5vh 12px; overflow:auto; z-index:40; }
   .modal { background:#fff; border-radius:14px; padding:18px; width:100%; max-width:560px; }
+  button.colb { background:none; color:var(--muted); padding:3px 5px; margin:-3px -5px; font-size:12px; text-transform:uppercase; letter-spacing:.03em; white-space:nowrap; border-radius:6px; } button.colb:hover { background:#e2e8f0; } button.colb.on { background:var(--brand); color:#fff; margin:-3px 0; }
+  #colmenu { position:absolute; z-index:30; width:300px; max-width:calc(100vw - 16px); background:#fff; border:1px solid #cbd5e1; border-radius:12px; box-shadow:0 12px 32px rgba(15,23,42,.25); padding:12px; } #cm-list { max-height:300px; overflow:auto; margin-top:8px; } #cm-list label { display:flex; gap:8px; align-items:flex-start; font-weight:400; margin:0; padding:6px 4px; border-radius:6px; cursor:pointer; } #cm-list label:hover { background:#f1f5f9; } #cm-list label > :nth-child(2) { flex:1; overflow-wrap:anywhere; } #cm-list input { margin-top:3px; }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -108,7 +110,7 @@ function download(name, text, type) { const a = document.createElement('a'); a.h
 function must(r) { if (r.error) throw r.error; return r.data; }
 
 /* ---------- data ---------- */
-const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [], gc: [], gcl: [], gcf: [], rfi: [], rfif: [], sub: [], subf: [], inv: [], invBy: new Map(), dbv: 0 };
+const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [], gc: [], gcl: [], gcf: [], rfi: [], rfif: [], sub: [], subf: [], specf: [], inv: [], invBy: new Map(), dbv: 0 };
 const A = { tab: 'pos', f: { q: '', status: '', job: '' } };
 const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 9, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
   costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glAccounts: '', cardVendors: 'American Express\nQueensborough', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', gcRate: 1196.59, gcJobs: {},
@@ -154,7 +156,7 @@ async function loadAll() {
     D.gc = g1.error ? [] : g1.data; D.gcl = g2.error ? [] : g2.data; D.gcf = g3.error ? [] : g3.data; }
   if (D.dbv >= 31) { const [r1, r2] = await Promise.all([pages(() => sb.from('rfis').select('*').order('rfi_no').order('id')), pages(() => sb.from('rfi_files').select('*').order('uploaded_at').order('id'))]); D.rfi = r1.error ? [] : r1.data; D.rfif = r2.error ? [] : r2.data; }
   if (D.dbv >= 48) { const r = await pages(() => sb.from('po_invoices').select('*').order('inv_date').order('id')); D.inv = r.error ? [] : r.data; D.invErr = r.error ? errMsg(r.error) : ''; D.invBy = groupBy(D.inv, 'po_id'); }
-  if (D.dbv >= 47) { const [s1, s2] = await Promise.all([pages(() => sb.from('submittals').select('*').order('sort').order('id')), pages(() => sb.from('submittal_files').select('*').order('uploaded_at').order('id'))]); D.sub = s1.error ? [] : s1.data; D.subf = s2.error ? [] : s2.data; }
+  if (D.dbv >= 47) { const [s1, s2] = await Promise.all([pages(() => sb.from('submittals').select('*').order('sort').order('id')), pages(() => sb.from('submittal_files').select('*').order('uploaded_at').order('id'))]); D.sub = s1.error ? [] : s1.data; if (D.dbv >= 52) { const sf = await pages(() => sb.from('spec_files').select('*').order('id')); D.specf = sf.error ? [] : sf.data; } D.subf = s2.error ? [] : s2.data; }
   const ai = await sb.rpc('po_ai_status'); D.ai = (!ai.error && ai.data) || {};
   await sb.rpc('po_tickets_sync');   // picks up answers from the reader for tickets sent since last time
   const [tk, tp] = await Promise.all([pages(() => sb.from('po_tickets').select('*').order('created_at').order('id')), pages(() => sb.from('po_ticket_pages').select('id,ticket_id,page_no,mime,file_id').order('page_no').order('id'))]);
@@ -201,6 +203,7 @@ const pill = po => `<span class="pill ${STATUS[po.status][1]}">${STATUS[po.statu
 /* ---------- tabs ---------- */
 const TABS = [['pos', 'Purchase orders'], ['tickets', 'Delivery tickets'], ['vendors', 'Vendors'], ['reports', 'Committed cost'], ['export', 'Send to Foundation'], ['settings', 'Settings']];
 function render() {
+  if ($('#colmenu')) $('#colmenu').shut();
   // Change orders to the GC are their own program: same page and sign-in, but their own button and no PO tabs.
   const gc = A.tab === 'gc', rf = A.tab === 'rfi', su = A.tab === 'submittals', jb = A.tab === 'jobs', own = gc || rf || su || jb;   // RFIs and submittals work the same way
   $('#sub').textContent = gc ? 'Change orders to the GC' : rf ? 'RFIs to the GC' : su ? 'Submittals' : jb ? 'Everything by job' : 'Purchase orders'; document.title = (gc ? 'Change orders' : rf ? 'RFIs' : su ? 'Submittals' : jb ? 'Jobs' : 'Purchase orders') + ' · Waters Mechanical';
@@ -216,8 +219,46 @@ function render() {
 async function refresh() { await loadAll(); render(); }
 
 /* ---------- PO list ---------- */
+// Every column heading has its own drop-down. Each column gives back the choices a PO falls under, as [key, words, order].
+const PO_BANDS = [[-Infinity, 'Zero or credit'], [0.005, 'Under $1,000'], [1000, '$1,000 to $5,000'], [5000, '$5,000 to $25,000'], [25000, '$25,000 to $100,000'], [100000, '$100,000 and up']];
+const poBand = n => { let i = 0; while (i + 1 < PO_BANDS.length && n >= PO_BANDS[i + 1][0]) i++; return [[String(i), PO_BANDS[i][1], i]]; };
+const poMonth = d => new Date(d.slice(0, 7) + '-15T12:00:00').toLocaleString('en-US', { month: 'long', year: 'numeric' });
+const PO_COLS = {
+  no: { name: 'PO no', opts: p => [[p.po_no, p.po_no]], val: p => p.po_no },
+  date: { name: 'Date', opts: p => { const d = String(p.po_date || ''); return d ? [[d.slice(0, 4), 'All of ' + d.slice(0, 4), -(+d.slice(0, 4) * 100 + 13)], [d.slice(0, 7), poMonth(d), -(+d.slice(0, 4) * 100 + +d.slice(5, 7))]] : [['', '(no date)', 1]]; }, val: p => p.po_date || '', asc: 'Oldest first', desc: 'Newest first' },
+  vendor: { name: 'Vendor', opts: p => { const n = vendor(p.vendor_id).name || ''; return [[n, n || '(no vendor)']]; }, val: p => vendor(p.vendor_id).name || '' },
+  job: { name: 'Job', opts: p => [[p.job_id || '', jobLabel(p.job_id) || '(no job)']], val: p => jobLabel(p.job_id) },
+  desc: { name: 'Description', opts: p => { const t = String(p.description || '').trim(); return [[t.toLowerCase(), t || '(blank)']]; }, val: p => p.description || '' },
+  orig: { name: 'Original', num: 1, opts: (p, t) => poBand(t.orig), val: (p, t) => t.orig },
+  chg: { name: 'Changes', num: 1, opts: (p, t) => [...(t.appr ? [['a', 'Approved changes', 1]] : []), ...(t.pend ? [['p', 'Pending changes', 2]] : []), ...(!t.appr && !t.pend ? [['n', 'No changes', 3]] : [])], val: (p, t) => t.appr },
+  rev: { name: 'Revised', num: 1, opts: (p, t) => poBand(t.revised), val: (p, t) => t.revised },
+  status: { name: 'Status', opts: p => [[p.status, STATUS[p.status][0], Object.keys(STATUS).indexOf(p.status)]], val: p => Object.keys(STATUS).indexOf(p.status) },
+  papers: { name: 'Papers', opts: p => { const d = D.files.some(f => f.po_id === p.id), i = D.invBy.has(p.id); return [d ? ['d', 'Has documents', 1] : ['nd', 'No documents', 2], i ? ['i', 'Has invoices', 3] : ['ni', 'No invoices', 4]]; }, val: p => (D.invBy.get(p.id) || []).length },
+};
+const poCmp = (a, b) => typeof a === 'number' && typeof b === 'number' ? a - b : String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: 'base' });
+function colMenu(at, f, base, hit, redraw) {   // the drop-down itself: sort, search, and tick what to see
+  const old = $('#colmenu'); if (old) { const same = old.dataset.k === at.dataset.col; old.shut(); if (same) return; }
+  const k = at.dataset.col, C = PO_COLS[k], el = document.createElement('div'); el.id = 'colmenu'; el.dataset.k = k; el.setAttribute('role', 'dialog'); el.setAttribute('aria-label', 'Filter ' + C.name);
+  const all = new Map(); for (const [p, t] of base.filter(x => hit(x, k))) for (const [v, l, o] of C.opts(p, t)) { const e = all.get(v); if (e) e.n++; else all.set(v, { v, l, o, n: 1 }); }
+  const list = [...all.values()].sort((a, b) => (a.o != null && b.o != null ? a.o - b.o : 0) || poCmp(a.l, b.l)), on = () => f.col[k] || (f.col[k] = new Set());
+  for (const v of f.col[k] || []) if (!all.has(v)) list.unshift({ v, l: { ...Object.fromEntries(D.jobs.map(j => [j.id, jobLabel(j.id)])) }[v] || v || '(blank)', n: 0 });
+  el.innerHTML = `<div class="row" style="gap:6px"><button type="button" class="sec sm" data-dir="1">${C.asc || (C.num ? 'Low to high' : 'A to Z')}</button><button type="button" class="sec sm" data-dir="-1">${C.desc || (C.num ? 'High to low' : 'Z to A')}</button></div>
+    ${list.length > 8 ? `<input id="cm-q" placeholder="Search ${esc(C.name.toLowerCase())}" autocomplete="off" style="margin-top:8px">` : ''}<div id="cm-list"></div><div class="row" style="justify-content:space-between;margin-top:8px"><button type="button" class="sec sm" id="cm-clear">Show all</button><button type="button" class="sm" id="cm-done">Done</button></div>`;
+  document.body.append(el);
+  const place = () => { const a = $(`[data-col="${k}"]`); if (!a) return; const b = a.getBoundingClientRect(); el.style.left = Math.max(8, Math.min(b.left, document.documentElement.clientWidth - el.offsetWidth - 8)) + window.scrollX + 'px'; el.style.top = b.bottom + 4 + window.scrollY + 'px'; };
+  const away = ev => { if (!el.contains(ev.target) && !ev.target.closest('[data-col]')) el.shut(); }, key = ev => { if (ev.key === 'Escape') { el.shut(); const a = $(`[data-col="${k}"]`); if (a) a.focus(); } };
+  el.shut = () => { el.remove(); document.removeEventListener('pointerdown', away); document.removeEventListener('keydown', key); };
+  document.addEventListener('pointerdown', away); document.addEventListener('keydown', key);
+  const draw = () => { const q = $('#cm-q', el) ? $('#cm-q', el).value.trim().toLowerCase() : '', hits = list.filter(x => !q || String(x.l).toLowerCase().includes(q)), few = hits.slice(0, 200), sel = f.col[k] || new Set();
+    $('#cm-list', el).innerHTML = (q && hits.length > 1 ? `<label><input type="checkbox" data-allhits ${hits.every(x => sel.has(x.v)) ? 'checked' : ''}><b>All ${hits.length} that match</b></label>` : '') + few.map(x => `<label><input type="checkbox" data-v="${list.indexOf(x)}" ${sel.has(x.v) ? 'checked' : ''}><span>${esc(x.l)}</span><span class="muted small">${x.n}</span></label>`).join('') + (hits.length > few.length ? `<p class="small muted">${(hits.length - few.length).toLocaleString()} more. Type above to find one.</p>` : '') + (hits.length ? '' : '<p class="small muted">Nothing matches.</p>');
+    const set = (vs, yes) => { const s = on(); vs.forEach(v => yes ? s.add(v) : s.delete(v)); if (!s.size) delete f.col[k]; redraw(); };
+    $$('[data-v]', el).forEach(c => c.onchange = () => { set([list[c.dataset.v].v], c.checked); const h = $('[data-allhits]', el); if (h) h.checked = hits.every(x => (f.col[k] || new Set()).has(x.v)); }); const h = $('[data-allhits]', el); if (h) h.onchange = () => { set(hits.map(x => x.v), h.checked); draw(); }; };
+  draw(); place(); if ($('#cm-q', el)) { $('#cm-q', el).oninput = draw; if (window.innerWidth > 700) $('#cm-q', el).focus({ preventScroll: true }); }
+  $$('[data-dir]', el).forEach(b => b.onclick = () => { f.sort = [k, +b.dataset.dir]; el.shut(); redraw(); });
+  $('#cm-clear', el).onclick = () => { delete f.col[k]; redraw(); draw(); }; $('#cm-done', el).onclick = () => el.shut();
+}
 function viewList() {
-  const f = A.f;
+  const f = A.f; f.col = f.col || {};
   $('#view').innerHTML = `<div class="card"><div class="row">
       <div class="grow"><label>Search</label><input id="f-q" placeholder="PO number, vendor or description" value="${esc(f.q)}"></div>
       <div><label>Status</label><select id="f-st"><option value="">All</option>${Object.entries(STATUS).map(([k, v]) => `<option value="${k}" ${f.status === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select></div>
@@ -226,17 +267,24 @@ function viewList() {
     </div>${D.pos.length && !D.inv.length ? `<div class="ai w" id="inv-hint" style="margin-top:12px"><b>Invoices:</b> ${esc(invHint())}</div>` : ''}</div><div class="card"><div class="tablewrap" id="list"></div></div>`;
   const draw = () => {
     const q = f.q.trim().toLowerCase();
-    const rows = D.pos.filter(p => (!f.status || p.status === f.status) && (!f.job || p.job_id === f.job)
-      && (!q || [p.po_no, vendor(p.vendor_id).name, p.description, jobLabel(p.job_id)].join(' ').toLowerCase().includes(q)));
-    let tot = 0; for (const p of rows) if (p.status !== 'void') tot += totals(p).revised;
+    const base = D.pos.filter(p => (!f.status || p.status === f.status) && (!f.job || p.job_id === f.job)
+      && (!q || [p.po_no, vendor(p.vendor_id).name, p.description, jobLabel(p.job_id)].join(' ').toLowerCase().includes(q))).map(p => [p, totals(p)]);
+    const hit = ([p, t], skip) => Object.entries(f.col).every(([k, set]) => k === skip || !set.size || PO_COLS[k].opts(p, t).some(o => set.has(o[0])));
+    const kept = base.filter(x => hit(x)); if (f.sort) { const C = PO_COLS[f.sort[0]], d = f.sort[1], key = new Map(kept.map(x => [x, C.val(...x)])); kept.sort((a, b) => d * poCmp(key.get(a), key.get(b))); }
+    const rows = kept.map(x => x[0]), T = new Map(base), on = Object.keys(f.col).filter(k => f.col[k].size);
+    let tot = 0; for (const p of rows) if (p.status !== 'void') tot += T.get(p).revised;
+    const th = k => { const C = PO_COLS[k], act = f.col[k] && f.col[k].size, so = f.sort && f.sort[0] === k; return `<th class="${C.num ? 'num' : ''}"><button type="button" class="colb${act ? ' on' : ''}" data-col="${k}" title="Filter or sort by ${C.name.toLowerCase()}">${C.name}${so ? (f.sort[1] > 0 ? ' ↑' : ' ↓') : ''} ▾</button></th>`; };
     const show = rows.slice(0, A.listN || 200);
-    $('#list').innerHTML = rows.length ? `<table><tr><th>PO no</th><th>Date</th><th>Vendor</th><th>Job</th><th>Description</th><th class="num">Original</th><th class="num">Changes</th><th class="num">Revised</th><th>Status</th></tr>
-      ${show.map(p => { const t = totals(p); return `<tr class="click" data-po="${p.id}"><td><b>${esc(p.po_no)}</b>${p.kind === 'sub' ? ' <span class="pill">Sub</span>' : ''}</td><td style="white-space:nowrap">${mdy(p.po_date)}</td><td>${esc(vendor(p.vendor_id).name || '')}</td><td>${esc(jobLabel(p.job_id))}</td><td>${esc(p.description || '')}${D.files.some(f => f.po_id === p.id) ? ` <span class="small muted" title="Documents attached">📎${D.files.filter(f => f.po_id === p.id).length}</span>` : ''}${D.invBy.has(p.id) ? ` <span class="small muted" title="Invoices">🧾${D.invBy.get(p.id).length}</span>` : ''}</td>
-        <td class="num">${money(t.orig)}</td><td class="num">${t.appr ? money(t.appr) : ''}${t.pend ? `<div class="small muted">${money(t.pend)} pending</div>` : ''}</td><td class="num"><b>${money(t.revised)}</b></td><td>${pill(p)}${deliveryPill(p)}</td></tr>`; }).join('')}
-      <tr><td colspan="7"><b>${rows.length.toLocaleString()} PO${rows.length === 1 ? '' : 's'}</b> <span class="muted small">(total leaves out void)</span></td><td class="num"><b>${money(tot)}</b></td><td></td></tr></table>`
-      : `<p class="muted">No purchase orders yet. Click <b>+ New PO</b> to start.${D.vendors.length ? '' : ' Add your vendors first under the Vendors tab.'}</p>`;
+    const names = k => { const seen = new Map(base.flatMap(([p, t]) => PO_COLS[k].opts(p, t)).map(o => [o[0], o[1]])), v = [...f.col[k]].map(x => seen.get(x) || (k === 'job' ? jobLabel(x) : x) || '(blank)'); return v.length > 2 ? `${v.length} picked` : v.join(' or '); };
+    $('#list').innerHTML = (on.length || f.sort ? `<div class="row" style="gap:6px;margin-bottom:8px;align-items:center">${on.map(k => `<button type="button" class="sec sm" data-colx="${k}" title="Take this filter off">${PO_COLS[k].name}: ${esc(names(k))} ✕</button>`).join('')}<button type="button" class="ghost sm" id="col-clear">Clear ${on.length ? 'filters' : 'sorting'}</button></div>` : '') + (D.pos.length ? `<table><tr>${Object.keys(PO_COLS).filter(k => k !== 'papers').map(th).join('')}${th('papers')}</tr>
+      ${show.map(p => { const t = T.get(p); return `<tr class="click" data-po="${p.id}"><td><b>${esc(p.po_no)}</b>${p.kind === 'sub' ? ' <span class="pill">Sub</span>' : ''}</td><td style="white-space:nowrap">${mdy(p.po_date)}</td><td>${esc(vendor(p.vendor_id).name || '')}</td><td>${esc(jobLabel(p.job_id))}</td><td>${esc(p.description || '')}</td>
+        <td class="num">${money(t.orig)}</td><td class="num">${t.appr ? money(t.appr) : ''}${t.pend ? `<div class="small muted">${money(t.pend)} pending</div>` : ''}</td><td class="num"><b>${money(t.revised)}</b></td><td>${pill(p)}${deliveryPill(p)}</td><td style="white-space:nowrap">${D.files.some(f => f.po_id === p.id) ? ` <span class="small muted" title="Documents attached">📎${D.files.filter(f => f.po_id === p.id).length}</span>` : ''}${D.invBy.has(p.id) ? ` <span class="small muted" title="Invoices">🧾${D.invBy.get(p.id).length}</span>` : ''}</td></tr>`; }).join('')}${rows.length ? '' : '<tr><td colspan="10" class="muted" style="padding:18px 6px">No POs match. Take a filter off to see more.</td></tr>'}
+      <tr><td colspan="7"><b>${rows.length.toLocaleString()} PO${rows.length === 1 ? '' : 's'}</b> <span class="muted small">(total leaves out void)</span></td><td class="num"><b>${money(tot)}</b></td><td></td><td></td></tr></table>`
+      : `<p class="muted">No purchase orders yet. Click <b>+ New PO</b> to start.${D.vendors.length ? '' : ' Add your vendors first under the Vendors tab.'}</p>`);
     if (rows.length > show.length) { $('#list').insertAdjacentHTML('beforeend', `<p class="small">Showing the first ${show.length.toLocaleString()}. Search or pick a job to narrow it down. <button type="button" class="sec sm" id="l-more">Show 500 more</button></p>`); $('#l-more').onclick = () => { A.listN = show.length + 500; draw(); }; }
     $$('[data-po]').forEach(tr => tr.onclick = () => openPo(tr.dataset.po));
+    $$('[data-col]').forEach(b => b.onclick = () => colMenu(b, f, base, hit, () => { A.listN = 0; draw(); }));
+    $$('[data-colx]').forEach(b => b.onclick = () => { delete f.col[b.dataset.colx]; draw(); }); if ($('#col-clear')) $('#col-clear').onclick = () => { f.col = {}; f.sort = null; draw(); };
   };
   $('#f-q').oninput = () => { A.listN = 0; f.q = $('#f-q').value; draw(); };
   $('#f-st').onchange = () => { f.status = $('#f-st').value; draw(); }; $('#f-job').onchange = () => { f.job = $('#f-job').value; draw(); };
@@ -1434,7 +1482,7 @@ function viewSub() {
   let last = '';
   $('#view').innerHTML = `<div class="card"><div class="row">
       ${all ? '<div class="grow"><h1 style="margin:0">Submittals by job</h1><div class="small muted">Click a job to see its submittals.</div></div>' : `<div><button type="button" class="sec sm" id="s-jobs">← All jobs</button><h1 style="margin:8px 0 0">${f.job === 'all' ? 'Every job' : esc(jobLabel(f.job))}</h1></div><div class="grow"><label>Search</label><input id="s-q" placeholder="Item, spec section, GC or govt number, vendor" value="${esc(f.q)}"></div>`}
-      <input type="file" id="s-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="s-imp" title="Brings in a job's submittal list from a file">Import…</button><button type="button" class="sec" id="s-csv">Download log (CSV)</button><button type="button" class="sec" id="s-print">Print log</button><button type="button" id="s-new">+ New submittal</button></div>
+      ${!all && f.job !== 'all' && D.dbv >= 52 ? '<button type="button" class="sec" id="s-fpdf" title="Copies of the specs and approved submittals that foremen can open on their phone">PDFs for foremen…</button>' : ''}<input type="file" id="s-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="s-imp" title="Brings in a job's submittal list from a file">Import…</button><button type="button" class="sec" id="s-csv">Download log (CSV)</button><button type="button" class="sec" id="s-print">Print log</button><button type="button" id="s-new">+ New submittal</button></div>
       ${all && D.dbv >= 51 ? `<p class="small" style="margin:10px 0 0">Foremen can look, but not change anything, at <b>${esc(location.origin + location.pathname.replace(/[^/]*$/, ''))}submittals</b> <button type="button" class="sec sm" id="s-flink">Copy link</button> <span class="muted">They sign in with the last 4 of their SSN and their PIN, and must be ticked as Foreman in the employee list.</span></p>` : ''}
       ${!all && inJob.length ? `<div class="row" style="gap:6px;margin-top:12px">${Object.entries(shows).map(([k, v]) => chip(k, v[0], inJob.filter(v[1]).length)).join('')}</div><div class="row" style="gap:6px;margin-top:8px">${Object.entries(SUB_ST).filter(([k]) => by(k)).map(([k, v]) => chip(k, v[0], by(k), v)).join('')}</div>
       <div class="small muted" style="margin-top:10px"><b>${done} of ${mine.length}</b> of ours approved</div><div style="height:10px;border-radius:9px;overflow:hidden;display:flex;background:#e2e8f0;margin-top:3px">${['approved', 'resubmit', 'submitted', 'with_gc', 'disapproved'].map(k => `<span style="width:${mine.length ? 100 * by(k) / mine.length : 0}%;background:${SUB_ST[k][1]}" title="${SUB_ST[k][0]}: ${by(k)}"></span>`).join('')}</div>` : ''}
@@ -1453,6 +1501,7 @@ function viewSub() {
       <h2 style="color:#1A4780;margin:0 0 4px">Submittal log</h2><div>${esc(S().company.split('\n')[0])} · ${job(f.job).id ? 'Job ' + esc(jobLabel(f.job)) : 'All jobs'}${all ? '' : ' · ' + esc(shows[f.show] ? shows[f.show][0] : SUB_ST[f.show][0])} · ${mdy(today())}</div>
       <table style="margin-top:10px"><thead><tr>${lr[0].slice(0, 13).map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead>${lr.slice(1).map((r, i) => `<tr style="background:${SUB_ST[rows[i].status][2]}">${r.slice(0, 13).map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</table>
       <script>setTimeout(function(){print()},300)<\/script></body></html>`); w.document.close(); };
+  if ($('#s-fpdf')) $('#s-fpdf').onclick = () => foremanPdfs(f.job);
   if ($('#s-flink')) $('#s-flink').onclick = async () => { try { await navigator.clipboard.writeText(location.origin + location.pathname.replace(/[^/]*$/, '') + 'submittals'); toast('Link copied', 'ok'); } catch (e) { toast('Could not copy. Select the link and copy it.', 'bad', 5000); } };
   $('#s-imp').onclick = () => { $('#s-imp-file').value = ''; $('#s-imp-file').click(); };
   $('#s-imp-file').onchange = async ev => { const fl = ev.target.files[0]; if (!fl) return; let list; try { list = JSON.parse(await fl.text()); if (!Array.isArray(list) || !list.length || list.some(x => !x || !x.spec || x.item == null || !x.title)) throw 0; } catch (e) { return toast('That file is not a submittal import file.', 'bad', 5000); } subImport(list); };
@@ -1538,12 +1587,60 @@ function subLoad(list) {
       m.close(); await refresh(); toast(`${n} file${n === 1 ? '' : 's'} loaded`, 'ok', 5000);
     } catch (e) { btn.disabled = false; btn.textContent = 'Load the rest'; err(`Stopped after ${n} of ${found.length}: ${errMsg(e)}`); await loadAll(); } };
 }
+// Copies for foremen: the spec sections, and approved submittals out of the job's Approved folders, so a phone can open them without a Microsoft sign-in.
+const fpLow = u => { try { return decodeURIComponent(u.split(/[?#]/)[0]).toLowerCase(); } catch (e) { return ''; } }, fpOk = u => /\/approved[^/]*\//.test(fpLow(u)), fpFolder = u => { try { return (decodeURIComponent(u.split(/[?#]/)[0]).match(/\/1 Jobs in Progress\/([^/]+)\//i) || [])[1] || ''; } catch (e) { return ''; } };
+function fpNeed(jobId) {
+  const specs = new Map(), subs = new Map();
+  for (const x of D.sub.filter(x => x.job_id === jobId && jobOurs(x))) {
+    if (subLink(x.spec_url) && !D.specf.some(f => f.job_id === jobId && f.spec === x.spec && f.src_url === x.spec_url)) specs.set(x.spec, x.spec_url);
+    if (x.status === 'approved' || x.status === 'resubmit') for (const w of subLinks(x)) if (fpOk(w) && !D.subf.some(f => f.submittal_id === x.id && f.src_url === w)) subs.set(w, (subs.get(w) || []).concat(x));
+  }
+  return { specs, subs };
+}
+function foremanPdfs(jobId) {
+  const { specs, subs } = fpNeed(jobId), folder = fpFolder([...specs.values(), ...subs.keys()][0] || ''), can = 'webkitdirectory' in document.createElement('input') && !/iPhone|iPad|Android/i.test(navigator.userAgent);
+  const has = D.specf.filter(f => f.job_id === jobId).length, hasSub = new Set(D.subf.filter(f => f.src_url && (D.sub.find(x => x.id === f.submittal_id) || {}).job_id === jobId).map(f => f.path)).size;
+  const m = modal(`<h2>PDFs for foremen</h2><p>Foremen can open these on their phone with just their PIN. Now on <b>${esc(jobLabel(jobId))}</b>: ${has} spec section${has === 1 ? '' : 's'}, ${hasSub} approved submittal${hasSub === 1 ? '' : 's'}.</p>
+    ${!specs.size && !subs.size ? '<p><b>Nothing is waiting to be added.</b></p>' : !can ? '<p>Do this one on a computer that has the job folder. Phones and iPads cannot pick a folder.</p>' : `<label style="font-weight:400"><input type="checkbox" id="fp-spec" ${specs.size ? 'checked' : 'disabled'}> Spec sections (${specs.size} to add)</label><label style="font-weight:400"><input type="checkbox" id="fp-sub" ${subs.size ? 'checked' : 'disabled'}> Approved submittals (${subs.size} to add)</label>
+    <p class="ai w"><b>Leave out anything marked CUI or Controlled</b> unless the GC says it is OK to copy it here. You can untick files after you choose the folder.</p>
+    <p class="small">Pick the job's own folder: <b>${esc(folder)}</b>, inside 1 Jobs in Progress. Your browser may ask if you want to upload everything in it. Say yes: only the files on this list are sent, and nothing in the folder is changed.</p>`}
+    <div id="fp-info" class="small"></div><div class="err" id="fp-err"></div><input type="file" id="fp-dir" webkitdirectory multiple hidden>
+    <div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close id="fp-no">Close</button>${can && (specs.size || subs.size) ? '<button type="button" id="fp-pick">Choose the folder…</button><button type="button" id="fp-go" hidden></button>' : ''}</div>`);
+  if (!$('#fp-pick', m.el)) return;
+  const err = t => { $('#fp-err', m.el).textContent = t || ''; }, go = $('#fp-go', m.el), pick = $('#fp-pick', m.el), tick = [$('#fp-spec', m.el), $('#fp-sub', m.el)]; let files = null, found = [], off = new Set(), stop = false, running = false, used = null;
+  $('#fp-no', m.el).onclick = () => { stop = true; if (!running) m.close(); else $('#fp-no', m.el).textContent = 'Stopping…'; };
+  const work = () => { if (!files) return; err(); found = []; const none = [], big = [], jobDir = '/' + folder.toLowerCase() + '/';
+    const at = new Map(); for (const f of files) { const p = '/' + f.webkitRelativePath.toLowerCase(), i = p.indexOf(jobDir); if (i >= 0) at.set(p.slice(i), f); }
+    if (!at.size) { $('#fp-info', m.el).innerHTML = ''; go.hidden = true; return err(`That is not the job's folder. Pick the one named ${folder}.`); }
+    const look = (u, x) => { const p = fpLow(u), i = p.indexOf(jobDir), f = i >= 0 && at.get(p.slice(i)); if (!f) none.push(subLinkName(u)); else if (f.size > SUB_PART) big.push(f.name); else { all.push({ f, u, ...x }); if (!off.has(u)) found.push({ f, u, ...x }); } }, all = [];
+    if (tick[0].checked) for (const [spec, u] of specs) look(u, { spec }); if (tick[1].checked) for (const [u, list] of subs) look(u, { list });
+    const mb = found.reduce((t, x) => t + x.f.size, 0), over = found.length && used != null && used + mb > 950 * 1048576;
+    const wasOpen = !!($('#fp-files', m.el) || {}).open, y = wasOpen ? $('#fp-files > div', m.el).scrollTop : 0;
+    $('#fp-info', m.el).innerHTML = `<p><b>${found.length} file${found.length === 1 ? '' : 's'} to add</b>, ${fileSize(mb)}.${used != null ? ` The program holds ${fileSize(used)} now, so this makes ${fileSize(used + mb)}.` : ''}</p>${all.length ? `<details id="fp-files" ${wasOpen ? 'open' : ''}><summary><b>See the files, or untick any to leave out</b></summary><div style="max-height:220px;overflow:auto">${all.map((x, i) => `<label style="font-weight:400;margin:4px 0"><input type="checkbox" data-fp="${i}" ${off.has(x.u) ? '' : 'checked'}> ${esc(x.f.name)} <span class="muted">${fileSize(x.f.size)}</span></label>`).join('')}</div></details>` : ''}${over ? '<p class="ai w"><b>That is too much for the free Supabase plan</b>, which holds about 1 GB. Going over can get the time clock restricted. Untick Approved submittals, or move to the Pro plan first.<label style="font-weight:400"><input type="checkbox" id="fp-pro"> We are on the Pro plan</label></p>' : ''}
+      ${big.length ? `<p>Over 45 MB, so they stay on the shared drive: ${big.map(esc).join('; ')}</p>` : ''}${none.length ? `<details><summary>${none.length} not found in that folder</summary>${none.map(esc).join('<br>')}</details>` : ''}`;
+    if (wasOpen && $('#fp-files > div', m.el)) $('#fp-files > div', m.el).scrollTop = y; $$('[data-fp]', m.el).forEach(c => c.onchange = () => { const u = all[c.dataset.fp].u; if (c.checked) off.delete(u); else off.add(u); work(); });
+    go.hidden = !found.length; go.disabled = !!over; go.textContent = `Add ${found.length} file${found.length === 1 ? '' : 's'}`; pick.className = 'sec'; if (over) $('#fp-pro', m.el).onchange = ev => { go.disabled = !ev.target.checked; }; };
+  tick.forEach(t => t.onchange = work); pick.onclick = () => { $('#fp-dir', m.el).value = ''; $('#fp-dir', m.el).click(); };
+  $('#fp-dir', m.el).onchange = async ev => { files = [...ev.target.files]; const u = await sb.rpc('po_storage_used'); used = u.error || u.data == null ? null : Number(u.data); work(); };
+  go.onclick = async () => { running = true; go.disabled = pick.disabled = true; [...tick, ...$$('[data-fp]', m.el)].forEach(t => t.disabled = true); err(); let n = 0; const bad = [];
+    for (const x of found) { if (stop) break; go.textContent = `Adding ${n + bad.length + 1} of ${found.length}…`;
+      try { if (x.spec) await specPut(x.f, jobId, x.spec, x.u); else await subPut(x.f, x.list.map(y => y.id), x.list[0].id, subLinkName(x.u), x.u); n++; } catch (e) { bad.push(`${x.f.name}: ${errMsg(e)}`); if (bad.length >= 5) break; } }
+    running = false; await refresh();
+    if (!bad.length) { m.close(); return toast(`${n} file${n === 1 ? '' : 's'} added for foremen`, 'ok', 5000); }
+    go.hidden = true; pick.hidden = true; $('#fp-no', m.el).textContent = 'Close'; $('#fp-info', m.el).innerHTML = ''; err(`${n} added. These did not go up: ${bad.join('; ')}. Open this again to add the rest.`); };
+}
+async function specPut(f, jobId, spec, src) {
+  const old = D.specf.find(x => x.job_id === jobId && x.spec === spec), id = crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random().toString(36).slice(2), path = `spec/${jobId}/${id}-${f.name.replace(/[^\w.\- ]+/g, '_').slice(-120)}`;
+  const up = await sb.storage.from(BUCKET).upload(path, f, { contentType: 'application/pdf', upsert: false }); if (up.error) throw up.error;
+  const w = await sb.from('spec_files').upsert({ job_id: jobId, spec, name: f.name.slice(0, 200), path, size: f.size, src_url: src }, { onConflict: 'job_id,spec' }); if (w.error) { await sb.storage.from(BUCKET).remove([path]); throw w.error; }
+  if (old) await sb.storage.from(BUCKET).remove([old.path]);
+}
 // Puts one file in storage (in pieces when it is big) and hangs it on each submittal it covers.
-async function subPut(f, ids, home, name) {
+async function subPut(f, ids, home, name, src) {
   const safe = name.replace(/[^\w.\- ]+/g, '_').slice(-120), path = `sub/${home}/${(crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random().toString(36).slice(2))}-${safe}`, parts = Math.ceil(f.size / SUB_PART) || 1, put = [];
   const mime = f.type || (/\.pdf$/i.test(name) ? 'application/pdf' : 'application/octet-stream');
   try { for (let i = 0; i < parts; i++) { const p = parts === 1 ? path : `${path}.${i + 1}`, up = await sb.storage.from(BUCKET).upload(p, parts === 1 ? f : f.slice(i * SUB_PART, (i + 1) * SUB_PART, mime), { contentType: mime, upsert: false }); if (up.error) throw up.error; put.push(p); }
-    must(await sb.from('submittal_files').insert(ids.map(id => ({ submittal_id: id, name: name.slice(0, 200), path, parts, size: f.size, mime }))));
+    must(await sb.from('submittal_files').insert(ids.map(id => ({ submittal_id: id, name: name.slice(0, 200), path, parts, size: f.size, mime, ...(src ? { src_url: src } : {}) }))));
   } catch (e) { if (put.length) await sb.storage.from(BUCKET).remove(put); throw e; }
 }
 const subPaths = x => x.parts > 1 ? Array.from({ length: x.parts }, (_, i) => `${x.path}.${i + 1}`) : [x.path];
