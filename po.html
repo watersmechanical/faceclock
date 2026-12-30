@@ -35,6 +35,8 @@
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:0 14px; }
   .muted { color:var(--muted); } .small { font-size:13px; } .num { text-align:right; font-variant-numeric:tabular-nums; }
   .err { color:var(--bad); font-weight:600; min-height:1em; margin-top:8px; }
+  button.drop { display:block; width:100%; background:#f8fafc; color:inherit; border:2px dashed #94a3b8; border-radius:12px; padding:18px 12px; text-align:center; font-weight:400; margin:0 0 10px; }
+  .row > button.drop { width:auto; margin:0; min-width:200px; } button.drop.over, .over button.drop { border-color:#2563eb; background:#eff6ff; }
   table { width:100%; border-collapse:collapse; } td, th { text-align:left; padding:7px 6px; border-bottom:1px solid var(--line); vertical-align:top; }
   th { font-size:12px; text-transform:uppercase; letter-spacing:.03em; color:var(--muted); }
   tr.click { cursor:pointer; } tr.click:hover { background:#f8fafc; }
@@ -613,6 +615,7 @@ function docsCard(po, coNo) {
   const files = D.files.filter(f => f.po_id === po.id && f.co_no === coNo);
   return `<div class="card" id="docs"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Documents</h2><input type="file" id="doc-file" multiple hidden><button type="button" id="doc-add">+ Attach files</button></div>
     <p class="small muted" style="margin:4px 0 8px">Quotes, drawings, signed copies, emails. Up to 25 MB each. Only office logins can open them.</p>
+    <div class="row" style="gap:10px;margin-bottom:10px"><button type="button" class="drop grow" id="doc-drop"><b>Drag documents here</b><br><span class="small">or click to choose</span></button>${coNo === 0 ? '<button type="button" class="drop grow" id="doc-tk"><b>Drag delivery tickets here</b><br><span class="small">or click to choose</span></button>' : ''}</div>
     ${files.length ? `<table>${files.map(f => `<tr><td><a href="#" data-open="${f.id}"><b>${esc(f.name)}</b></a></td><td class="small muted">${fileSize(f.size)}</td><td class="small muted">${esc(String(f.uploaded_by || '').split('@')[0])} ${mdy(f.uploaded_at)}</td><td class="num"><button type="button" class="ghost sm" data-rm="${f.id}">Remove</button></td></tr>`).join('')}</table>` : '<p class="muted" style="margin:0">Nothing attached yet.</p>'}
     ${coNo === 0 && ticketsOf(po.id).length ? `<h3>Delivery tickets</h3>${ticketsOf(po.id).map(t => `<div class="small" style="margin:4px 0">${esc(stamp(t.created_at))} · ${esc(t.employee_name || '')} · ${t.problem ? '<span class="pill warn">Missing or damaged</span>' : 'Everything arrived'}${t.note ? ' · ' + esc(t.note) : ''} · <a href="#" data-tkv="${t.id}">View</a></div>`).join('')}` : ''}
     <div class="err" id="doc-err"></div></div>`;
@@ -622,8 +625,8 @@ function wireDocs(po, coNo) {
   const err = t => { $('#doc-err').textContent = t || ''; };
   $('#doc-add').onclick = () => $('#doc-file').click();
   $$('[data-tkv]').forEach(a => a.onclick = ev => { ev.preventDefault(); viewTicket(D.tickets.find(t => t.id === a.dataset.tkv)); });
-  $('#doc-file').onchange = async e => {
-    const files = [...e.target.files]; if (!files.length) return; err();
+  const again = () => { const h = $('#docs'); if (h) { h.outerHTML = docsCard(po, coNo); wireDocs(po, coNo); } };   // only this card, so nothing being typed on the PO is lost
+  const attach = async files => { if (!files.length || $('#doc-add').disabled) return; err();
     const big = files.find(f => f.size > MAX_FILE); if (big) return err(`"${big.name}" is over 25 MB.`);
     $('#doc-add').disabled = true; let done = 0;
     try {
@@ -634,8 +637,10 @@ function wireDocs(po, coNo) {
       }
       toast(`${done} file${done === 1 ? '' : 's'} attached`, 'ok');
     } catch (x) { toast(/bucket/i.test(errMsg(x)) ? 'Document storage is not set up yet. Run the database update again.' : errMsg(x), 'bad', 6000); }
-    await loadAll(); openPo(po.id, coNo || undefined);
+    await loadAll(); again();
   };
+  $('#doc-file').onchange = e => attach([...e.target.files]); $('#doc-drop').onclick = () => $('#doc-file').click(); dropOn($('#doc-drop'), attach);
+  if ($('#doc-tk')) { $('#doc-tk').onclick = () => ticketForm({ po, done: again }); dropOn($('#doc-tk'), l => ticketForm({ po, files: l, done: again })); }
   $$('[data-open]').forEach(a => a.onclick = async ev => { ev.preventDefault(); const f = D.files.find(x => x.id === a.dataset.open);
     const w = window.open('', '_blank'); const r = await sb.storage.from(BUCKET).createSignedUrl(f.path, 300);
     if (r.error) { if (w) w.close(); return err(errMsg(r.error)); } if (w) w.location = r.data.signedUrl; else location.href = r.data.signedUrl; });
@@ -1087,6 +1092,19 @@ function deliveryPill(po) {
   const ts = ticketsOf(po.id); if (!ts.length) return '';
   return ts.some(t => t.problem) ? ' <span class="pill warn" title="A delivery ticket says something was missing or damaged">Delivery problem</span>' : ` <span class="pill blue" title="Delivery tickets sent in from the field">${ts.length} delivery ticket${ts.length === 1 ? '' : 's'}</span>`;
 }
+/* ---------- drag and drop from the computer ---------- */
+const isTicketFile = f => f.type === 'application/pdf' || /^image\//.test(f.type) || /\.(pdf|jpe?g|png|webp|gif|heic|heif)$/i.test(f.name);
+const hasFiles = ev => !!ev.dataTransfer && [...(ev.dataTransfer.types || [])].includes('Files');
+function dropOn(el, onFiles) {
+  if (!el) return; let n = 0; const off = () => { n = 0; el.classList.remove('over'); };
+  el.addEventListener('dragenter', ev => { if (!hasFiles(ev)) return; ev.preventDefault(); n++; el.classList.add('over'); });
+  el.addEventListener('dragover', ev => { if (!hasFiles(ev)) return; ev.preventDefault(); ev.stopPropagation(); ev.dataTransfer.dropEffect = 'copy'; });
+  el.addEventListener('dragleave', ev => { if (hasFiles(ev) && --n <= 0) off(); });
+  el.addEventListener('drop', ev => { ev.preventDefault(); ev.stopPropagation(); off(); const items = [...(ev.dataTransfer.items || [])], dirs = items.some(x => x.webkitGetAsEntry && (x.webkitGetAsEntry() || {}).isDirectory), l = [...ev.dataTransfer.files].filter(f => f.size || f.type);
+    if (dirs) toast('Open the folder and drag the files inside it.', 'bad', 6000); else if (!l.length) toast('That could not be dropped here. Save it to your computer first, then drag it in.', 'bad', 7000); else onFiles(l); });
+}
+// A file dropped beside the box would make the browser leave this page, so stop that.
+['dragover', 'drop'].forEach(k => window.addEventListener(k, ev => { if (hasFiles(ev)) { ev.preventDefault(); if (k === 'dragover') ev.dataTransfer.dropEffect = 'none'; } }));
 function b64Blob(b64, mime) { const bin = atob(b64), a = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) a[i] = bin.charCodeAt(i); return new Blob([a], { type: mime }); }
 // Moves a matched ticket's photos out of the inbox and into the PO's documents.
 async function fileTicket(t) {
@@ -1150,40 +1168,61 @@ function findPoByNumbers(nums) {
 }
 // The office adds a delivery ticket that came by email, fax or hand.
 const pickPos = () => { const d = new Date(Date.now() - 180 * 864e5).toISOString().slice(0, 10); return D.pos.filter(p => p.status !== 'void' && (!p.imported || p.po_date >= d)); };   // imported POs over 6 months old would only make the list long
-function ticketForm() {
-  const pos = pickPos(), files = [];
-  const m = modal(`<h2>Add a delivery ticket</h2>
-    <label>Ticket (photos or a PDF, up to 4 files)</label><input type="file" id="tf-file" accept="image/*,application/pdf,.pdf" multiple><div class="small muted" id="tf-names"></div>
+// opts.files: files dropped or picked already. opts.po: the PO they are for.
+function ticketForm(opts = {}) {
+  const pos = pickPos(), files = [], P = opts.po; if (P && !pos.some(p => p.id === P.id)) pos.unshift(P);
+  const m = modal(`<h2 id="tf-h">Add a delivery ticket</h2>
+    <input type="file" id="tf-file" accept="image/*,application/pdf,.pdf" multiple hidden><button type="button" class="drop" id="tf-drop"><b>Drag tickets here</b><br><span class="small">or click to choose them. PDFs, scans or photos, up to 6 MB each.</span></button><div id="tf-names"></div>
+    <div id="tf-one" hidden><label style="font-weight:400"><input type="radio" name="tf-how" value="each" checked style="width:auto"> Each file is its own ticket</label><label style="font-weight:400"><input type="radio" name="tf-how" value="pages" style="width:auto"> These are the pages of one ticket</label></div>
     <div class="grid"><div><label>PO</label><select id="tf-po"><option value="">${D.ai.has_key ? 'Let the reader find the PO number' : 'Not sure yet'}</option>${pos.map(p => `<option value="${p.id}">${esc(p.po_no)} · ${esc(vendor(p.vendor_id).name || '')}${p.description ? ' · ' + esc(p.description) : ''}</option>`).join('')}</select></div>
-      <div><label>Job</label><select id="tf-job"><option value="">—</option>${D.jobs.filter(j => j.active).map(j => `<option value="${j.id}">${esc(jobLabel(j.id))}</option>`).join('')}</select></div></div>
-    <label>Did everything arrive in good shape?</label><select id="tf-ok"><option value="yes">Yes, all of it</option><option value="no">No, something is missing or damaged</option></select>
+      <div><label>Job</label><select id="tf-job"><option value="">—</option>${D.jobs.filter(j => j.active || (P && j.id === P.job_id)).map(j => `<option value="${j.id}">${esc(jobLabel(j.id))}</option>`).join('')}</select></div></div>
+    <label id="tf-okl">Did everything arrive in good shape?</label><select id="tf-ok"><option value="yes">Yes, all of it</option><option value="no">No, something is missing or damaged</option></select>
     <label>Note</label><input id="tf-note" maxlength="500" placeholder="Optional. Required if something is missing or damaged.">
     <div class="err" id="tf-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="tf-go">Add ticket</button></div>`);
-  const q = id => $('#' + id, m.el), err = t => { q('tf-err').textContent = t || ''; };
+  const q = id => $('#' + id, m.el), err = t => { q('tf-err').textContent = t || ''; }; let busy = false;
+  const onePage = () => files.length > 1 && files.length <= 4 && $('[name=tf-how][value=pages]', m.el).checked, count = () => (onePage() ? 1 : files.length);
+  const draw = () => {
+    q('tf-names').innerHTML = files.map((f, i) => `<div class="row small" style="gap:8px;align-items:center;margin-top:6px"><span class="grow" style="overflow-wrap:anywhere">${esc(f.name)}${f.bad ? `<div class="err" style="margin:0">${esc(f.bad)}</div>` : ''}</span><button type="button" class="ghost sm" data-x="${i}" aria-label="Take out ${esc(f.name)}">Take out</button></div>`).join('');
+    $$('[data-x]', q('tf-names')).forEach(b => b.onclick = () => { if (busy) return; files.splice(+b.dataset.x, 1); err(); draw(); });
+    q('tf-one').hidden = files.length < 2 || files.length > 4; const n = count();
+    q('tf-h').textContent = n > 1 ? `Add ${n} delivery tickets` : 'Add a delivery ticket'; q('tf-go').textContent = n > 1 ? `Add ${n} tickets` : 'Add ticket'; q('tf-okl').textContent = n > 1 ? 'Did everything on all of these arrive in good shape?' : 'Did everything arrive in good shape?';
+  };
+  const add = l => { if (busy) return; err(); const no = []; for (const f of l) { if (!isTicketFile(f)) { no.push(`${f.name}: only PDFs and pictures work here.`); continue; } if (/pdf/i.test(f.type || f.name) && f.size > AI_MAX) { no.push(`${f.name}: over 6 MB. Save a smaller PDF.`); continue; } if (!files.some(x => x.name === f.name && x.size === f.size && x.lastModified === f.lastModified)) files.push(f); } if (files.length > 40) { files.length = 40; no.push('Up to 40 at a time. Add the rest after these.'); } err(no.join(' ')); draw(); };
+  $$('[name=tf-how]', m.el).forEach(r => r.onchange = draw);
   q('tf-po').onchange = () => { const p = D.pos.find(x => x.id === q('tf-po').value); if (p && p.job_id) q('tf-job').value = p.job_id; };
-  q('tf-file').onchange = () => { files.length = 0; files.push(...q('tf-file').files); q('tf-names').textContent = files.map(f => f.name).join(', '); };
+  q('tf-drop').onclick = () => q('tf-file').click(); q('tf-file').onchange = () => { const l = [...q('tf-file').files]; q('tf-file').value = ''; add(l); };
+  dropOn(m.el, add);
+  if (P) { q('tf-po').value = P.id; q('tf-po').onchange(); }
+  add(opts.files || []);
   q('tf-go').onclick = async () => {
-    err(); const note = q('tf-note').value.trim(), problem = q('tf-ok').value === 'no', poId = q('tf-po').value || null;
+    err(); const note = q('tf-note').value.trim(), problem = q('tf-ok').value === 'no', poId = q('tf-po').value || null, job = q('tf-job').value || null;
     if (!files.length) return err('Choose the ticket file first.');
-    if (files.length > 4) return err('Up to 4 files at a time.');
     if (problem && !note) return err('Say what is missing or damaged.');
-    q('tf-go').disabled = true; const say = t => { q('tf-go').textContent = t; };
-    try {
-      say('Saving…'); const pages = [];
-      for (const f of files) { const d = await fileForAi(f); pages.push({ mime: d.media, data: d.data }); }
-      const who = 'Office' + ($('#who').textContent ? ' (' + $('#who').textContent.split('@')[0] + ')' : '');
-      const t = must(await sb.from('po_tickets').insert({ employee_name: who, job_id: q('tf-job').value || null, note: note || null, problem, po_id: poId, matched_by: poId ? 'office' : null }).select('*').single());
-      for (let i = 0; i < pages.length; i++) must(await sb.from('po_ticket_pages').insert({ ticket_id: t.id, page_no: i + 1, mime: pages[i].mime, data: pages[i].data }));
-      let found = null, msg = 'Ticket added';
-      if (!poId && D.ai.has_key) {
-        say('Looking for the PO number…');
-        try { const r = await askClaude(files[0], null, TICKET_PROMPT); found = findPoByNumbers(r.po_numbers);
-          must(await sb.from('po_tickets').update({ read: r, read_at: new Date().toISOString(), po_id: found ? found.id : null, matched_by: found ? 'reader' : null, job_id: t.job_id || (found && found.job_id) || null }).eq('id', t.id));
-          msg = found ? `Ticket added and matched to PO ${found.po_no}` : 'Ticket added. No PO number could be matched, so it is waiting for you to pick the PO.';
-        } catch (x) { msg = 'Ticket added, but it could not be read: ' + errMsg(x); }
-      } else if (poId) msg = 'Ticket added to PO ' + (D.pos.find(p => p.id === poId) || {}).po_no;
-      m.close(); A.tk = found || poId ? 'all' : 'need'; await refresh(); toast(msg, found || poId ? 'ok' : '', 6000);
-    } catch (x) { q('tf-go').disabled = false; say('Add ticket'); err(errMsg(x)); }
+    const who = 'Office' + ($('#who').textContent ? ' (' + $('#who').textContent.split('@')[0] + ')' : ''), sets = onePage() ? [[...files]] : files.map(f => [f]), all = sets.length; let done = 0, matched = 0, unread = 0, last = null; const failed = [];
+    busy = true; $$('button,select,input', m.el).forEach(x => x.disabled = true); const say = () => { q('tf-go').textContent = all > 1 ? `Adding ${Math.min(done + failed.length + 1, all)} of ${all}…` : !poId && D.ai.has_key ? 'Looking for the PO number…' : 'Saving…'; }; say();
+    const one = async set => {
+      let t = null;
+      try {
+        const pages = []; for (const f of set) { f.bad = ''; pages.push(await fileForAi(f)); }
+        t = must(await sb.from('po_tickets').insert({ employee_name: who, job_id: job, note: note || null, problem, po_id: null, matched_by: null }).select('*').single());
+        for (let i = 0; i < pages.length; i++) must(await sb.from('po_ticket_pages').insert({ ticket_id: t.id, page_no: i + 1, mime: pages[i].media, data: pages[i].data }));
+        if (poId) must(await sb.from('po_tickets').update({ po_id: poId, matched_by: 'office' }).eq('id', t.id));   // only once its pages are saved, so it is never filed empty
+      } catch (x) { if (t) await sb.from('po_tickets').delete().eq('id', t.id).then(() => { }, () => { }); set[0].bad = errMsg(x); failed.push(...set); say(); return; }
+      if (poId) matched++;
+      else if (D.ai.has_key) {
+        try { const r = await askClaude(set[0], null, TICKET_PROMPT), found = findPoByNumbers(r.po_numbers); if (found) { matched++; last = found; }
+          must(await sb.from('po_tickets').update({ read: r, read_at: new Date().toISOString(), po_id: found ? found.id : null, matched_by: found ? 'reader' : null, job_id: job || (found && found.job_id) || null }).eq('id', t.id));
+        } catch (x) { unread++; last = null; set.why = errMsg(x); if (all === 1) failed.why = set.why; }
+      }
+      done++; say();
+    };
+    const queue = [...sets], run = async () => { while (queue.length) await one(queue.shift()); }; await Promise.all([run(), run(), run()]);   // three at a time
+    const wait = done - matched; if (poId) last = D.pos.find(p => p.id === poId);
+    const msg = !done ? '' : all === 1 ? (matched ? `Ticket added ${poId ? 'to' : 'and matched to'} PO ${last.po_no}` : failed.why ? 'Ticket added, but it could not be read: ' + failed.why : D.ai.has_key ? 'Ticket added. No PO number could be matched, so it is waiting for you to pick the PO.' : 'Ticket added. Pick its PO when you are ready.') : `${done} ticket${done === 1 ? '' : 's'} added. ${matched ? `${matched} on ${matched === 1 ? 'its PO' : 'their POs'}. ` : ''}${wait ? `${wait} waiting for you to pick the PO${unread ? ` (${unread} could not be read)` : ''}.` : ''}`;
+    busy = false;
+    if (done) { if (!P) A.tk = wait ? 'need' : 'all'; await loadAll().catch(() => { }); if (!P) render(); else if (opts.done) opts.done(); toast(msg, wait ? '' : 'ok', 8000); }
+    if (!failed.length) return m.close();
+    $$('button,select,input', m.el).forEach(x => x.disabled = false); files.length = 0; files.push(...failed); draw(); err(`${done ? 'The ones listed were not added. ' : 'Not added. '}Take them out or try again.`);
   };
 }
 function ticketRead(t) {
@@ -1205,7 +1244,8 @@ function viewTickets() {
   $('#view').innerHTML = `<div class="card"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Delivery tickets</h2>
       <select id="tk-f" style="width:auto"><option value="need" ${A.tk === 'need' ? 'selected' : ''}>Need a PO (${need})</option><option value="prob" ${A.tk === 'prob' ? 'selected' : ''}>Missing or damaged (${D.tickets.filter(t => t.problem).length})</option><option value="all" ${A.tk === 'all' ? 'selected' : ''}>All (${D.tickets.length})</option></select>
       <button type="button" class="sm" id="tk-add">+ Add a ticket</button><a class="btnlink" href="ticket.html" target="_blank" rel="noopener" title="Opens the page foremen use to send a ticket from their phone">Open the foreman upload page</a><button type="button" class="sec sm" id="tk-re">Refresh</button></div>
-    <p class="small muted" style="margin:6px 0 10px">The office can add one here with <b>+ Add a ticket</b>. Foremen send these from <b>${esc(location.origin + location.pathname.replace(/[^/]*$/, ''))}ticket.html</b>. A ticket with a PO number that can be read is put on that PO's documents by itself. The rest wait here.</p>
+    <p class="small muted" style="margin:6px 0 10px">Foremen send these from <b>${esc(location.origin + location.pathname.replace(/[^/]*$/, ''))}ticket.html</b>. A ticket with a PO number that can be read is put on that PO's documents by itself. The rest wait here.</p>
+    <button type="button" class="drop" id="tk-drop"><b>Drag delivery tickets here from your computer</b><br><span class="small">or click to choose them. You can add several at once.</span></button>
     ${rows.length ? `<div class="tablewrap"><table><tr><th>Sent</th><th>Job</th><th>On the ticket</th><th>From the foreman</th><th>PO</th><th></th></tr>${rows.map(t => { const po = D.pos.find(p => p.id === t.po_id); return `<tr data-tk="${t.id}">
       <td><b>${esc(stamp(t.created_at))}</b><div class="small muted">${esc(t.employee_name || '')}</div></td><td>${esc(jobLabel(t.job_id))}</td><td class="small">${ticketRead(t)}</td>
       <td class="small">${t.problem ? '<span class="pill warn">Missing or damaged</span><br>' : 'Everything arrived'}${t.note ? `${t.problem ? '' : '<br>'}${esc(t.note)}` : ''}</td>
@@ -1216,7 +1256,7 @@ function viewTickets() {
   const err = x => { $('#tk-err').textContent = x ? errMsg(x) : ''; };
   $('#tk-f').onchange = () => { A.tk = $('#tk-f').value; render(); };
   $('#tk-re').onclick = async () => { $('#tk-re').disabled = true; try { await refresh(); } catch (e) { err(e); } };
-  $('#tk-add').onclick = () => ticketForm();
+  $('#tk-add').onclick = $('#tk-drop').onclick = () => ticketForm(); dropOn($('#view .card'), l => ticketForm({ files: l }));
   $$('[data-tk]').forEach(tr => { const t = D.tickets.find(x => x.id === tr.dataset.tk);
     $('[data-view]', tr).onclick = () => viewTicket(t);
     if ($('[data-chg]', tr)) $('[data-chg]', tr).onclick = ev => { ev.preventDefault(); $('[data-pick]', tr).hidden = false; };
