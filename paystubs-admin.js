@@ -28,6 +28,9 @@
     return new RegExp(`\\b(?:${f}(?: [A-Z]+)? ${l}|${l}(?: [A-Z]+)? ${f})\\b`);
   }
   const codeRx = c => { c = norm(c); return c ? new RegExp(`\\b(?:EMPLOYEE|EMP|EE)(?: (?:NUMBER|NO|NUM|ID|CODE))? 0*${rx(c.replace(/^0+(?=.)/, ''))}\\b`) : null; };
+  // A former employee can share a name with someone here now. A different number or middle initial on the stub means a person has to look.
+  const otherNo = (p, t) => { const m = t.match(/\b(?:EMPLOYEE|EMP|EE)(?: (?:NUMBER|NO|NUM|ID|CODE))? 0*([A-Z]*\d[A-Z0-9]*)\b/); return !!(p.e.emp_code && m); };
+  const otherMid = (p, t) => { if (!p.n.mid || p.n.mid.test(t)) return false; const q = norm(p.e.name).split(' '), f = rx(q[0]), l = rx(q[q.length - 1]); return new RegExp(`\\b(?:${f} [A-Z] ${l}|${l} ${f} [A-Z])\\b`).test(t); };
   function match(texts, people) {
     const P = people.map(e => ({ e, n: nameRx(e.name), l: looseRx(e.name), c: codeRx(e.emp_code) })), T = texts.map(norm);
     const pages = T.map(t => ({ t, byName: P.filter(p => p.n && p.n.any.test(t)), byLoose: P.filter(p => p.l && p.l.test(t)), byCode: P.filter(p => p.c && p.c.test(t)) }));
@@ -39,7 +42,7 @@
       if (names.length > 1) { const act = names.filter(p => p.e.active); if (act.length && new Set(names.map(p => norm(p.e.name))).size === 1) names = act; }
       if (names.length > 1) { const m = names.filter(p => p.n.mid && p.n.mid.test(t)); if (m.length === 1 && names.every(p => p === m[0] || p.n.any.source.split(' ')[0] === m[0].n.any.source.split(' ')[0])) names = m; }
       if (names.length > 1) return { emp: null, how: 'many', who: names.map(p => p.e.name) };
-      if (names.length === 1) return byCode.length && !byCode.includes(names[0]) ? { emp: null, how: 'clash', who: [names[0].e.name, byCode[0].e.name] } : { emp: names[0].e, how: byCode.length === 1 ? 'sure' : 'name' };
+      if (names.length === 1) return byCode.length && !byCode.includes(names[0]) ? { emp: null, how: 'clash', who: [names[0].e.name, byCode[0].e.name] } : { emp: names[0].e, how: byCode.length === 1 ? 'sure' : otherNo(names[0], t) ? 'diff' : otherMid(names[0], t) ? 'part' : 'name' };
       let part = byLoose.filter(p => !signer(p)); if (part.length > 1 && part.some(p => p.e.active)) part = part.filter(p => p.e.active);
       if (byCode.length === 1) return part.length && !part.includes(byCode[0]) ? { emp: null, how: 'clash', who: [part[0].e.name, byCode[0].e.name] } : { emp: byCode[0].e, how: part.length ? 'sure' : 'code' };
       if (part.length === 1) return { emp: part[0].e, how: 'part' };
@@ -57,60 +60,92 @@
   /* ---------- read the PDF ---------- */
   const script = src => new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => no(new Error('The PDF reader could not load. Check your internet and try again.')); document.head.append(s); });
   $('ps-pick').onclick = () => { $('ps-file').value = ''; $('ps-file').click(); };
-  $('ps-file').onchange = () => { const f = $('ps-file').files[0]; if (f) busy($('ps-pick'), $('ps-err'), () => load(f)); };
-  async function load(file) {
+  $('ps-file').onchange = () => { const f = [...$('ps-file').files]; if (f.length) busy($('ps-pick'), $('ps-err'), () => load(f)); };
+  const nameDate = n => { let m = n.match(/(20\d\d)[-_. ]?(\d\d)[-_. ]?(\d\d)(?!\d)/), y, a, b; if (m) [, y, a, b] = m; else if ((m = n.match(/(?:^|\D)(\d{1,2})[-_. ](\d{1,2})[-_. ](\d{4}|\d\d)(?!\d)/))) { [, a, b, y] = m; if (y.length === 2) y = '20' + y; } else return ''; const d = `${y}-${a.padStart(2, '0')}-${b.padStart(2, '0')}`; return +a <= 12 && +b <= 31 && !isNaN(new Date(d + 'T12:00:00')) ? d : ''; };
+  async function load(files) {
     const say = t => { $('ps-review').innerHTML = `<p class="muted" role="status">${esc(t)}</p>`; };
     try {
-      say('Reading the PDF…');
+      say('Reading…');
       const v = await sb.from('pay_stubs').select('id').limit(1); if (v.error) throw new Error(isNo(v.error) ? 'Run the database update first (the yellow bar at the top).' : v.error.message);
       const e = await sb.from('employees').select('id,name,emp_code,active,pending,has_pin,has_ssn4').order('name'); if (e.error) throw e.error; emps = e.data;
       if (!window.pdfjsLib) await script(PDFJS + 'pdf.min.js'); pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS + 'pdf.worker.min.js';
-      const buf = await file.arrayBuffer(); let doc;
-      try { doc = await pdfjsLib.getDocument({ data: buf.slice(0) }).promise; } catch (x) { throw new Error(/password/i.test(x.name + x.message) ? 'That PDF has a password. Save it from Foundation without one.' : 'That file could not be read. Make sure it is a PDF.'); }
-      const texts = []; for (let i = 1; i <= doc.numPages; i++) { if (i % 10 === 0) say(`Reading page ${i} of ${doc.numPages}…`); const c = await (await doc.getPage(i)).getTextContent(); texts.push(c.items.map(x => x.str + (x.hasEOL ? '\n' : ' ')).join('')); }
-      doc.destroy(); const hits = match(texts, emps), groups = [];
-      hits.forEach((h, i) => { const g = groups[groups.length - 1]; if (g && h.emp && g.emp === h.emp.id && g.pages[g.pages.length - 1] === i - 1) { g.pages.push(i); if (h.how === 'name' && g.how === 'code') g.how = 'name'; } else groups.push({ pages: [i], emp: h.emp ? h.emp.id : '', how: h.how, who: h.who }); });
-      const src = await PDFLib.PDFDocument.load(buf, { ignoreEncryption: true });
-      cur = { file, src, texts, groups, date: payDate(texts), have: new Set(), ssn: texts.map((t, i) => hasSsn(t) ? i : -1).filter(i => i >= 0), acct: texts.map((t, i) => hasAcct(t) ? i : -1).filter(i => i >= 0), blank: texts.every(t => t.trim().length < 20) };
-      for (const g of groups) { const p = emps.find(x => x.id === g.emp); if (p && (!p.active || p.pending)) { g.gone = p.name; g.emp = 'skip'; } }
-      await already(); draw();
+      const F = [], pages = [];   // pages: every page of every file, in order
+      for (const [k, file] of files.entries()) {
+        const at = files.length > 1 ? `File ${k + 1} of ${files.length}, ` : ''; let doc; const f = { file, k, ssn: [], acct: [], bad: '' }; F.push(f);
+        try { doc = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise; } catch (x) { f.bad = /password/i.test(x.name + x.message) ? 'has a password. Save it from Foundation without one.' : 'could not be read. Make sure it is a PDF.'; if (files.length === 1) throw new Error('That file ' + f.bad); continue; }
+        for (let i = 1; i <= doc.numPages; i++) { if (i === 1 || i % 10 === 0) say(`${at}page ${i} of ${doc.numPages}…`); const pg = await doc.getPage(i), c = await pg.getTextContent(), t = c.items.map(x => x.str + (x.hasEOL ? '\n' : ' ')).join(''); pg.cleanup(); if (hasSsn(t)) f.ssn.push(i - 1); if (hasAcct(t)) f.acct.push(i - 1); pages.push({ f, i: i - 1, t, date: payDate([t]) }); }
+        const mine = pages.filter(p => p.f === f); f.blank = mine.every(p => p.t.trim().length < 20); const ds = new Set(mine.map(p => p.date).filter(Boolean)), only = ds.size === 1 ? [...ds][0] : ds.size ? '' : nameDate(file.name); if (only) mine.forEach(p => { p.date = p.date || only; });
+        await doc.destroy();
+      }
+      const hits = match(pages.map(p => p.t), emps), groups = [];
+      hits.forEach((h, n) => { const p = pages[n], g = groups[groups.length - 1], next = g && g.f === p.f && g.pages[g.pages.length - 1] === p.i - 1;
+        if (next && h.emp && g.emp === h.emp.id && (!p.date || p.date === g.date)) { g.pages.push(p.i); g.t += p.t; if (h.how === 'name' && g.how === 'code') g.how = 'name'; }
+        else groups.push({ f: p.f, pages: [p.i], emp: h.emp ? h.emp.id : '', how: h.how, who: h.who, date: p.date, t: p.t }); });
+      for (const g of groups) { const p = emps.find(x => x.id === g.emp); if (p && (!p.active || p.pending)) { g.gone = p.name; g.emp = 'skip'; } else if (g.how === 'none') g.emp = 'skip'; }   // not here, or not on the Employee list
+      const have = new Set((await all()).map(r => r.employee_id + '|' + r.pay_date)), u = await sb.rpc('po_storage_used');
+      cur = { F, groups, have, open: new Set(), used: u.error || u.data == null ? null : Number(u.data) }; await guess(); draw();
     } catch (x) { cur = null; $('ps-review').innerHTML = ''; throw x; }
   }
-  async function already() { cur.have = new Set(); if (!cur.date) return; const r = await sb.from('pay_stubs').select('employee_id').eq('pay_date', cur.date); if (r.error) throw r.error; cur.have = new Set(r.data.map(x => x.employee_id)); }
-  const HOW = { part: ['', 'Part of the name matches. Check it'], sure: ['ok', 'Name and number match'], name: ['ok', 'Name matches'], code: ['', 'Only the number matches. Check it'], many: ['bad', 'Could be more than one person'], clash: ['bad', 'Name and number don\'t agree'], none: ['bad', 'No name found'] };
-  async function bytes(g) { const d = await PDFLib.PDFDocument.create(); (await d.copyPages(cur.src, g.pages)).forEach(p => d.addPage(p)); d.setTitle('Pay stub'); return d.save(); }
+  async function guess() { const g = cur.groups.filter(x => x.emp && x.emp !== 'skip'), pick = [g[0], g[g.length >> 1], g[g.length - 1]].filter(Boolean); let n = 0; for (const x of pick) n += (await bytes(x)).length; cur.each = pick.length ? n / pick.length : 0; }   // about how big one stub is
+  const HOW = { diff: ['', 'Name matches, but the number is different. Check it'], part: ['', 'Part of the name matches. Check it'], sure: ['ok', 'Name and number match'], name: ['ok', 'Name matches'], code: ['', 'Only the number matches. Check it'], many: ['bad', 'Could be more than one person'], clash: ['bad', 'Name and number don\'t agree'], none: ['', 'Not on your Employee list'] };
+  async function bytes(g) { const f = g.f; if (!f.src) { cur && cur.F.forEach(x => { if (x !== f) x.src = null; }); f.src = await PDFLib.PDFDocument.load(await f.file.arrayBuffer(), { ignoreEncryption: true }); } const d = await PDFLib.PDFDocument.create(); (await d.copyPages(f.src, g.pages)).forEach(p => d.addPage(p)); d.setTitle('Pay stub'); return d.save(); }
+  const again = g => g.emp && g.emp !== 'skip' && cur.have.has(g.emp + '|' + g.date), left = g => !g.emp && !g.f.ssn.length, ready = g => g.emp && g.emp !== 'skip' && g.date && !again(g) && !g.f.ssn.length;
   function draw() {
-    const act = emps.filter(e => e.active && !e.pending), G = cur.groups, dup = new Map(); G.forEach(g => { if (g.emp && g.emp !== 'skip') dup.set(g.emp, (dup.get(g.emp) || 0) + 1); });
-    const again = g => g.emp && g.emp !== 'skip' && cur.have.has(g.emp), left = G.filter(g => !g.emp).length, going = G.filter(g => g.emp && g.emp !== 'skip' && !again(g)), noIn = [...new Set(going.map(g => g.emp))].map(id => emps.find(e => e.id === id)).filter(e => !e.has_pin || !e.has_ssn4), pg = a => a.slice(0, 8).map(i => i + 1).join(', ') + (a.length > 8 ? ` and ${a.length - 8} more` : '');
-    const rank = g => !g.emp ? 0 : g.how === 'code' || g.how === 'part' ? 1 : g.gone ? 2 : again(g) ? 3 : 4;
-    const row = g => { const i = G.indexOf(g), h = HOW[g.how]; return `<tr><td>${g.pages.length > 1 ? `${g.pages[0] + 1}–${g.pages[g.pages.length - 1] + 1}` : g.pages[0] + 1}</td><td><select data-g="${i}" aria-label="Whose stub is page ${g.pages[0] + 1}"><option value="">Pick a person…</option><option value="skip" ${g.emp === 'skip' ? 'selected' : ''}>Leave this one out</option>${act.map(e => `<option value="${e.id}" ${e.id === g.emp ? 'selected' : ''}>${esc(e.name)}${e.emp_code ? ` (${esc(e.emp_code)})` : ''}</option>`).join('')}</select></td>
-      <td>${g.picked ? '<span class="pill ok">You picked</span>' : g.gone ? `<span class="pill">${esc(g.gone)} is not active, so they can't sign in. Mail or hand them theirs</span>` : `<span class="pill ${h[0]}">${h[1]}</span>`}${g.who && !g.picked ? `<div class="small muted">${g.who.slice(0, 3).map(esc).join(', ')}</div>` : ''}${again(g) ? '<div><span class="pill">Already posted for this date, so it will be skipped</span></div>' : ''}${g.emp && g.emp !== 'skip' && dup.get(g.emp) > 1 ? '<div class="small muted">Has more than one stub in this file</div>' : ''}</td><td><button class="sm sec" data-see="${i}">View</button></td></tr>`; };
-    const block = cur.ssn.length ? `<div class="note bad"><b>This file shows full Social Security numbers</b> (page ${pg(cur.ssn)}), so it can't be posted. In Foundation, change the stub to hide the SSN or show only the last 4, then save the PDF again.</div>` : '';
-    $('ps-review').innerHTML = `<h2 style="margin-top:18px">${esc(cur.file.name)}</h2>${block}
-      ${cur.blank ? '<div class="note"><b>This PDF is a picture, so the names can\'t be read.</b> Save it straight from Foundation as a PDF instead of scanning it. Or pick each person by hand below.</div>' : ''}
-      ${cur.acct.length ? `<div class="note"><b>There may be a bank account number showing</b> on page ${pg(cur.acct)}. View one. If the whole number is there, change the stub in Foundation to hide it.<label style="font-weight:400"><input type="checkbox" id="ps-okacct" style="width:auto" ${cur.okAcct ? 'checked' : ''}> I looked, and it's fine to post</label></div>` : ''}
-      <label for="ps-date" style="max-width:220px">Pay date<input type="date" id="ps-date" value="${esc(cur.date)}"></label>
-      <p><b>${going.length} stub${going.length === 1 ? '' : 's'} ready.</b>${left ? ` <span style="color:var(--bad);font-weight:700">${left} need${left === 1 ? 's' : ''} you to pick a person.</span>` : ''} Check the list, and use View if you aren't sure.</p>
+    { const seen = new Set(); for (const g of cur.groups) { if (g.twice) { g.twice = false; g.emp = g.was; } if (!g.emp || g.emp === 'skip') continue; const k = [g.emp, g.date, g.t.replace(/\s+/g, '')].join('|'); if (seen.has(k)) { g.twice = true; g.was = g.emp; g.emp = 'skip'; } seen.add(k); } }   // the same stub picked twice, or in two files
+    const act = emps.filter(e => e.active && !e.pending), G = cur.groups, many = cur.F.length > 1, going = G.filter(ready), need = G.filter(left), noDate = G.filter(g => g.emp && g.emp !== 'skip' && !g.date && !g.f.ssn.length), out = G.filter(g => g.emp === 'skip' && !g.f.ssn.length);
+    const who = id => emps.find(e => e.id === id) || {}, people = new Set(going.map(g => g.emp)), noIn = [...people].map(who).filter(e => !e.has_pin || !e.has_ssn4), pg = a => a.slice(0, 8).map(i => i + 1).join(', ') + (a.length > 8 ? ` and ${a.length - 8} more` : ''), dates = [...new Set(G.filter(g => g.date).map(g => g.date))].sort().reverse(), mb = cur.each * going.length;
+    const pageNo = g => (g.pages.length > 1 ? `${g.pages[0] + 1}–${g.pages[g.pages.length - 1] + 1}` : g.pages[0] + 1) + (many ? `<div class="small muted" style="max-width:150px;overflow-wrap:anywhere">${esc(g.f.file.name)}</div>` : '');
+    const why = g => g.picked ? '<span class="pill ok">You picked</span>' : g.twice ? '<span class="pill">Same stub is in here twice</span>' : g.gone ? `<span class="pill">${esc(g.gone)} is not active. Mail or hand them theirs</span>` : `<span class="pill ${HOW[g.how][0]}">${HOW[g.how][1]}</span>`;
+    const row = (g, sel) => { const i = G.indexOf(g); return `<tr><td>${pageNo(g)}</td><td>${sel || g.edit ? `<select data-g="${i}" aria-label="Whose stub is page ${g.pages[0] + 1}"><option value="">Pick a person…</option><option value="skip" ${g.emp === 'skip' ? 'selected' : ''}>Leave this one out</option>${act.map(e => `<option value="${e.id}" ${e.id === g.emp ? 'selected' : ''}>${esc(e.name)}${e.emp_code ? ` (${esc(e.emp_code)})` : ''}</option>`).join('')}</select>` : g.emp === 'skip' ? `<span class="muted">Left out</span> <button class="sm sec" data-edit1="${i}">Pick…</button>` : `<b>${esc(who(g.emp).name)}</b> <button class="sm sec" data-edit1="${i}">Change</button>`}</td>
+      <td>${why(g)}${g.who && !g.picked ? `<div class="small muted">${g.who.slice(0, 3).map(esc).join(', ')}</div>` : ''}${again(g) ? '<div><span class="pill">Already posted, so it will be skipped</span></div>' : ''}</td><td><button class="sm sec" data-see="${i}">View</button></td></tr>`; };
+    const table = (l, sel) => `<div class="scroll"><table><tr><th>Page</th><th>Whose stub</th><th></th><th></th></tr>${l.map(g => row(g, sel)).join('')}</table></div>`;
+    const fold = (k, title, l) => l.length ? `<details data-fold="${k}" ${cur.open.has(k) ? 'open' : ''} style="margin-top:10px"><summary><b>${title}</b></summary>${cur.open.has(k) ? table(l) : ''}</details>` : '';
+    const ssn = cur.F.filter(f => f.ssn.length), acct = cur.F.filter(f => f.acct.length && !f.ssn.length), over = cur.used != null && cur.used + mb > 950 * 1048576, weak = g => !g.picked && (g.how === 'code' || g.how === 'part' || g.how === 'diff'), soft = going.filter(weak);
+    $('ps-review').innerHTML = `<h2 style="margin-top:18px">${many ? cur.F.length + ' files' : esc(cur.F[0].file.name)}</h2>
+      ${cur.F.filter(f => f.bad).map(f => `<div class="note bad"><b>${esc(f.file.name)}</b> ${f.bad}</div>`).join('')}
+      ${ssn.map(f => `<div class="note bad"><b>${many ? esc(f.file.name) : 'This file'} shows full Social Security numbers</b> (page ${pg(f.ssn)}), so it can't be posted. In Foundation, change the stub to hide the SSN or show only the last 4, then save the PDF again.</div>`).join('')}
+      ${cur.F.filter(f => f.blank && !f.bad).map(f => `<div class="note"><b>${many ? esc(f.file.name) : 'This PDF'} is a picture, so the names can't be read.</b> Save it straight from Foundation as a PDF instead of scanning it.</div>`).join('')}
+      ${acct.length ? `<div class="note"><b>There may be a bank account number showing</b> on ${acct.slice(0, 4).map(f => `page ${pg(f.acct)}${many ? ' of ' + esc(f.file.name) : ''}`).join('; ')}${acct.length > 4 ? ` and ${acct.length - 4} more files` : ''}. View one. If the whole number is there, change the stub in Foundation to hide it.<label style="font-weight:400"><input type="checkbox" id="ps-okacct" style="width:auto" ${cur.okAcct ? 'checked' : ''}> I looked, and it's fine to post</label></div>` : ''}
+      ${dates.length ? `<div class="scroll"><table><tr><th>Pay date</th><th>Ready</th><th>Already posted</th><th>Left out</th></tr>${dates.map(d => { const l = G.filter(g => g.date === d); return `<tr><td><input type="date" data-date="${d}" value="${d}" aria-label="Pay date ${mdy(d)}" style="max-width:180px"></td><td><b>${l.filter(ready).length}</b></td><td>${l.filter(again).length || ''}</td><td>${l.filter(g => g.emp === 'skip').length || ''}</td></tr>`; }).join('')}</table></div>` : ''}
+      ${[...new Set(noDate.map(g => g.f))].map(f => `<div class="note"><b>No pay date found</b> on ${noDate.filter(g => g.f === f).length} stub${noDate.filter(g => g.f === f).length === 1 ? '' : 's'} in ${esc(f.file.name)}. <label style="max-width:220px">Pay date<input type="date" data-nodate="${f.k}"></label></div>`).join('')}
       ${noIn.length ? `<div class="note">These people can't sign in until you add a PIN or the last 4 of their SSN on the Employee list: ${noIn.map(e => esc(e.name)).join(', ')}</div>` : ''}
-      <div class="scroll"><table><tr><th>Page</th><th>Whose stub</th><th></th><th></th></tr>${[...G].sort((a, b) => rank(a) - rank(b) || a.pages[0] - b.pages[0]).map(row).join('')}</table></div>
-      <div class="err" id="ps-rerr"></div><div style="margin-top:12px"><button class="sm" id="ps-go" style="padding:10px 18px" ${going.length && !left && !cur.ssn.length && cur.date && (!cur.acct.length || cur.okAcct) ? '' : 'disabled'}>Release to ${new Set(going.map(g => g.emp)).size} people</button><button class="sm sec" id="ps-cancel" style="padding:10px 18px">Cancel</button></div>
-      <p class="small muted">Nobody can see anything until you click Release.</p>`;
-    $('ps-review').querySelectorAll('[data-g]').forEach(s => s.onchange = () => { const g = G[s.dataset.g]; g.emp = s.value; g.picked = !!s.value && s.value !== 'skip'; draw(); });
-    $('ps-review').querySelectorAll('[data-see]').forEach(b => b.onclick = () => { const w = window.open('', '_blank'); busy(b, $('ps-rerr'), async () => { const u = URL.createObjectURL(new Blob([await bytes(G[b.dataset.see])], { type: 'application/pdf' })); if (w) w.location = u; else throw new Error('Your browser blocked the window. Allow pop-ups for this site.'); setTimeout(() => URL.revokeObjectURL(u), 120000); }); });
+      ${need.length ? `<h2 style="margin-top:18px;color:var(--bad)">${need.length} need${need.length === 1 ? 's' : ''} you to pick a person</h2><button class="sm sec" id="ps-skipall">Leave ${need.length === 1 ? 'it' : 'all of these'} out</button>${table(need.slice(0, 60), true)}${need.length > 60 ? `<p class="small muted">${need.length - 60} more after these.</p>` : ''}` : ''}
+      ${soft.length ? `<div class="note"><b>${soft.length} stub${soft.length === 1 ? '' : 's'} to look over.</b> The name or number doesn't match all the way. It could be someone else with a similar name, like a person who used to work here. ${[...new Set(soft.map(g => who(g.emp).name))].slice(0, 12).map(esc).join(', ')}${fold('weak', 'Show them', soft)}<label style="font-weight:400"><input type="checkbox" id="ps-okweak" style="width:auto" ${cur.okWeak ? 'checked' : ''}> I looked, and these are right</label></div>` : ''}
+      ${fold('out', `Left out: ${out.length} stub${out.length === 1 ? '' : 's'} for people who aren't on your Employee list or aren't active`, out)}
+      ${dates.map(d => fold('d' + d, `${mdy(d)}: ${G.filter(g => g.date === d && g.emp && g.emp !== 'skip').length} matched`, G.filter(g => g.date === d && g.emp && g.emp !== 'skip'))).join('')}
+      ${over ? `<div class="note bad"><b>That is too much for the free Supabase plan.</b> You have about ${size(cur.used)} stored now, and these add about ${size(mb)}. The free plan holds about 1 GB. Load fewer pay dates, or move to the Pro plan first.<label style="font-weight:400"><input type="checkbox" id="ps-pro" style="width:auto" ${cur.pro ? 'checked' : ''}> We are on the Pro plan</label></div>` : ''}
+      <div class="err" id="ps-rerr"></div><div style="margin-top:12px"><button class="sm" id="ps-go" style="padding:10px 18px" ${going.length && !need.length && !noDate.length && (!acct.length || cur.okAcct) && (!soft.length || cur.okWeak) && (!over || cur.pro) ? '' : 'disabled'}>Release ${going.length.toLocaleString()} stub${going.length === 1 ? '' : 's'} to ${people.size} ${people.size === 1 ? 'person' : 'people'}</button><button class="sm sec" id="ps-cancel" style="padding:10px 18px">Cancel</button></div>
+      <p class="small muted">About ${size(mb)}. Nobody can see anything until you click Release.</p>`;
+    const Q = (s, fn) => $('ps-review').querySelectorAll(s).forEach(fn);
+    Q('[data-fold]', d => d.ontoggle = () => { const k = d.dataset.fold; if (d.open === cur.open.has(k)) return; d.open ? cur.open.add(k) : cur.open.delete(k); if (d.open) draw(); });
+    Q('[data-edit1]', b => b.onclick = () => { G[b.dataset.edit1].edit = true; draw(); });
+    Q('[data-g]', s => s.onchange = () => { const g = G[s.dataset.g], v = s.value, same = g.how === 'clash' && !g.picked ? G.filter(x => x.how === 'clash' && !x.emp && x.who.join() === g.who.join()) : [g]; for (const x of same.includes(g) ? same : [g]) { x.twice = false; x.emp = v; x.picked = !!v && v !== 'skip'; x.edit = false; } draw(); });
+    Q('[data-see]', b => b.onclick = () => { const w = window.open('', '_blank'); busy(b, $('ps-rerr'), async () => { const u = URL.createObjectURL(new Blob([await bytes(G[b.dataset.see])], { type: 'application/pdf' })); if (w) w.location = u; else throw new Error('Your browser blocked the window. Allow pop-ups for this site.'); setTimeout(() => URL.revokeObjectURL(u), 120000); }); });
+    Q('[data-date]', n => n.onchange = () => { if (!n.value) return; G.forEach(g => { if (g.date === n.dataset.date) g.date = n.value; }); draw(); });
+    Q('[data-nodate]', n => n.onchange = () => { if (!n.value) return; G.forEach(g => { if (g.f.k === +n.dataset.nodate && !g.date) g.date = n.value; }); draw(); });
+    if ($('ps-skipall')) $('ps-skipall').onclick = () => { need.forEach(g => { g.emp = 'skip'; }); draw(); };
     if ($('ps-okacct')) $('ps-okacct').onchange = ev => { cur.okAcct = ev.target.checked; draw(); };
-    $('ps-date').onchange = () => { cur.date = $('ps-date').value; busy($('ps-go'), $('ps-rerr'), async () => { await already(); }).then(draw); };
+    if ($('ps-okweak')) $('ps-okweak').onchange = ev => { cur.okWeak = ev.target.checked; draw(); };
+    if ($('ps-pro')) $('ps-pro').onchange = ev => { cur.pro = ev.target.checked; draw(); };
     $('ps-cancel').onclick = () => { if (cur.sending) return; cur = null; $('ps-review').innerHTML = ''; $('ps-pick').disabled = false; };
     $('ps-go').onclick = () => release(going);
   }
   async function release(going) {
-    const d = cur.date, off = Math.round((new Date(d + 'T12:00:00') - Date.now()) / 864e5); if (off > 14 || off < -45) { if (!confirm(`The pay date is ${mdy(d)}. Is that right?`)) return; }
-    if (!confirm(`Release ${going.length} pay stub${going.length === 1 ? '' : 's'} for ${mdy(d)}? Each person will see their own right away.`)) return;
-    const btn = $('ps-go'), batch = uid(), rows = []; cur.sending = true; $('ps-review').querySelectorAll('select,button,input').forEach(x => x.disabled = true); $('ps-pick').disabled = true; $('ps-rerr').textContent = '';
-    try {   // store every file first, then list them all at once: either the whole payroll shows or none of it
-      for (const g of going) { btn.textContent = `Saving ${rows.length + 1} of ${going.length}…`; const b = await bytes(g), path = `${batch}/${uid()}.pdf`, up = await sb.storage.from(BUCKET).upload(path, new Blob([b], { type: 'application/pdf' }), { contentType: 'application/pdf', upsert: false }); if (up.error) throw up.error; rows.push({ employee_id: g.emp, pay_date: d, batch, path, size: b.length, pages: g.pages.length, released_at: new Date().toISOString() }); }
-      const r = await sb.from('pay_stubs').insert(rows); if (r.error) throw r.error;
-      cur = null; $('ps-review').innerHTML = `<div class="note" style="background:#f0fdf4;border-color:#86efac"><b>Released.</b> ${rows.length} pay stub${rows.length === 1 ? '' : 's'} for ${mdy(d)}.</div>`; $('ps-pick').disabled = false; list();
-    } catch (x) { if (rows.length) await sb.storage.from(BUCKET).remove(rows.map(r => r.path)).catch(() => { }); cur.sending = false; $('ps-pick').disabled = false; draw(); $('ps-rerr').textContent = 'Nothing was released. ' + (x.message || x) + ' Try again.'; }
+    const by = new Map(); for (const g of going) by.set(g.date, (by.get(g.date) || []).concat(g)); const ds = [...by.keys()].sort(), late = ds.find(d => (new Date(d + 'T12:00:00') - Date.now()) / 864e5 > 14);
+    if (late && !confirm(`One pay date is ${mdy(late)}, which is more than two weeks away. Is that right?`)) return;
+    if (!confirm(`Release ${going.length.toLocaleString()} pay stub${going.length === 1 ? '' : 's'} for ${ds.length === 1 ? mdy(ds[0]) : `${ds.length} pay dates, ${mdy(ds[0])} to ${mdy(ds[ds.length - 1])}`}? Each person will see their own right away.`)) return;
+    const btn = $('ps-go'); cur.sending = true; $('ps-review').querySelectorAll('select,button,input').forEach(x => x.disabled = true); $('ps-pick').disabled = true; $('ps-rerr').textContent = ''; let done = 0, days = 0, put = [];
+    try {   // one pay date at a time: store its files first, then list them together, so a payday is either all there or not there
+      for (const d of ds) {
+        const batch = uid(), rows = [], q = [...by.get(d)]; put = []; let stop = null;
+        const save = async (g, b) => { const path = `${batch}/${uid()}.pdf`, up = await sb.storage.from(BUCKET).upload(path, new Blob([b], { type: 'application/pdf' }), { contentType: 'application/pdf', upsert: false }); if (up.error) throw up.error; put.push(path); rows.push({ employee_id: g.emp, pay_date: d, batch, path, size: b.length, pages: g.pages.length, released_at: new Date().toISOString() }); btn.textContent = `Saving ${(done + rows.length).toLocaleString()} of ${going.length.toLocaleString()}…`; };
+        const live = new Set(); for (const g of q) { const b = await bytes(g); if (stop) break; const p = save(g, b).catch(e => { stop = stop || e; }).finally(() => live.delete(p)); live.add(p); if (live.size >= 4) await Promise.race(live); }
+        await Promise.all(live); if (stop) throw stop;
+        for (let i = 0; i < rows.length; i += 500) { const r = await sb.from('pay_stubs').insert(rows.slice(i, i + 500)); if (r.error) { if (i) await sb.from('pay_stubs').delete().eq('batch', batch); throw r.error; } }
+        put = []; done += rows.length; days++; rows.forEach(r => cur.have.add(r.employee_id + '|' + d));
+      }
+      cur = null; $('ps-review').innerHTML = `<div class="note" style="background:#f0fdf4;border-color:#86efac"><b>Released.</b> ${done.toLocaleString()} pay stub${done === 1 ? '' : 's'} for ${ds.length === 1 ? mdy(ds[0]) : ds.length + ' pay dates'}.</div>`; $('ps-pick').disabled = false; list();
+    } catch (x) { if (put.length) await sb.storage.from(BUCKET).remove(put).catch(() => { }); cur.sending = false; $('ps-pick').disabled = false; draw(); $('ps-rerr').textContent = `${done ? `${days} pay date${days === 1 ? '' : 's'} went up. The rest did not. ` : 'Nothing was released. '}${x.message || x} Click Release to ${done ? 'finish' : 'try again'}.`; if (done) list(); }
   }
 
   /* ---------- posted payrolls ---------- */

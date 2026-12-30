@@ -83,8 +83,8 @@
     <div id="v-stubs" hidden>
       <div class="card">
         <h1>Pay stubs</h1>
-        <p class="small muted" style="margin:0">Save one payroll's stubs from Foundation as a PDF, then load it here. Each person sees only their own at <b id="ps-link"></b> <button class="sm sec" id="ps-copy" style="margin:0 0 0 4px">Copy link</button></p>
-        <div id="ps-start"><button class="sm" id="ps-pick" style="margin-top:14px;padding:10px 18px">Load a payroll…</button><input type="file" id="ps-file" accept="application/pdf,.pdf" hidden></div>
+        <p class="small muted" style="margin:0">Save the stubs from Foundation as a PDF, then load them here. You can pick several PDFs at once, or one PDF with many pay dates in it. Each person sees only their own at <b id="ps-link"></b> <button class="sm sec" id="ps-copy" style="margin:0 0 0 4px">Copy link</button></p>
+        <div id="ps-start"><button class="sm" id="ps-pick" style="margin-top:14px;padding:10px 18px">Load pay stubs…</button><input type="file" id="ps-file" accept="application/pdf,.pdf" multiple hidden></div>
         <div class="err" id="ps-err"></div>
         <div id="ps-review"></div>
       </div>
@@ -431,6 +431,6 @@ async function buildPdf(r) {
 
 route().catch(e => { show('login'); $('lerr').textContent = e.message; });
 </script>
-<script src="paystubs-admin.js?v=2"></script>
+<script src="paystubs-admin.js?v=3"></script>
 </body>
 </html>
