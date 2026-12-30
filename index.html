@@ -3721,7 +3721,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '3.08';
+const APP_VERSION = '3.09';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5699,7 +5699,7 @@ function leaveFormHTML(emp) {
     <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="lv-go">Send request</button></div>`;
 }
 // Wires the form; `extra` adds fields to the row (site_id etc). Returns a promise resolving true when sent.
-function wireLeaveForm(m, emp, db, extra = {}) {
+function wireLeaveForm(m, emp, db, extra = {}, runs = (s, e) => [[s, e]]) {
   return new Promise(res => {
     const el = m.el; const err = t => { $('#lv-err', el).textContent = t; if (S.view !== 'admin') Issues.log('leave_error', `Sick leave request not sent: ${t}`, { emp: emp.id, device: S.view === 'kiosk' ? 'ipad' : 'phone' }); };
     $('#lv-go', el).onclick = async () => {
@@ -5709,9 +5709,9 @@ function wireLeaveForm(m, emp, db, extra = {}) {
       if ((parseYmd(e) - parseYmd(s)) / 864e5 > 31) return err('Requests can cover up to 31 days. Send two requests for longer.');
       if (!(h > 0 && h <= 24)) return err('Hours per day must be between 1 and 24.');
       $('#lv-go', el).disabled = true;
-      const r = await db.from('leave_requests').insert({ employee_id: emp.id, kind: $('#lv-k', el).value, start_date: s, end_date: e, hours_per_day: h, note: $('#lv-n', el).value.trim() || null, ...(typeof extra === 'function' ? extra() : extra) });
+      const more = typeof extra === 'function' ? extra() : extra, r = await db.from('leave_requests').insert(runs(s, e).map(([a, b]) => ({ employee_id: emp.id, kind: $('#lv-k', el).value, start_date: a, end_date: b, hours_per_day: h, note: $('#lv-n', el).value.trim() || null, ...more })));
       if (r.error) { $('#lv-go', el).disabled = false; return err(isNetErr(r.error) ? 'No internet right now. Try again in a little while.' : errMsg(r.error)); }
-      m.close(); toast('Request sent to the office', 'ok', 4000); res(true);
+      m.close(); toast(S.view === 'admin' ? 'Added' : 'Request sent to the office', 'ok', 4000); res(true);
     };
   });
 }
@@ -5745,6 +5745,29 @@ async function pendingLeaveCount() {
   return r.error ? 0 : r.count || 0;
 }
 const officeKinds = () => Object.entries(LEAVE_KIND).filter(([k]) => (k !== 'holiday' || S.dbv >= 32) && (k !== 'smwdp' || S.dbv >= 36));
+// Weekends don't count in time off that runs over one: it is saved as a piece for each week, Monday to Friday, so every report adds up the same way.
+// Time off picked for only a Saturday or Sunday is on purpose, so that stays.
+function weekdayRuns(s, e) {
+  const out = []; let a = null;
+  for (let d = parseYmd(s); ymd(d) <= e; d = addDays(d, 1)) { const k = ymd(d); if (d.getDay() % 6) { if (a) a[1] = k; else out.push(a = [k, k]); } else a = null; }
+  return out.length ? out : [[s, e]];
+}
+const overWeekend = (s, e) => { const w = weekdayRuns(s, e); return w.length > 1 || w[0][0] !== s || w[0][1] !== e; };
+const weekendBox = id => `<div id="${id}-w" hidden><label style="font-weight:normal;display:flex;gap:8px;align-items:center;margin-top:8px"><input type="checkbox" id="${id}" style="width:20px;height:20px"> Count Saturday and Sunday too</label><div class="small muted">Left unchecked, weekends are left out.</div></div>`;
+function wireWeekend(el, id, s, e) { const f = () => { const a = $(s, el).value, b = $(e, el).value; $(`#${id}-w`, el).hidden = !(a && b && b >= a && (parseYmd(b) - parseYmd(a)) / 864e5 <= 62 && overWeekend(a, b)); }; $(s, el).addEventListener('change', f); $(e, el).addEventListener('change', f); f(); }
+const pickedRuns = (el, id, s, e) => ($(`#${id}`, el).checked ? [[s, e]] : weekdayRuns(s, e));
+// Turns one entry into its Monday-to-Friday pieces. The first piece stays the same entry, so a doctor's note stays with it.
+async function splitWeekend(x, more = {}) {
+  const [first, ...rest] = weekdayRuns(x.start_date, x.end_date); let ids = [];
+  if (rest.length) { const n = await db().from('leave_requests').insert(rest.map(([a, b]) => ({ employee_id: x.employee_id, kind: x.kind, hours_per_day: x.hours_per_day, note: x.note, site_id: x.site_id || null, status: x.status, decision_note: x.decision_note, decided_at: x.decided_at, ...(S.dbv >= 35 ? { job_id: x.job_id || null } : {}), ...more, start_date: a, end_date: b }))).select('id'); if (n.error) throw n.error; ids = n.data.map(y => y.id); }
+  const u = await db().from('leave_requests').update({ ...more, start_date: first[0], end_date: first[1] }).eq('id', x.id);
+  if (u.error) { if (ids.length) await db().from('leave_requests').delete().in('id', ids); throw u.error; }
+}
+function askWeekend(x) {
+  return new Promise(res => { let v = null;
+    const m = openModal(`${modalHead('This runs over a weekend')}<p><b>${esc((empById(x.employee_id) || {}).name || '')}</b>, ${LEAVE_KIND[x.kind]}, ${esc(leaveDates(x))}. Should Saturday and Sunday count?</p><div class="row" style="justify-content:flex-end"><button type="button" class="sec" id="aw-all">Count the weekend</button><button type="button" id="aw-skip">Leave out the weekend</button></div>`, { onClose: () => res(v) });
+    $('#aw-all', m.el).onclick = () => { v = 'all'; m.close(); }; $('#aw-skip', m.el).onclick = () => { v = 'skip'; m.close(); }; });
+}
 // Office: add the same approved time off (SMWDP, a holiday and so on) for a group of people.
 function groupLeave(done) {
   const today = ymd(new Date()), kinds = officeKinds(), kind0 = kinds.some(([k]) => k === 'smwdp') ? 'smwdp' : 'sick';
@@ -5754,7 +5777,7 @@ function groupLeave(done) {
     <p class="muted small" style="margin-top:0">Adds the same time off, already approved, for everyone you check.</p>
     <label for="gl-k">Type</label><select id="gl-k">${kinds.map(([k, l]) => `<option value="${k}" ${k === kind0 ? 'selected' : ''}>${l}</option>`).join('')}</select>
     <div class="row"><div class="grow"><label for="gl-s">First day</label><input type="date" id="gl-s" value="${today}"></div><div class="grow"><label for="gl-e">Last day</label><input type="date" id="gl-e" value="${today}"></div>
-      <div><label for="gl-h">Hours per day</label><input type="number" id="gl-h" min="1" max="24" step="0.5" value="8" style="width:100px"></div></div>
+      <div><label for="gl-h">Hours per day</label><input type="number" id="gl-h" min="1" max="24" step="0.5" value="8" style="width:100px"></div></div>${weekendBox('gl-we')}
     <label for="gl-n">Reason (optional)</label><input id="gl-n" maxlength="300">
     ${S.dbv >= 35 ? `<label for="gl-j">Job</label><select id="gl-j">${leaveJobOptions(null)}</select><div class="small muted" style="margin-top:4px">Automatic charges each person's time to the job they work on.</div>` : ''}
     <label>Who</label>
@@ -5779,7 +5802,7 @@ function groupLeave(done) {
   };
   const recheck = () => { err(); check().catch(e => err(errMsg(e))); };
   $m('#gl-list').onchange = count; $m('#gl-q').oninput = filter; if ($m('#gl-t')) $m('#gl-t').onchange = filter;
-  $m('#gl-k').onchange = recheck; $m('#gl-e').onchange = recheck; $m('#gl-s').onchange = () => { if ($m('#gl-e').value < $m('#gl-s').value) $m('#gl-e').value = $m('#gl-s').value; recheck(); };
+  $m('#gl-k').onchange = recheck; $m('#gl-e').onchange = recheck; $m('#gl-s').onchange = () => { if ($m('#gl-e').value < $m('#gl-s').value) { $m('#gl-e').value = $m('#gl-s').value; $m('#gl-we-w').hidden = true; } recheck(); };
   $m('#gl-all').onclick = () => { $$('.gl-row', m.el).forEach(r => { const b = r.querySelector('input'); if (r.style.display !== 'none' && !b.disabled) b.checked = true; }); count(); };
   $m('#gl-none').onclick = () => { boxes().forEach(b => b.checked = false); count(); };
   $m('#gl-go').onclick = async () => {
@@ -5793,12 +5816,12 @@ function groupLeave(done) {
       const dropped = await check(); if (!dropped) return count();
       if (dropped.length) return err(`${dropped.join(', ')} already ${dropped.length > 1 ? 'have' : 'has'} ${LEAVE_KIND[kind]} on those days and got unchecked. Nothing was saved yet. Check the list and tap Add again.`);
       $m('#gl-go').disabled = true; ids = boxes().filter(b => b.checked).map(b => b.dataset.gl);
-      const row = { kind, start_date: s, end_date: e, hours_per_day: h, note: $m('#gl-n').value.trim() || null, status: 'approved', decided_at: new Date().toISOString(), decision_note: 'Added by office', ...(S.dbv >= 35 ? { job_id: $m('#gl-j').value || null } : {}) };
-      const r = await db().from('leave_requests').insert(ids.map(id => ({ employee_id: id, ...row }))); if (r.error) throw r.error;
+      const row = { kind, hours_per_day: h, note: $m('#gl-n').value.trim() || null, status: 'approved', decided_at: new Date().toISOString(), decision_note: 'Added by office', ...(S.dbv >= 35 ? { job_id: $m('#gl-j').value || null } : {}) };
+      const r = await db().from('leave_requests').insert(ids.flatMap(id => pickedRuns(m.el, 'gl-we', s, e).map(([a, b]) => ({ employee_id: id, ...row, start_date: a, end_date: b })))); if (r.error) throw r.error;
     } catch (x) { count(); return err(errMsg(x)); }
     toast(`Added ${LEAVE_KIND[kind]} for ${ids.length} ${ids.length === 1 ? 'person' : 'people'}`, 'ok', 5000); m.close(); done(s);
   };
-  count(); recheck();
+  wireWeekend(m.el, 'gl-we', '#gl-s', '#gl-e'); count(); recheck();
 }
 async function tabLeave() {
   A.empView = 'leave';
@@ -5819,7 +5842,8 @@ async function tabLeave() {
         $('#lv-n', m.el).insertAdjacentHTML('afterend', `<label for="lv-job">Job</label><select id="lv-job">${leaveJobOptions(null)}</select><div class="small muted" style="margin-top:4px">The job this time is charged to in the Foundation file.</div>`);
         lastJobs([emp.id]).then(l => { const c = $('#lv-job', m.el), j = l[emp.id]; if (!c || c.value || $('#lv-emp', m.el).value !== emp.id) return; c.innerHTML = leaveJobOptions(j && S.data.jobs.some(x => x.id === j && x.active) ? j : null, j); });
       }
-      wireLeaveForm(m, emp, db(), () => { day = $('#lv-s', m.el).value; return { status: 'approved', decided_at: new Date().toISOString(), decision_note: 'Added by office', ...(S.dbv >= 35 ? { job_id: $('#lv-job', m.el).value || null } : {}) }; }).then(() => showDay(day));
+      wireLeaveForm(m, emp, db(), () => { day = $('#lv-s', m.el).value; return { status: 'approved', decided_at: new Date().toISOString(), decision_note: 'Added by office', ...(S.dbv >= 35 ? { job_id: $('#lv-job', m.el).value || null } : {}) }; }, (s, e) => pickedRuns(m.el, 'lv-we', s, e)).then(() => showDay(day));
+      $('#lv-n', m.el).previousElementSibling.insertAdjacentHTML('beforebegin', weekendBox('lv-we')); wireWeekend(m.el, 'lv-we', '#lv-s', '#lv-e');
     };
     $('#lv-emp', m.el).onchange = draw; draw();
   };
@@ -5843,7 +5867,7 @@ async function tabLeave() {
   const kinds = KO.filter(k => ok.some(x => x.kind === k)), dn = list.length - ok.length, wait = pending.filter(x => x.start_date <= we && x.end_date >= wk).length;
   const wkRow = x => `<tr${x.status === 'denied' ? ' style="opacity:.65"' : ''}><td><b>${esc(nm(x))}</b>${x.start_date < wk || x.end_date > we ? `<div class="small muted">${esc(leaveDates(x))}</div>` : ''}</td><td>${LEAVE_KIND[x.kind]}</td>${dk.map(d => `<td class="num">${on(x, d) ? (x.status === 'denied' ? '–' : h2(Number(x.hours_per_day))) : ''}</td>`).join('')}<td class="num"><b>${x.status === 'denied' ? '' : h2(inWk(x))}</b></td>
     ${jobsOn ? `<td>${x.status === 'denied' ? '' : `<select data-lvjob="${x.id}" aria-label="Job for ${esc(nm(x))}" style="max-width:180px">${leaveJobOptions(x.job_id, last[x.employee_id])}</select>`}</td>` : ''}<td class="small">${esc(x.note || '')}${(docs[x.id] || []).map((d, i) => ` <button type="button" class="sm sec" data-doc="${d.id}">Doctor's note${docs[x.id].length > 1 ? ' ' + (i + 1) : ''}</button>`).join('')}${x.status === 'denied' ? ' <span class="pill bad">Denied</span>' : ''}${x.decision_note && x.decision_note !== 'Added by office' ? ` <span class="muted">${esc(x.decision_note)}</span>` : ''}</td>
-    <td style="white-space:nowrap"><button type="button" class="ghost sm" data-undo="${x.id}" title="Puts it back in Waiting for you">Change</button> <button type="button" class="ghost sm" data-lvdel="${x.id}" title="Remove it completely, as if it was never entered">Delete</button></td></tr>`;
+    <td style="white-space:nowrap"><button type="button" class="ghost sm" data-undo="${x.id}" title="Puts it back in Waiting for you">Change</button> ${x.status === 'approved' && overWeekend(x.start_date, x.end_date) ? `<button type="button" class="ghost sm" data-we="${x.id}">Take out weekend</button> ` : ''}<button type="button" class="ghost sm" data-lvdel="${x.id}" title="Remove it completely, as if it was never entered">Delete</button></td></tr>`;
   const label = `${days[0].toLocaleDateString([], { month: 'short', day: 'numeric' })} – ${days[6].toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}`, now = wsOf(new Date());
   const week = `<div class="row" style="margin-top:18px;align-items:flex-end"><h3 class="grow" style="margin:0">Week of ${esc(label)}</h3>
       <button type="button" class="sec" id="lw-prev" aria-label="Week before">◀ Week</button><button type="button" class="sec" id="lw-next" aria-label="Week after">Week ▶</button>${wk === now ? '' : '<button type="button" class="sec" id="lw-now">This week</button>'}
@@ -5861,6 +5885,11 @@ async function tabLeave() {
   const decide = async (id, status) => {
     const note = status === 'denied' ? await askNote('Deny request', 'Reason (optional, the employee sees it)') : '';
     if (note === null) return;
+    const x = r.data.find(y => y.id === id);
+    if (status === 'approved' && x && overWeekend(x.start_date, x.end_date)) {
+      const w = await askWeekend(x); if (!w) return;
+      if (w === 'skip') { try { await splitWeekend(x, { status, decision_note: null, decided_at: new Date().toISOString() }); } catch (e) { return toast(errMsg(e), 'bad'); } toast('Approved, weekend left out', 'ok'); tabLeave(); refreshLeaveBadge(); return; }
+    }
     const u = await db().from('leave_requests').update({ status, decision_note: note || null, decided_at: new Date().toISOString() }).eq('id', id);
     if (u.error) return toast(errMsg(u.error), 'bad');
     toast(status === 'approved' ? 'Approved' : 'Denied', 'ok'); tabLeave(); refreshLeaveBadge();
@@ -5877,6 +5906,10 @@ async function tabLeave() {
     c.disabled = true; const u = await db().from('leave_requests').update({ job_id: c.value || null }).eq('id', c.dataset.lvjob); c.disabled = false;
     if (u.error) { c.value = was; return toast(errMsg(u.error), 'bad'); } was = c.value; toast('Job saved', 'ok');
   }; });
+  $$('[data-we]').forEach(b => b.onclick = async () => {
+    const x = r.data.find(y => y.id === b.dataset.we); if (!x || !await confirmBox('Take out the weekend', `Leave Saturday and Sunday out of ${nm(x)}'s ${LEAVE_KIND[x.kind]} time, ${leaveDates(x)}? The hours on Timesheets go down. If that payroll was already sent to Foundation, fix it there too.`, 'Take out weekend')) return;
+    b.disabled = true; try { await splitWeekend(x); toast('Weekend taken out', 'ok'); } catch (e) { toast(errMsg(e), 'bad'); } tabLeave();
+  });
   $$('[data-ap]').forEach(b => b.onclick = () => decide(b.dataset.ap, 'approved'));
   $$('[data-dn]').forEach(b => b.onclick = () => decide(b.dataset.dn, 'denied'));
   $$('[data-lvdel]').forEach(b => b.onclick = async () => {
