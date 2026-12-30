@@ -1474,6 +1474,7 @@ function subNew(jobId) {
     el('go').disabled = true; const r = await sb.from('submittals').insert(row).select('id').single(); if (r.error) { el('go').disabled = false; return e(errMsg(r.error)); }
     await loadAll(); open(r.data.id); };
 }
+const subWord = v => String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
 const subKey = v => String(v == null ? '' : v).trim().toLowerCase();
 // Brings in a job's register. Items already here are updated from the file (status, dates, comments); notes and vendors typed here are kept.
 async function subImport(list) {
@@ -1481,7 +1482,8 @@ async function subImport(list) {
   const seen = new Set(), at = new Map(D.sub.map(s => [s.job_id + '|' + subKey(s.spec) + '|' + subKey(s.item), s])), FIELDS = ['status', 'code', 'gc_no', 'sent_on', 'due_on', 'returned_on', 'comments', 'link'].concat(D.dbv < 49 ? [] : ['spec_url', 'gov_no']);
   const rows = list.map(x => { const j = byCode(x.job), key = j && j.id + '|' + subKey(x.spec) + '|' + subKey(x.item), cur = key && at.get(key), dup = key && seen.has(key); if (key) seen.add(key);
     const n = { spec: str(x.spec, 30), spec_title: str(x.spec_title, 200), item: str(x.item, 12), title: str(x.title, 200), para: str(x.para, 60), kind: str(x.kind, 100), review: str(x.review, 40), status: SUB_ST[x.status] ? x.status : 'todo', code: str(x.code, 2), gc_no: str(x.gc_no, 60), vendor: str(x.vendor, 100), sent_on: dt(x.sent_on), due_on: dt(x.due_on), returned_on: dt(x.returned_on), needed_on: dt(x.needed_on), comments: str(x.comments, 20000), note: str(x.note, 2000), link: subLink(x.link) || null, ...(D.dbv < 49 ? {} : { spec_url: subLink(x.spec_url) || (cur && cur.spec_url) || null, gov_no: str(x.gov_no, 60) || (cur && cur.gov_no) || null }), revs: Array.isArray(x.revs) ? x.revs : [], want_files: Array.isArray(x.files) ? x.files.map(String) : [], sort: Math.round(Number(x.sort)) || 0 };
-    let up = null; if (cur) { up = {}; for (const k of FIELDS) if ((n[k] || null) !== (cur[k] || null)) up[k] = n[k]; for (const k of ['vendor', 'note']) if (!cur[k] && n[k]) up[k] = n[k]; for (const k of ['revs', 'want_files']) if (subJson(n[k]) !== subJson(cur[k] || [])) up[k] = n[k]; if (!Object.keys(up).length) up = null; }
+    let up = null; if (cur) { up = {}; for (const k of FIELDS) if ((n[k] || null) !== (cur[k] || null)) up[k] = n[k]; if (n.title && n.title !== cur.title && subWord(n.title) === subWord(cur.title)) up.title = n.title;   // same words, tidied up
+      for (const k of ['vendor', 'note']) if (!cur[k] && n[k]) up[k] = n[k]; for (const k of ['revs', 'want_files']) if (subJson(n[k]) !== subJson(cur[k] || [])) up[k] = n[k]; if (!Object.keys(up).length) up = null; }
     return { x, j, n, cur, up, why: !j ? `job ${x.job} is not in the time clock's job list` : dup ? 'listed twice in the file' : cur && !up ? 'no change' : '' }; });
   const ok = rows.filter(r => !r.why), add = ok.filter(r => !r.cur), upd = ok.filter(r => r.cur), bad = rows.filter(r => r.why && r.why !== 'no change'), same = rows.length - ok.length - bad.length, cnt = k => rows.filter(r => r.n.status === k).length;
   // wording of the spec paragraphs, one copy per paragraph
