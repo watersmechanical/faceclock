@@ -3721,7 +3721,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '3.05';
+const APP_VERSION = '3.06';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -3897,9 +3897,20 @@ async function boot() {
     S.sb = makeClient(S.cfg);
     S.sb.auth.onAuthStateChange(ev => { if (ev === 'SIGNED_OUT' && !S.signingOut && S.view !== 'login') setTimeout(boot, 0); });
   }
-  let session = null;
-  try { session = (await S.sb.auth.getSession()).data.session; } catch (e) { }
-  if (!session) return renderLogin();
+  // With no internet the sign-in can't be renewed, so it comes back empty even though this iPad is still signed in. That is not a sign-out.
+  let session = null; const kept = () => { const k = LS.get('fc-device-auth', null); return k && k.refresh_token && k.user ? k : null; };
+  if (!S.view && kept()) $('#app').innerHTML = '<div class="center-wrap"><p class="muted" role="status">Starting…</p></div>';
+  const ask = S.sb.auth.getSession().then(r => r.data.session, () => null);
+  if (kept() && LS.get('fc.me', null) && LS.get('fc.cache', null)) session = await Promise.race([ask, new Promise(res => setTimeout(() => res(null), 8000))]); else session = await ask;
+  const weak = !session && kept(); if (!session && !weak) return renderLogin();
+  if (weak) {
+    const me = LS.get('fc.me', null), c = LS.get('fc.cache', null); clearTimeout(S.weakT);
+    if (!me || me.user_id !== weak.user.id || !c) { S.view = 'weak'; renderMessage('Waiting for the internet', 'This device is still signed in, but it can\'t reach the time clock. It keeps trying by itself. Check the Wi-Fi if this stays up.', false); S.weakT = setTimeout(() => { if (S.view === 'message') boot(); }, 15000); return; }
+    session = { user: weak.user }; S.me = me; S.data = c; S.data.settings = { ...DEFAULT_SETTINGS, ...(c.settings || {}) };
+    toast('Weak internet: using saved data', 'bad');
+    // Get the real thing as soon as the internet is back.
+    const again = async () => { const g = await S.sb.auth.getSession().catch(() => null); if (g && g.data.session) { loadData(S.sb).catch(() => { }); return; } if (!kept()) return boot(); S.weakT = setTimeout(again, 15000); }; S.weakT = setTimeout(again, 15000);
+  } else {
   // Who am I?
   try {
     const r = await S.sb.from('app_users').select('*').eq('user_id', session.user.id).maybeSingle();
@@ -3917,6 +3928,7 @@ async function boot() {
     const c = LS.get('fc.cache', null);
     if (c && isNetErr(e)) { S.data = c; S.data.settings = { ...DEFAULT_SETTINGS, ...(c.settings || {}) }; toast('Offline: using saved data', 'bad'); }
     else return renderMessage('Could not load data', errMsg(e), true);
+  }
   }
   if (S.me.role === 'mobile') return startMobile();
   if (S.me.role === 'site') {
@@ -4348,14 +4360,14 @@ function kioskDbv() { if (S.sb) S.sb.rpc('fc_schema_version').then(r => { if (!r
 async function startKiosk(siteId) {
   stopKiosk();
   S.view = 'kiosk';
-  Object.assign(K, { active: true, siteId, paused: false, cand: null, unknown: 0, blink: null, cooldown: LS.get('fc.cooldown', {}), recent: LS.get('fc.recent', []), panel: null, lastSyncOk: true });
+  Object.assign(K, { active: true, siteId, paused: false, cand: null, unknown: 0, blink: null, cooldown: LS.get('fc.cooldown', {}), recent: LS.get('fc.recent', []), panel: null, lastSyncOk: true, camOn: false, camBusy: false });
   const site = S.data.sites.find(s => s.id === siteId);
   const st = settings();
   $('#app').innerHTML = `<div class="kiosk">
     <div class="k-head"><div><div class="site">${esc(site ? site.name : 'Site')}</div><div class="small" style="color:#94a3b8">${esc(st.company || 'FaceClock')}</div></div>
       <span id="k-sync" class="pill"></span><div class="clock" id="k-clock"></div><button type="button" class="sm" id="k-mgr">Manager</button></div>
     <div class="k-body">
-      <div class="k-cam"><video id="k-video" playsinline muted></video><div class="ring" id="k-ring"></div><div class="msg" id="k-msg">Starting camera…</div></div>
+      <div class="k-cam"><video id="k-video" playsinline muted></video><div class="ring" id="k-ring"></div><div class="msg" id="k-msg">Starting camera…</div><button type="button" id="k-camgo" hidden style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:3">Try camera again</button></div>
       <div class="k-side">
         <div class="k-box" style="flex:1;display:flex;flex-direction:column"><h3>On the clock now</h3><div class="k-list" id="k-list"></div></div>
         <button type="button" class="k-big k-pin" id="k-pinbtn">${settings().requireFace ? 'Face not working? Enter your PIN' : 'Use PIN instead'}</button>
@@ -4373,7 +4385,7 @@ async function startKiosk(siteId) {
   kioskDbv();
   K.onOnline = () => { Q.flush(); refreshRecent(); renderSync(); };
   window.addEventListener('online', K.onOnline); window.addEventListener('offline', renderSync);
-  K.onVis = () => { if (document.visibilityState === 'visible') { requestWake(); geoAsk(); } };
+  K.onVis = () => { if (document.visibilityState === 'visible') { requestWake(); geoAsk(); kioskCamera(); } };
   document.addEventListener('visibilitychange', K.onVis);
   requestWake();
   if ((st.gps || st.requireLocation) && navigator.geolocation) {
@@ -4381,12 +4393,36 @@ async function startKiosk(siteId) {
     K.geoT = setInterval(geoAsk, 3 * 60000); geoAsk();
   }
   Q.flush(); refreshRecent();
-  try { K.stream = await startCamera(K.video); }
-  catch (e) { setMsg('Camera unavailable: ' + errMsg(e) + ' Use PIN.'); setTimeout(() => Issues.log('camera', 'The iPad camera did not start: ' + errMsg(e), { every: 600000 }), 8000); return; }
-  if (!K.active) { stopStream(K.stream); return; }
-  setMsg('Loading face recognition…');
+  $('#k-camgo').onclick = () => kioskCamera(true); $('#k-sync').onclick = whyBlocked;
+  kioskCamera();
+}
+// Starts the camera, and keeps trying if it won't start or the iPad takes it away.
+const camLive = () => !!K.stream && K.stream.getVideoTracks().some(t => t.readyState === 'live');
+async function kioskCamera(tapped) {
+  if (!K.active || K.camBusy || camLive()) return; const v = K.video; K.camBusy = true; clearTimeout(K.camT); const b = $('#k-camgo'); if (b) b.hidden = true;
+  if (tapped) setMsg('Starting camera…');
+  let st = null, err = null; try { st = await startCamera(v); } catch (e) { err = e; }
+  if (K.video !== v || !K.active) { stopStream(st); return; }
+  K.camBusy = false;
+  if (err) {
+    const denied = /NotAllowed|Security/i.test(err.name || ''), pin = settings().requireFace ? '' : ' Use PIN for now.';
+    setMsg((denied ? 'The camera is not allowed. Tap Try camera again and choose Allow. If it doesn\'t ask: iPad Settings → Apps → Safari → Camera → Allow.' : /NotReadable|Abort|TrackStart/i.test(err.name || '') ? 'Something else is using the camera. Close other apps, then tap Try camera again.' : 'The camera did not start (' + errMsg(err) + ').') + pin);
+    if (b) b.hidden = false;
+    setTimeout(() => Issues.log('camera', 'The iPad camera did not start: ' + (err.name ? err.name + ': ' : '') + errMsg(err), { every: 600000 }), 8000);
+    if (!denied) K.camT = setTimeout(kioskCamera, 20000);   // when it's not allowed, asking over and over would only pop up the question
+    return;
+  }
+  stopStream(K.stream); K.stream = st; st.getVideoTracks().forEach(t => t.addEventListener('ended', () => { if (K.active && K.stream === st) K.camT = setTimeout(kioskCamera, 1500); }));
+  if (K.camOn) { if (Face.ready) setMsg('Look at the camera'); return; }
+  K.camOn = true; setMsg('Loading face recognition…');
   loadFaceWithRetry();
   kioskLoop();
+}
+function whyBlocked() {
+  const lb = locationBlock(); if (!lb) return;
+  const off = K.posErr === 1; if (off) K.posErr = null; geoAsk();
+  const m = openModal(`<h2>${/from /.test(lb) ? 'Not at the job site' : off ? 'Location is off' : 'Finding this iPad'}</h2><p>${esc(lb)}</p>${/from /.test(lb) ? '' : `<ol class="steps"><li>If the iPad asks to use your location, tap <b>Allow</b>.</li><li>iPad <b>Settings → Privacy &amp; Security → Location Services</b>: turn it <b>on</b>. Tap <b>Safari Websites</b> and pick <b>While Using</b>.</li><li>iPad <b>Settings → Apps → Safari → Location</b>: pick <b>Allow</b>.</li><li>Come back here and reload this page.</li></ol>`}<div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Close</button><button type="button" id="wb-go">Reload this page</button></div>`);
+  $('#wb-go', m.el).onclick = () => location.reload();
 }
 // An iPad that sits still stops reporting where it is, so the last reading got too old overnight and stopped the first people in the morning.
 // Ask again every few minutes, when the screen wakes, and right away when someone is waiting.
@@ -4417,7 +4453,7 @@ function loadFaceWithRetry() {
 function stopKiosk() {
   if (!K.active) return;
   K.active = false;
-  clearTimeout(K.loopT); clearTimeout(K.faceRetryT); clearInterval(K.clockT); clearInterval(K.flushT); clearInterval(K.recentT); clearInterval(K.dataT); clearInterval(K.geoT); K.geoBusy = 0; K.geoWait = 0;
+  clearTimeout(S.weakT); clearTimeout(K.camT); clearTimeout(K.loopT); clearTimeout(K.faceRetryT); clearInterval(K.clockT); clearInterval(K.flushT); clearInterval(K.recentT); clearInterval(K.dataT); clearInterval(K.geoT); K.geoBusy = 0; K.geoWait = 0;
   window.removeEventListener('online', K.onOnline); window.removeEventListener('offline', renderSync);
   document.removeEventListener('visibilitychange', K.onVis);
   if (K.geoW != null && navigator.geolocation) navigator.geolocation.clearWatch(K.geoW); K.geoW = null;
