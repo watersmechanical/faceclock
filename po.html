@@ -14,7 +14,8 @@
   header { background:#0f172a; color:#fff; padding:12px 20px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
   a.btnlink { display:inline-block; background:#0d9488; color:#fff; text-decoration:none; font-weight:700; font-size:13px; border-radius:8px; padding:6px 12px; white-space:nowrap; } a.btnlink:hover { filter:brightness(1.1); }
   #nav { order:9; display:flex; flex-wrap:wrap; gap:8px; width:100%; }
-  #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; } #nav a.co { background:#7c3aed; } #nav a.rfi { background:#0891b2; } #nav a.sub { background:#be185d; }
+  #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; } #nav a.co { background:#7c3aed; } #nav a.rfi { background:#0891b2; } #nav a.sub { background:#be185d; } #nav a.jobs { background:#fff; color:#0f172a; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin-top:14px; } .tile { border:1px solid var(--line); border-radius:10px; padding:9px 12px; } .tile b { font-size:18px; } .card.jsec { border-top:5px solid var(--c); }
   header b { font-size:18px; } header .grow { flex:1; }
   header button { background:#334155; }
   main { max-width:1200px; margin:18px auto; padding:0 14px 60px; }
@@ -54,7 +55,7 @@
 </style>
 </head>
 <body>
-<header><b>Waters Mechanical</b><span class="muted" id="sub">Purchase orders</span><span class="grow"></span><span id="nav" hidden><a class="clock" href="./">Time clock</a><a class="po" href="#pos" id="nav-po">Purchase orders</a><a class="co" href="#gc" id="nav-co">Change orders</a><a class="rfi" href="#rfi" id="nav-rfi">RFIs</a><a class="sub" href="#submittals" id="nav-sub">Submittals</a><a class="forms" href="forms-admin.html">Employee forms</a></span><span class="small muted" id="who"></span><button id="out" class="sm" hidden>Sign out</button></header>
+<header><b>Waters Mechanical</b><span class="muted" id="sub">Purchase orders</span><span class="grow"></span><span id="nav" hidden><a class="clock" href="./">Time clock</a><a class="jobs" href="#jobs" id="nav-jobs">Jobs</a><a class="po" href="#pos" id="nav-po">Purchase orders</a><a class="co" href="#gc" id="nav-co">Change orders</a><a class="rfi" href="#rfi" id="nav-rfi">RFIs</a><a class="sub" href="#submittals" id="nav-sub">Submittals</a><a class="forms" href="forms-admin.html">Employee forms</a></span><span class="small muted" id="who"></span><button id="out" class="sm" hidden>Sign out</button></header>
 <main>
   <p class="muted" id="loading" role="status" style="text-align:center;padding:40px 0">Loading…</p>
   <div class="card narrow" id="signin" hidden>
@@ -201,13 +202,14 @@ const pill = po => `<span class="pill ${STATUS[po.status][1]}">${STATUS[po.statu
 const TABS = [['pos', 'Purchase orders'], ['tickets', 'Delivery tickets'], ['vendors', 'Vendors'], ['reports', 'Committed cost'], ['export', 'Send to Foundation'], ['settings', 'Settings']];
 function render() {
   // Change orders to the GC are their own program: same page and sign-in, but their own button and no PO tabs.
-  const gc = A.tab === 'gc', rf = A.tab === 'rfi', su = A.tab === 'submittals', own = gc || rf || su;   // RFIs and submittals work the same way
-  $('#sub').textContent = gc ? 'Change orders to the GC' : rf ? 'RFIs to the GC' : su ? 'Submittals' : 'Purchase orders'; document.title = (gc ? 'Change orders' : rf ? 'RFIs' : su ? 'Submittals' : 'Purchase orders') + ' · Waters Mechanical';
-  $('#nav-po').hidden = !own; $('#nav-co').hidden = gc; $('#nav-rfi').hidden = rf; $('#nav-sub').hidden = su; $('#tabs').hidden = own;
-  if (gc) return viewGc(); if (rf) return viewRfi(); if (su) return viewSub();
+  const gc = A.tab === 'gc', rf = A.tab === 'rfi', su = A.tab === 'submittals', jb = A.tab === 'jobs', own = gc || rf || su || jb;   // RFIs and submittals work the same way
+  $('#sub').textContent = gc ? 'Change orders to the GC' : rf ? 'RFIs to the GC' : su ? 'Submittals' : jb ? 'Everything by job' : 'Purchase orders'; document.title = (gc ? 'Change orders' : rf ? 'RFIs' : su ? 'Submittals' : jb ? 'Jobs' : 'Purchase orders') + ' · Waters Mechanical';
+  $('#nav-jobs').hidden = jb; $('#nav-po').hidden = !own; $('#nav-co').hidden = gc; $('#nav-rfi').hidden = rf; $('#nav-sub').hidden = su; $('#tabs').hidden = own;
+  if (!A.edit && !A.gc && !A.rfi && !A.sub) A.back = null;   // only an item opened from a job page goes back to that job
+  if (jb) return viewJobs(); if (gc) return viewGc(); if (rf) return viewRfi(); if (su) return viewSub();
   const ready = exportReady();
   $('#tabs').innerHTML = TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${A.tab === k ? 'on' : ''}">${l}${k === 'export' && (ready.pos.length + ready.cos.length) ? ` <span class="pill warn">${ready.pos.length + ready.cos.length}</span>` : ''}${k === 'tickets' && needPo().length ? ` <span class="pill warn">${needPo().length}</span>` : ''}</button>`).join('');
-  $$('[data-tab]').forEach(b => b.onclick = () => { A.tab = b.dataset.tab; A.edit = null; A.gc = null; A.rfi = null; A.sub = null; try { history.replaceState(null, '', '#' + A.tab); } catch (e) { } render(); });
+  $$('[data-tab]').forEach(b => b.onclick = () => { A.tab = b.dataset.tab; A.edit = null; A.gc = null; A.rfi = null; A.sub = null; A.back = null; try { history.replaceState(null, '', '#' + A.tab); } catch (e) { } render(); });
   if (A.edit) return viewEdit();
   ({ pos: viewList, tickets: viewTickets, vendors: viewVendors, reports: viewReports, export: viewExport, settings: viewSettings })[A.tab]();
 }
@@ -406,7 +408,7 @@ function viewEdit() {
     $('#e-ship').oninput = () => { if (E.ship !== 'custom') { E.ship = 'custom'; $('#ship-job').className = 'sm sec'; $('#ship-off').className = 'sm sec'; } };
   }
   $('#e-vendor').onchange = () => { read(); const v = vendor(po.vendor_id); if (isCard(v) && !String(E.from || '').trim() && E.ai && E.ai.vendor && E.ai.vendor.name) E.from = E.ai.vendor.name.slice(0, 40); vendorDefaults(E.lines, v); if (v.terms && (!po.terms || po.terms === S().terms)) po.terms = v.terms; render(); };
-  $('#back').onclick = () => { A.edit = null; render(); };
+  $('#back').onclick = () => { A.edit = null; if (!jobBack()) render(); };
   const err = t => { $('#e-err').textContent = t || ''; };
   if ($('#ai-read')) {
     $('#ai-read').onclick = () => { if (!D.ai.has_key) return toast('The quote reader is not set up yet. Add the Claude API key on the Settings tab.', 'bad', 6000); $('#ai-file').value = ''; $('#ai-file').click(); };
@@ -1332,7 +1334,7 @@ function viewGcEdit() {
     tot();
   };
   draw(); $('#g-oh').oninput = tot;
-  $('#g-back').onclick = () => { A.gc = null; render(); };
+  $('#g-back').onclick = () => { A.gc = null; if (!jobBack()) render(); };
   if ($('#g-cdates')) $('#g-cdates').onclick = ev => { ev.preventDefault(); if (!locked) read(); gcDates(() => render()); };
   const save = async sent => {
     read(); err(); if (!c.title.trim()) return err('Give the change order a title.'); if (!c.co_date) return err('Enter the date.');
@@ -1595,7 +1597,7 @@ function viewSubEdit() {
   $$('[data-sgo]').forEach(b => b.onclick = async () => { const to = D.sub.find(x => x.id === ids[at + Number(b.dataset.sgo)]); if (!to) return;
     if (seen() !== before && !await confirmBox('Changes not saved', 'You changed something on this submittal and have not saved it. Move on without saving?', 'Move on without saving', true)) return;
     A.sub = { s: { ...to }, y: A.sub.y }; render(); window.scrollTo(0, 0); });
-  $('#s-back').onclick = () => { const y = A.sub.y || 0; A.sub = null; render(); window.scrollTo(0, y); };
+  $('#s-back').onclick = () => { const y = A.sub.y || 0; A.sub = null; if (jobBack()) return; render(); window.scrollTo(0, y); };
   $('#s-code').onchange = () => { const k = SUB_BYCODE[$('#s-code').value]; if (k) $('#s-status').value = k; };
   $('#s-save').onclick = async () => { read(); err(); if (!s.title) return err('Type what it is.'); const su = $('#s-specurl') ? $('#s-specurl').value.trim() : null; if (su && !subLink(su)) return err('The spec link has to start with https://'); const row = {}; for (const k of ['title', 'status', 'code', 'gc_no', 'vendor', 'sent_on', 'due_on', 'returned_on', 'needed_on', 'kind', 'para', 'review', 'comments', 'note'].concat($('#s-govno') ? ['gov_no'] : [])) row[k] = s[k];
     try { must(await sb.from('submittals').update(row).eq('id', s.id)); if (su !== null && su !== (s.spec_url || '')) must(await sb.from('submittals').update({ spec_url: su || null }).eq('job_id', s.job_id).eq('spec', s.spec)); await loadAll(); A.sub.s = { ...D.sub.find(x => x.id === s.id) }; render(); toast('Saved', 'ok'); } catch (e) { err(errMsg(e)); } };
@@ -1735,7 +1737,7 @@ function viewRfiEdit() {
   const err = t => { $('#r-err').textContent = t || ''; };
   const read = () => { Object.assign(r, { title: $('#r-title').value, rfi_date: $('#r-date').value, status: $('#r-status').value, due_date: $('#r-due').value, sent_date: $('#r-sent').value, priority: $('#r-pri').value, reason: $('#r-reason').value, sent_from: $('#r-from').value, gc_ref: $('#r-ref').value, gc_name: $('#r-gc').value, sent_to: $('#r-to').value, cc: $('#r-cc').value,
     ref_drawings: $('#r-dwg').value, ref_specs: $('#r-spec').value, location: $('#r-loc').value, disciplines: $('#r-disc').value, question: $('#r-q').value, solution: $('#r-sol').value, cost_impact: $('#r-cost').value, sched_impact: $('#r-sched').value, originated_by: $('#r-orig').value, answer: $('#r-ans').value, answered_by: $('#r-ansby').value, answered_on: $('#r-anson').value, note: $('#r-note').value }); };
-  $('#r-back').onclick = () => { A.rfi = null; render(); };
+  $('#r-back').onclick = () => { A.rfi = null; if (!jobBack()) render(); };
   const save = async to => {
     read(); err(); if (!r.title.trim()) return err('Give the RFI a title.'); if (!r.rfi_date) return err('Enter the date.');
     const status = to || r.status, t = k => String(r[k] || '').trim() || null;
@@ -1793,6 +1795,59 @@ async function rfiPrint(r) {
 }
 
 /* ---------- sign-in ---------- */
+/* ---------- everything under each job ---------- */
+// POs, change orders, RFIs, submittals and invoices each keep their own page. This one gathers them by job.
+const goTab = t => { A.tab = t; try { history.replaceState(null, '', '#' + t); } catch (e) { } };
+function jobBack() { const b = A.back; A.back = null; if (!b) return false; goTab('jobs'); A.jb.job = b.job; render(); window.scrollTo(0, b.y); return true; }
+const jobOurs = s => s.status !== 'not_ours' && s.status !== 'na', jobFix = s => s.status === 'resubmit' || s.status === 'disapproved';
+function jobStuff(id) {
+  const pos = D.pos.filter(p => p.job_id === id), gc = D.gc.filter(c => c.job_id === id), rfi = D.rfi.filter(r => r.job_id === id), sub = D.sub.filter(s => s.job_id === id), inv = pos.flatMap(p => D.invBy.get(p.id) || []);
+  const ours = sub.filter(jobOurs), live = pos.filter(p => p.status === 'issued' || p.status === 'closed'), gcSum = st => r2(gc.filter(c => c.status === st).reduce((a, c) => a + gcTotal(c), 0));
+  const look = [...rfi.filter(rfiLate).map(r => ['rfi', r.id, rfiName(r), r.title, `Answer was due ${mdy(r.due_date)}`, 'bad']), ...ours.filter(subLate).map(s => ['sub', s.id, `Submittal ${s.spec} · ${s.item}`, s.title, `Due back ${mdy(s.due_on)}`, 'bad']),
+    ...ours.filter(jobFix).map(s => ['sub', s.id, `Submittal ${s.spec} · ${s.item}`, s.title, SUB_ST[s.status][0], s.status === 'resubmit' ? 'warn' : 'bad']), ...rfi.filter(r => r.status === 'draft').map(r => ['rfi', r.id, rfiName(r), r.title, 'Draft, not sent', 'warn']), ...pos.filter(p => p.status === 'draft').map(p => ['po', p.id, `PO ${p.po_no}`, [vendor(p.vendor_id).name, p.description].filter(Boolean).join(' · '), 'Draft, not issued', 'warn'])];
+  return { id, pos, gc, rfi, sub, ours, inv, look, spent: r2(live.reduce((a, p) => a + totals(p).revised, 0)), appr: gcSum('approved'), pend: gcSum('pending'), done: ours.filter(s => s.status === 'approved').length, any: pos.length + gc.length + rfi.length + sub.length };
+}
+function jobOpen(kind, id) {
+  const back = { job: A.jb.job, y: window.scrollY };
+  if (kind === 'sub') { goTab('submittals'); A.sub = { s: { ...D.sub.find(x => x.id === id) }, y: 0 }; A.back = back; render(); }
+  else { goTab({ po: 'pos', gc: 'gc', rfi: 'rfi' }[kind]); A.back = back; ({ po: openPo, gc: gcOpen, rfi: rfiOpenEdit })[kind](id); }
+  A.back = back; window.scrollTo(0, 0);
+}
+function viewJobs() {
+  const f = A.jb = A.jb || { job: '', old: false, more: {} };
+  if (f.job && job(f.job).id) return viewJob(f);
+  const list = D.jobs.map(j => ({ j, x: jobStuff(j.id) })).filter(r => r.x.any), old = list.filter(r => !r.j.active).length;
+  const rows = list.filter(r => r.j.active || f.old).sort((a, b) => (b.j.active ? 1 : 0) - (a.j.active ? 1 : 0) || String(a.j.code).localeCompare(String(b.j.code), undefined, { numeric: true })), n = v => v || '<span class="muted">0</span>';
+  $('#view').innerHTML = `<div class="card"><div class="row"><div class="grow"><h1 style="margin:0">Jobs</h1><div class="small muted">Click a job to see its POs, change orders, RFIs, submittals and invoices together.</div></div>${old ? `<label style="font-weight:400;margin:0"><input type="checkbox" id="j-old" ${f.old ? 'checked' : ''}> Show inactive jobs (${old})</label>` : ''}</div></div>
+    <div class="card">${rows.length ? `<div class="tablewrap"><table><tr><th>Job</th><th class="num">Needs a look</th><th class="num">POs</th><th class="num">On POs $</th><th class="num">COs approved $</th><th class="num">COs pending $</th><th class="num">Open RFIs</th><th class="num">Submittals approved</th><th></th></tr>
+      ${rows.map(({ j, x }) => `<tr class="click" data-job="${j.id}"><td><b style="color:var(--brand)">${esc(jobLabel(j.id))}</b>${j.active ? '' : ' <span class="small muted">(inactive)</span>'}</td><td class="num">${x.look.length ? `<span class="pill ${x.look.some(l => l[5] === 'bad') ? 'bad' : 'warn'}">${x.look.length}</span>` : n(0)}</td><td class="num">${n(x.pos.length)}</td><td class="num">${money(x.spent)}</td><td class="num">${money(x.appr)}</td><td class="num">${money(x.pend)}</td><td class="num">${n(x.rfi.filter(rfiIsOpen).length)}</td><td class="num" style="white-space:nowrap">${x.ours.length ? `${x.done} of ${x.ours.length}` : ''}</td><td class="num muted">›</td></tr>`).join('')}</table></div>` : '<p class="muted">Nothing on any active job yet.</p>'}</div>`;
+  if ($('#j-old')) $('#j-old').onchange = () => { f.old = $('#j-old').checked; render(); };
+  $$('[data-job]').forEach(tr => tr.onclick = () => { f.job = tr.dataset.job; f.more = {}; render(); window.scrollTo(0, 0); });
+}
+function viewJob(f) {
+  const x = jobStuff(f.job), j = job(f.job), LIM = 8, end = gcDate(f.job);
+  const tile = (l, v, s) => `<div class="tile"><div class="small muted">${l}</div><b>${v}</b><div class="small muted">${s || '&nbsp;'}</div></div>`;
+  const sec = (k, name, color, all, heads, row, note, full) => { const show = f.more[k] ? all : all.slice(0, LIM); return `<div class="card jsec" id="j-${k}" style="--c:${color}"><div class="row" style="align-items:center"><h2 style="margin:0">${name} (${all.length})</h2><span class="small muted grow">${note || ''}</span>${full ? `<button type="button" class="sec sm" data-jfull="${full}">Go to ${name} ›</button>` : ''}</div>
+    ${all.length ? `<div class="tablewrap" style="margin-top:8px"><table><tr>${heads.map(h => `<th class="${h[0] === '$' ? 'num' : ''}">${h.replace(/^\$/, '')}</th>`).join('')}</tr>${show.map(row).join('')}</table></div>${all.length > LIM ? `<button type="button" class="ghost" data-jmore="${k}">${f.more[k] ? 'Show fewer' : `Show all ${all.length}`}</button>` : ''}` : '<p class="muted small" style="margin:8px 0 0">None on this job.</p>'}</div>`; };
+  const tr = (kind, id, cells) => `<tr class="click" data-jopen="${kind}" data-id="${id}">${cells.map(c => Array.isArray(c) ? `<td class="num">${c[0]}</td>` : `<td>${c}</td>`).join('')}</tr>`;
+  const first = (list, fn, then) => [...list].sort((a, b) => (fn(b) ? 1 : 0) - (fn(a) ? 1 : 0) || then(a, b)), num = (a, b) => String(a || '').localeCompare(String(b || ''), undefined, { numeric: true });
+  const pos = first(x.pos, p => p.status === 'draft', (a, b) => String(b.po_date).localeCompare(String(a.po_date)) || num(b.po_no, a.po_no)), gc = first(x.gc, c => c.status === 'pending' || c.status === 'estimate', (a, b) => b.co_no - a.co_no), rfi = first(x.rfi, r => rfiIsOpen(r) || r.status === 'draft', rfiSort);
+  const rank = s => subLate(s) || jobFix(s) ? 0 : subOpen(s) ? 1 : s.status === 'todo' ? 2 : 3, sub = [...x.ours].sort((a, b) => rank(a) - rank(b) || a.sort - b.sort || num(a.spec, b.spec) || num(a.item, b.item)), inv = [...x.inv].sort((a, b) => String(b.inv_date || '').localeCompare(String(a.inv_date || '')));
+  A.subIds = sub.map(s => s.id);   // Next and Previous on a submittal follow this list
+  $('#view').innerHTML = `<div class="card"><button type="button" class="sec sm" id="j-back">← All jobs</button><h1 style="margin:8px 0 0">${esc(jobLabel(f.job))}</h1>${j.active && !end ? '' : `<div class="small muted">${[j.active ? '' : 'Inactive', end ? 'Contract ends ' + mdy(end) : ''].filter(Boolean).join(' · ')}</div>`}
+      <div class="tiles">${tile('On POs', money(x.spent), 'issued and closed')}${tile('Change orders approved', money(x.appr), money(x.pend) + ' pending')}${tile('Open RFIs', x.rfi.filter(rfiIsOpen).length, x.rfi.filter(rfiLate).length + ' overdue')}${tile('Submittals approved', x.ours.length ? `${x.done} of ${x.ours.length}` : '0', x.ours.filter(subOpen).length + ' waiting on an answer')}</div></div>
+    ${x.look.length ? sec('look', 'Needs a look', '#b91c1c', x.look, ['Item', 'What', 'Why'], l => tr(l[0], l[1], [`<b>${esc(l[2])}</b>`, esc(l[3] || ''), `<span class="pill ${l[5]}">${esc(l[4])}</span>`])) : ''}
+    ${sec('po', 'Purchase orders', '#16a34a', pos, ['PO no', 'Date', 'Vendor', 'Description', '$Total', 'Status'], p => tr('po', p.id, [`<b>${esc(p.po_no)}</b>`, mdy(p.po_date), esc(vendor(p.vendor_id).name || ''), esc(p.description || ''), [money(totals(p).revised)], pill(p)]), '', 'po')}
+    ${sec('gc', 'Change orders', '#7c3aed', gc, ['CO no', 'Title', 'Date', "GC's no", '$Total', 'Status'], c => tr('gc', c.id, [`<b>${c.co_no}</b>`, esc(c.title), mdy(c.co_date), esc(c.gc_ref || ''), [money(gcTotal(c))], gcPill(c)]), '', 'gc')}
+    ${sec('rfi', 'RFIs', '#0891b2', rfi, ['RFI', 'Title', 'Date', 'Respond by', "GC's no", 'Status'], r => tr('rfi', r.id, [`<b>${r.rfi_no == null ? "GC's" : r.rfi_no}</b>`, esc(r.title), mdy(r.rfi_date), mdy(r.due_date), esc(r.gc_ref || ''), rfiPill(r)]), '', 'rfi')}
+    ${sec('sub', 'Submittals', '#be185d', sub, ['Spec', 'Item', 'Submittal', 'Sent', 'Due back', 'Status'], s => tr('sub', s.id, [`<b style="white-space:nowrap">${esc(s.spec)}</b>`, esc(s.item), esc(s.title), mdy(s.sent_on), subOpen(s) ? mdy(s.due_on) : '', subPill(s)]), x.sub.length > x.ours.length ? `${x.sub.length - x.ours.length} not ours or not applicable left out` : '', 'sub')}
+    ${sec('inv', 'Invoices', '#d97706', inv, ['Invoice', 'Date', 'Vendor', 'PO no', '$Amount', ''], v => { const p = x.pos.find(q => q.id === v.po_id); return `<tr><td><b>${esc(v.invoice_no)}</b></td><td>${mdy(v.inv_date)}</td><td>${esc(v.vendor || vendor(p.vendor_id).name || '')}</td><td>${esc(p.po_no)}</td><td class="num">${v.amount == null ? '' : money(Number(v.amount))}</td><td>${invLink(v.url) ? `<a href="${esc(v.url)}" target="_blank" rel="noopener">Open${v.page_no > 1 ? ` (page ${v.page_no})` : ''}</a>` : ''}</td></tr>`; }, 'matched to this job’s POs')}`;
+  $('#j-back').onclick = () => { f.job = ''; render(); window.scrollTo(0, 0); };
+  $$('[data-jmore]').forEach(b => b.onclick = () => { f.more[b.dataset.jmore] = !f.more[b.dataset.jmore]; const y = window.scrollY; render(); window.scrollTo(0, y); });
+  $$('[data-jopen]').forEach(t => t.onclick = () => jobOpen(t.dataset.jopen, t.dataset.id));
+  $$('[data-jfull]').forEach(b => b.onclick = () => { const k = b.dataset.jfull; if (k === 'po') A.f = { q: '', status: '', job: f.job }; else if (k === 'gc') A.gf = { job: f.job, status: '' }; else if (k === 'rfi') A.rf = { job: f.job, show: '' }; else A.sf = { job: f.job, show: 'ours', q: '' }; goTab({ po: 'pos', gc: 'gc', rfi: 'rfi', sub: 'submittals' }[k]); render(); window.scrollTo(0, 0); });
+}
+
 async function start() {
   $('#signin').hidden = true; $('#loading').hidden = !$('#app').hidden;   // the sign-in form only shows once we know nobody is signed in
   const { data: { session } } = await sb.auth.getSession();
@@ -1809,7 +1864,7 @@ async function start() {
     D.dbv = v.data;
     await loadAll();
   } catch (e) { $('#out').hidden = false; return err(errMsg(e)); }
-  if (/^#(pos|tickets|gc|rfi|submittals|vendors|export|settings)$/.test(location.hash) && !start.linked) { A.tab = location.hash.slice(1); start.linked = true; }
+  if (/^#(jobs|pos|tickets|gc|rfi|submittals|vendors|export|settings)$/.test(location.hash) && !start.linked) { A.tab = location.hash.slice(1); start.linked = true; }
   $('#loading').hidden = true; $('#signin').hidden = true; $('#app').hidden = false; $('#out').hidden = false; $('#nav').hidden = false; $('#who').textContent = session.user.email; render();
 }
 $('#si').onsubmit = async e => {
@@ -1825,7 +1880,7 @@ $('#si').onsubmit = async e => {
 // Signing out here signs the time clock and the forms page out on this computer too (and only on this computer)
 $('#out').onclick = async () => { await sb.auth.signOut({ scope: 'local' }); A.edit = null; start(); };
 // The Purchase orders and Change orders buttons switch programs without leaving the page
-window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (!/^(pos|gc|rfi|submittals|tickets|vendors|export|settings)$/.test(h) || $('#app').hidden || h === A.tab) return; A.tab = h; A.edit = null; A.gc = null; A.rfi = null; A.sub = null; render(); });
+window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (!/^(jobs|pos|gc|rfi|submittals|tickets|vendors|export|settings)$/.test(h) || $('#app').hidden || h === A.tab) return; A.tab = h; A.edit = null; A.gc = null; A.rfi = null; A.sub = null; A.back = null; render(); });
 sb.auth.onAuthStateChange(ev => { if (ev === 'SIGNED_OUT' && !$('#app').hidden) setTimeout(() => { A.edit = null; start(); }, 0); });
 start().catch(e => { $('#loading').hidden = true; $('#signin').hidden = false; $('#si-err').textContent = errMsg(e); });
 </script>
