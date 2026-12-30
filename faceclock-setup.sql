@@ -3537,8 +3537,11 @@ end $$;
 revoke all on function public.web_subs_job(text, text, uuid), public.web_subs_file(text, text, text, uuid) from public;
 grant execute on function public.web_subs_job(text, text, uuid), public.web_subs_file(text, text, text, uuid) to anon, authenticated;
 
+-- ===== Version 2.99: each person's job location. The iPad there compares faces with its own crew first. Empty = moves around. =====
+alter table public.employees add column if not exists home_site uuid references public.sites(id) on delete set null;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 52 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 53 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

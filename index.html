@@ -3646,8 +3646,11 @@ end $$;
 revoke all on function public.web_subs_job(text, text, uuid), public.web_subs_file(text, text, text, uuid) from public;
 grant execute on function public.web_subs_job(text, text, uuid), public.web_subs_file(text, text, text, uuid) to anon, authenticated;
 
+-- ===== Version 2.99: each person's job location. The iPad there compares faces with its own crew first. Empty = moves around. =====
+alter table public.employees add column if not exists home_site uuid references public.sites(id) on delete set null;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 52 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 53 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -3656,7 +3659,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.98';
+const APP_VERSION = '2.99';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -4152,12 +4155,16 @@ function faceScore(desc, scans) {
   const d = scans.map(x => dist(desc, x)).sort((a, b) => a - b).slice(0, 3);
   return d.reduce((a, b) => a + b, 0) / d.length;
 }
+// On an iPad, someone whose job location is a different site needs a closer match than the crew that works there, so look-alikes on other jobs
+// don't get in the way. Anyone who punched here in the last day or so, or has no job location, counts as this crew.
+const FACE_AWAY = 0.06;
+function faceAway(e) { return !!(K.active && K.siteId && e.home_site && e.home_site !== K.siteId && !(K.recent || []).some(p => p.employee_id === e.id && p.site_id === K.siteId)); }
 const FACE_GAP = 0.05;   // the best match must beat the next person by at least this much
 function bestMatch(desc, exceptId) {
   let best = null, next = null;
   for (const e of S.data.employees) {
     if (!e.active || e.pending || e.id === exceptId || !Array.isArray(e.face_descriptors) || !e.face_descriptors.length) continue;   // new hires don't count until approved
-    const m = { emp: e, dist: faceScore(desc, e.face_descriptors) };
+    const m = { emp: e, dist: faceScore(desc, e.face_descriptors) + (faceAway(e) ? FACE_AWAY : 0) };
     if (!best || m.dist < best.dist) { next = best; best = m; } else if (!next || m.dist < next.dist) next = m;
   }
   if (best) { best.next = next; best.unsure = !!next && next.dist - best.dist < FACE_GAP; }
@@ -4304,14 +4311,12 @@ async function startKiosk(siteId) {
   kioskDbv();
   K.onOnline = () => { Q.flush(); refreshRecent(); renderSync(); };
   window.addEventListener('online', K.onOnline); window.addEventListener('offline', renderSync);
-  K.onVis = () => { if (document.visibilityState === 'visible') requestWake(); };
+  K.onVis = () => { if (document.visibilityState === 'visible') { requestWake(); geoAsk(); } };
   document.addEventListener('visibilitychange', K.onVis);
   requestWake();
   if ((st.gps || st.requireLocation) && navigator.geolocation) {
-    K.geoW = navigator.geolocation.watchPosition(
-      p => { K.pos = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, at: Date.now() }; K.posErr = null; renderSync(); },
-      e => { K.posErr = e.code; renderSync(); },
-      { enableHighAccuracy: true, maximumAge: 60000, timeout: 30000 });
+    K.geoW = navigator.geolocation.watchPosition(geoGot, geoBad, { enableHighAccuracy: true, maximumAge: 60000, timeout: 30000 });
+    K.geoT = setInterval(geoAsk, 3 * 60000); geoAsk();
   }
   Q.flush(); refreshRecent();
   try { K.stream = await startCamera(K.video); }
@@ -4320,6 +4325,25 @@ async function startKiosk(siteId) {
   setMsg('Loading face recognition…');
   loadFaceWithRetry();
   kioskLoop();
+}
+// An iPad that sits still stops reporting where it is, so the last reading got too old overnight and stopped the first people in the morning.
+// Ask again every few minutes, when the screen wakes, and right away when someone is waiting.
+function geoGot(p) { K.pos = { lat: p.coords.latitude, lng: p.coords.longitude, acc: p.coords.accuracy, at: Date.now() }; K.posErr = null; K.geoWait = 0; renderSync(); }
+function geoBad(e) { K.posErr = e.code; renderSync(); }
+function geoAsk() {
+  const st = settings(); if (!K.active || !(st.gps || st.requireLocation) || !navigator.geolocation || K.geoBusy && Date.now() - K.geoBusy < 40000) return;
+  K.geoBusy = Date.now(); const done = () => { K.geoBusy = 0; };
+  navigator.geolocation.getCurrentPosition(p => { done(); geoGot(p); }, e => {
+    if (e.code === 1) { done(); return geoBad(e); }
+    navigator.geolocation.getCurrentPosition(p => { done(); geoGot(p); }, x => { done(); geoBad(x); }, { enableHighAccuracy: false, maximumAge: 60000, timeout: 15000 });   // Wi-Fi alone is good enough
+  }, { enableHighAccuracy: true, maximumAge: 60000, timeout: 12000 });
+}
+const geoStale = () => !K.pos || Date.now() - K.pos.at > 10 * 60000;
+// True while the iPad is still finding itself: give it up to 30 seconds before telling anyone the clock is locked.
+function geoWaiting() {
+  if (!settings().requireLocation || !geoStale() || K.posErr === 1 || !navigator.geolocation) { K.geoWait = 0; return false; }
+  geoAsk(); if (!K.geoWait || Date.now() - K.geoWait > 120000) K.geoWait = Date.now();
+  return Date.now() - K.geoWait < 30000;
 }
 function loadFaceWithRetry() {
   Face.load().then(() => { if (K.active) setMsg('Look at the camera'); }).catch(() => {
@@ -4331,7 +4355,7 @@ function loadFaceWithRetry() {
 function stopKiosk() {
   if (!K.active) return;
   K.active = false;
-  clearTimeout(K.loopT); clearTimeout(K.faceRetryT); clearInterval(K.clockT); clearInterval(K.flushT); clearInterval(K.recentT); clearInterval(K.dataT);
+  clearTimeout(K.loopT); clearTimeout(K.faceRetryT); clearInterval(K.clockT); clearInterval(K.flushT); clearInterval(K.recentT); clearInterval(K.dataT); clearInterval(K.geoT); K.geoBusy = 0; K.geoWait = 0;
   window.removeEventListener('online', K.onOnline); window.removeEventListener('offline', renderSync);
   document.removeEventListener('visibilitychange', K.onVis);
   if (K.geoW != null && navigator.geolocation) navigator.geolocation.clearWatch(K.geoW); K.geoW = null;
@@ -4470,12 +4494,18 @@ function handleDetection(det, frame) {
     setMsg(`${first}, you already punched at ${fmtTime(s.last ? s.last.ts : cd)}. Step away.`);
     return;
   }
+  if (geoWaiting()) { setMsg(`Hi ${first}, one moment. Checking the location…`); return; }
   const lb = locationBlock(); if (lb) { setMsg(lb); Issues.log('ipad_location', `${m.emp.name} was recognised, but the iPad's location check stopped the punch: ${lb}`, { emp: m.emp.id, every: 600000 }); return; }
   K.lastMatch = { id: m.emp.id, dist: m.dist };
   openActionPanel(m.emp, 'face', snapPhoto(K.video));
 }
 
 function openActionPanel(emp, method, photo) {
+  if (geoWaiting()) {   // came in by PIN: hold the door open until the location is in
+    const p = K.panel = openModal(`${modalHead('One moment')}<p style="font-size:20px">Checking this iPad's location…</p>`, { onClose: () => { clearInterval(t); if (K.panel === p) K.panel = null; K.cand = null; } });
+    const args = [...arguments], t = setInterval(() => { if (!K.active || K.panel !== p) return clearInterval(t); if (!geoWaiting()) { p.close(); openActionPanel(...args); } }, 400);
+    return;
+  }
   const lb = locationBlock();
   if (lb) {
     K.panel = openModal(`${modalHead('Clock-in is locked')}<p style="font-size:18px">${esc(lb)}</p><div class="row" style="justify-content:flex-end"><button type="button" data-close>OK</button></div>`, { onClose: () => { K.panel = null; K.cand = null; } });
@@ -5549,7 +5579,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday', smwdp: 'SMWDP' };   // employees can only ask for Sick; the office adds the others
-const SCHEMA_VERSION = 52;
+const SCHEMA_VERSION = 53;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -6482,13 +6512,13 @@ const ISSUE_HELP = {
   web_crash: 'The page itself had a problem. Send Claude a picture of this line.',
   web_form: 'They missed something or a photo or camera didn\'t work. They could try again, so this only matters if you never got it.',
   web_pin: 'Look up their PIN with Show PINs on the Employee list / Attendance tab. If the last 4 of the SSN is wrong or missing, fix it under Employee list → Edit. After 5 wrong tries they have to wait an hour.',
-  not_recognised: 'If this is the person named, their saved face is weak. Erase it (Employee list → Edit → Erase face data) and have them set it up again in good light. If the score is far over the limit, it may be someone who isn\'t set up yet.',
+  not_recognised: 'If this is the person named, tap Re-enroll by their name on the Employee list and scan them again in good light. If they clock in fine other days, ignore it. It may also be someone who isn\'t set up yet, because the name is only the closest guess.',
   face_far: 'They stood too far from the iPad. The screen now tells them to step closer.',
   face_close: 'They stood too close to the iPad.',
   face_side: 'Their face was at the edge of the picture. Check the iPad is aimed at where people stand.',
   face_dark: 'It was too dark at the iPad. Add a light in front of where people stand.',
   face_backlit: 'There was bright light behind them (a window or door). Turn the iPad so the light is behind it instead.',
-  face_mixup: 'Two people look alike to the clock, so it asked for a PIN instead of guessing. Re-enroll both in good light, close to the camera, without hats or glasses.',
+  face_mixup: 'Two people look alike to the clock, so it asks for a PIN when it can\'t tell. Re-enroll both in good light, close to the camera, without hats or glasses. If they work at different sites, set their job locations on the Employee list.',
   face_wrong: 'The clock showed the wrong name and the person said so. Nothing was punched. Re-enroll the person whose name came up.',
   no_blink: 'They were recognised, but the blink check didn\'t see their eyes close and open. Common with dark safety glasses, dim light or standing too far back. If it keeps happening, turn off "Require a blink" in Settings.',
   camera: 'The iPad\'s camera didn\'t start. On the iPad: Settings → Apps → Safari → Camera → Allow, then reopen the time clock.',
@@ -6496,7 +6526,7 @@ const ISSUE_HELP = {
   pin_wrong: 'Someone typed a PIN that isn\'t on file. Reprint their slip from Employee list → PIN slips.',
   pin_blocked: 'A PIN alone isn\'t accepted while "Require face to clock in" is on. If it really was them, re-enroll their face in good light, or tick "May clock in with PIN instead of face" on the employee.',
   pin_error: 'The PIN couldn\'t be checked, usually because the iPad was offline.',
-  ipad_location: 'The iPad couldn\'t confirm it is at the site. Check Location Services on the iPad, or the site\'s pin and allowed distance.',
+  ipad_location: 'The iPad couldn\'t confirm it is at the site. If it says "Waiting", check that Location Services and Wi-Fi are on. If it says how far away it is, check the site\'s pin and allowed distance.',
   punch_refused: 'The database refused this punch, so it was NOT saved. If the week is locked, unlock it in Timesheets. Enter the punch from Clock in/out.',
   phone_location: 'Their phone wouldn\'t share its location. They need Location Services on and allowed for this website.',
   phone_no_site: 'The job they picked has no site location. Set the Job site under Jobs and sites → Edit.',
@@ -7078,6 +7108,29 @@ function parseCodes(text) {
 }
 /* ---------- office clock in / out ---------- */
 // One list to set who uses the time clock. Anyone unticked is left off Timesheets and Clock in/out.
+const homeOpts = v => `<option value="">Moves around</option>${S.data.sites.filter(s => s.active || s.id === v).map(s => `<option value="${s.id}" ${s.id === v ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}`;
+// Everyone's job location in one place, filled in from where they have been clocking in.
+async function jobLocations(done) {
+  const people = S.data.employees.filter(e => e.active && !e.pending && e.clocks_in !== false).sort((a, b) => a.name.localeCompare(b.name));
+  const m = openModal(`${modalHead('Job locations')}<p>Pick where each person usually clocks in. The iPad there compares faces with its own crew first, so look-alikes on other jobs don't get in the way.</p>
+    <p class="small muted">People can still clock in at another site. If the iPad isn't sure there, it asks for their PIN and then their face. Leave <b>Moves around</b> for anyone who changes sites a lot.</p>
+    <div class="row" style="align-items:center"><button type="button" class="sec" id="jl-fill" disabled>Fill in from the last 2 weeks</button><span class="muted small" id="jl-n">Checking recent punches…</span></div>
+    <div style="max-height:50vh;overflow:auto;margin-top:8px">${people.map(e => `<div class="row" style="align-items:center;gap:10px;padding:3px 0"><span class="grow">${esc(e.name)} <span class="muted small" data-jh="${e.id}"></span></span><select data-jl="${e.id}" aria-label="Job location for ${esc(e.name)}" style="width:210px">${homeOpts(e.home_site)}</select></div>`).join('')}</div>
+    <div class="err" id="jl-err"></div><div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="jl-go">Save</button></div>`, { sticky: true });
+  const sel = $$('[data-jl]', m.el), err = t => { $('#jl-err', m.el).textContent = t || ''; }, best = new Map();
+  fetchAll(() => db().from('punches').select('id,employee_id,site_id').eq('kind', 'in').not('site_id', 'is', null).gte('ts', addDays(new Date(), -14).toISOString()).order('id')).then(ps => {
+    const open = new Set(S.data.sites.filter(s => s.active).map(s => s.id)), by = {}; for (const p of ps) if (open.has(p.site_id)) { const c = by[p.employee_id] || (by[p.employee_id] = {}); c[p.site_id] = (c[p.site_id] || 0) + 1; }
+    for (const s of sel) { const c = by[s.dataset.jl], h = $(`[data-jh="${s.dataset.jl}"]`, m.el); if (!c) { h.textContent = '· no punches lately'; continue; } const [id, n] = Object.entries(c).sort((a, b) => b[1] - a[1])[0], all = Object.values(c).reduce((a, b) => a + b, 0);
+      if (n / all >= 0.7) best.set(s.dataset.jl, id); h.textContent = n === all ? `· ${siteName(id)}` : `· ${n} of ${all} at ${siteName(id)}`; }
+    $('#jl-n', m.el).textContent = `${best.size} people clock in mostly at one place`; $('#jl-fill', m.el).disabled = !best.size;
+  }).catch(e => { $('#jl-n', m.el).textContent = 'Could not check recent punches. Pick them by hand.'; });
+  $('#jl-fill', m.el).onclick = () => { let n = 0; for (const s of sel) if (best.has(s.dataset.jl) && s.value !== best.get(s.dataset.jl)) { s.value = best.get(s.dataset.jl); n++; } $('#jl-n', m.el).textContent = `${n} filled in. Look them over, then Save.`; };
+  $('#jl-go', m.el).onclick = async () => {
+    const ch = sel.filter(s => s.value !== (empById(s.dataset.jl).home_site || '')); if (!ch.length) return m.close(); err(); $('#jl-go', m.el).disabled = true;
+    for (const v of new Set(ch.map(s => s.value))) { const r = await db().from('employees').update({ home_site: v || null }).in('id', ch.filter(s => s.value === v).map(s => s.dataset.jl)); if (r.error) { $('#jl-go', m.el).disabled = false; return err(errMsg(r.error)); } }
+    await refreshData(); m.close(); toast(`${ch.length} job location${ch.length === 1 ? '' : 's'} saved`, 'ok'); done();
+  };
+}
 async function whoClocksIn(done) {
   const people = S.data.employees.filter(e => e.active && !e.pending).sort((a, b) => a.name.localeCompare(b.name));
   const m = openModal(`${modalHead('Who clocks in, and what they do')}<p>Pick each person's trade. It shows under their name on Timesheets.</p><p>Uncheck anyone who doesn't have to clock in, like owners and salaried office staff. They come off <b>Timesheets</b> and <b>Clock in/out</b>, and the iPad won't let them punch. Hours they already have stay.</p>
@@ -7555,7 +7608,7 @@ function tabEmployees() {
   const nAct = list.filter(e => e.active).length, nIn = list.length - nAct;
   const shown = list.filter(e => A.empShow === 'all' || (A.empShow === 'active' ? e.active : !e.active));
   A.empView = 'list';
-  $('#page').innerHTML = `${peopleNav()}<div class="card"><div class="row"><h2 class="grow" style="margin:0">Employees</h2><button type="button" class="sec" id="e-who">Who clocks in, trades…</button><button type="button" class="sec" id="e-showpins">${pinsOn() ? 'Hide PINs' : 'Show PINs'}</button><button type="button" class="sec" id="e-pins">PIN slips…</button><button type="button" class="sec" id="e-imp">Import from file</button><button type="button" id="e-add">+ Add employee</button></div>
+  $('#page').innerHTML = `${peopleNav()}<div class="card"><div class="row"><h2 class="grow" style="margin:0">Employees</h2><button type="button" class="sec" id="e-who">Who clocks in, trades…</button>${S.dbv >= 53 ? '<button type="button" class="sec" id="e-loc">Job locations…</button>' : ''}<button type="button" class="sec" id="e-showpins">${pinsOn() ? 'Hide PINs' : 'Show PINs'}</button><button type="button" class="sec" id="e-pins">PIN slips…</button><button type="button" class="sec" id="e-imp">Import from file</button><button type="button" id="e-add">+ Add employee</button></div>
     ${(p => p.length ? `<div class="card" style="border-left:4px solid var(--warn);margin:10px 0"><h3 style="margin-top:0">New hire sign-ups waiting for you (${p.length})</h3>
       <p class="small muted">They signed themselves up online and can fill out onboarding forms. They can't clock in until you approve them. Add their Foundation employee # when you approve.</p>
       <div class="tablewrap"><table><tr><th>Name</th><th>Phone</th><th>Email</th><th>Signed up</th><th>Face</th><th></th></tr>${p.map(e => `<tr><td><b>${esc(e.name)}</b></td><td data-ph="${e.id}"></td><td data-em="${e.id}"></td><td>${fmtDT(e.created_at)}</td><td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Scanned</span>' : '<span class="pill">Not yet</span>'}</td>
@@ -7571,7 +7624,7 @@ function tabEmployees() {
       <option value="all" ${A.empShow === 'all' ? 'selected' : ''}>Everyone (${list.length})</option></select></div></div>
     <div class="tablewrap"><table style="margin-top:10px"><tr><th>Name</th><th class="hide-sm">Employee #</th><th>Face</th><th>PIN</th><th>Status</th><th></th></tr>
     ${shown.length ? '' : `<tr><td colspan="6" class="muted">${A.empShow === 'inactive' ? 'No inactive employees.' : 'No employees to show.'}</td></tr>`}
-    ${shown.map(e => `<tr><td><button type="button" class="ghost" data-file="${e.id}" title="Open their page" style="padding:0;font-weight:700;text-align:left">${esc(e.name)}</button>${e.trade ? `<div class="muted small">${esc(e.trade)}</div>` : ''}${e.any_location ? ' <span class="pill warn">Clocks in anywhere</span>' : ''}${e.foreman ? ' <span class="pill blue">Foreman</span>' : ''}${e.vz_vehicle ? ` <span class="pill">Truck ${esc(vzName(e.vz_vehicle))}</span>` : ''}</td><td class="hide-sm">${esc(e.emp_code || '')}</td>
+    ${shown.map(e => `<tr><td><button type="button" class="ghost" data-file="${e.id}" title="Open their page" style="padding:0;font-weight:700;text-align:left">${esc(e.name)}</button>${e.trade ? `<div class="muted small">${esc(e.trade)}</div>` : ''}${e.home_site ? `<div class="muted small">📍 ${esc(siteName(e.home_site))}</div>` : ''}${e.any_location ? ' <span class="pill warn">Clocks in anywhere</span>' : ''}${e.foreman ? ' <span class="pill blue">Foreman</span>' : ''}${e.vz_vehicle ? ` <span class="pill">Truck ${esc(vzName(e.vz_vehicle))}</span>` : ''}</td><td class="hide-sm">${esc(e.emp_code || '')}</td>
       <td>${e.face_descriptors && e.face_descriptors.length ? '<span class="pill ok">Enrolled</span>' : '<span class="pill">Not enrolled</span>'}${e.face_consent_at ? ` <button type="button" class="ghost sm" data-consent="${e.id}">Consent</button>` : ''}</td>
       <td>${e.has_pin ? `<span class="pill blue" data-pin="${e.id}">Set</span>` : '<span class="muted small">none</span>'}${e.face_exempt ? ' <span class="pill warn" title="May clock in with PIN instead of face">PIN OK</span>' : ''}${e.has_ssn4 ? '' : ' <span class="muted small" title="No SSN digits, so they can\'t use the time-off website">· no SSN</span>'}</td>
       <td>${e.pending ? '<span class="pill warn">New sign-up</span>' : e.active ? (e.clocks_in === false ? '<span class="pill">Doesn\'t clock in</span>' : 'Active') : '<span class="muted">Inactive</span>'}</td>
@@ -7592,7 +7645,7 @@ function tabEmployees() {
     if (u.error) return toast(errMsg(u.error), 'bad');
     await refreshData(); tabEmployees(); toast(e.name + ' can now clock in', 'ok');
   });
-  $('#e-pins').onclick = randomPins; $('#e-who').onclick = () => whoClocksIn(tabEmployees);
+  $('#e-pins').onclick = randomPins; $('#e-who').onclick = () => whoClocksIn(tabEmployees); if ($('#e-loc')) $('#e-loc').onclick = () => jobLocations(tabEmployees);
   $('#e-showpins').onclick = () => { A.pinsUntil = pinsOn() ? 0 : Date.now() + 5 * 60000; tabEmployees(); };
   if (pinsOn()) fillPins(shown.filter(e => e.has_pin));
   $$('[data-consent]').forEach(b => b.onclick = () => showConsents(empById(b.dataset.consent)));
@@ -7691,6 +7744,7 @@ function empForm(e) {
     <div class="row"><div class="grow"><label>Employee # (optional, matches Foundation)</label><input id="ef-c" value="${esc(e ? e.emp_code || '' : '')}"></div>
 <div class="grow"><label>Trade (for the per diem report)</label><select id="ef-tr"><option value="">—</option>${TRADES.concat(e && e.trade && !TRADES.includes(e.trade) ? [e.trade] : []).map(t => `<option ${e && e.trade === t ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></div>
 </div>
+    ${S.dbv >= 53 ? `<label>Job location (where they usually clock in)</label><select id="ef-home">${homeOpts(e && e.home_site)}</select>` : ''}
     <label>PIN for clocking in without face (4–6 digits${e && e.has_pin ? '. Has a PIN: leave empty to keep it. To reprint it, use PIN slips → Reprint slips' : ', optional'})</label><input id="ef-p" inputmode="numeric" maxlength="6" autocomplete="off">
     ${e && e.has_pin ? '<label class="chk"><input type="checkbox" id="ef-pclear"> Remove PIN</label>' : ''}
     <label>Last 4 of SSN, for requesting time off on the website (${e && e.has_ssn4 ? 'saved, leave empty to keep it' : 'optional'})</label><input id="ef-s" inputmode="numeric" maxlength="4" autocomplete="off">
@@ -7721,6 +7775,7 @@ function empForm(e) {
     row.face_exempt = $('#ef-fx', m.el).checked;
     if ($('#ef-any', m.el).checked || (e && 'any_location' in e)) row.any_location = $('#ef-any', m.el).checked;
     if ($('#ef-fm', m.el).checked || (e && 'foreman' in e)) row.foreman = $('#ef-fm', m.el).checked;
+    if ($('#ef-home', m.el)) row.home_site = $('#ef-home', m.el).value || null;
     if ($('#ef-vz', m.el)) row.vz_vehicle = $('#ef-vz', m.el).value || null;
     const erasing = e && e.active && !row.active && e.face_descriptors && e.face_descriptors.length;
     if (erasing) { row.face_descriptors = []; row.face_consent_at = null; }
