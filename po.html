@@ -203,7 +203,7 @@ const STATUS = { draft: ['Draft', ''], issued: ['Issued', 'ok'], closed: ['Close
 const pill = po => `<span class="pill ${STATUS[po.status][1]}">${STATUS[po.status][0]}</span>${po.exported_at ? ' <span class="pill blue" title="Sent to Foundation">In Foundation</span>' : ''}`;
 
 /* ---------- tabs ---------- */
-const TABS = [['pos', 'Purchase orders'], ['tickets', 'Delivery tickets'], ['vendors', 'Vendors'], ['reports', 'Committed cost'], ['export', 'Send to Foundation'], ['settings', 'Settings']];
+const TABS = [['pos', 'Purchase orders'], ['tickets', 'Delivery tickets'], ['invoices', 'Invoices'], ['vendors', 'Vendors'], ['reports', 'Committed cost'], ['export', 'Send to Foundation'], ['settings', 'Settings']];
 function render() {
   if ($('#colmenu')) $('#colmenu').shut();
   // Change orders to the GC are their own program: same page and sign-in, but their own button and no PO tabs.
@@ -213,10 +213,10 @@ function render() {
   if (!A.edit && !A.gc && !A.rfi && !A.sub) A.back = null;   // only an item opened from a job page goes back to that job
   if (jb) return viewJobs(); if (gc) return viewGc(); if (rf) return viewRfi(); if (su) return viewSub();
   const ready = exportReady();
-  $('#tabs').innerHTML = TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${A.tab === k ? 'on' : ''}">${l}${k === 'export' && (ready.pos.length + ready.cos.length) ? ` <span class="pill warn">${ready.pos.length + ready.cos.length}</span>` : ''}${k === 'tickets' && needPo().length ? ` <span class="pill warn">${needPo().length}</span>` : ''}</button>`).join('');
+  $('#tabs').innerHTML = TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${A.tab === k ? 'on' : ''}">${l}${k === 'export' && (ready.pos.length + ready.cos.length) ? ` <span class="pill warn">${ready.pos.length + ready.cos.length}</span>` : ''}${k === 'tickets' && needPo().length ? ` <span class="pill warn">${needPo().length}</span>` : ''}${k === 'invoices' && invNeed().length ? ` <span class="pill warn">${invNeed().length}</span>` : ''}</button>`).join('');
   $$('[data-tab]').forEach(b => b.onclick = () => { A.tab = b.dataset.tab; A.edit = null; A.gc = null; A.rfi = null; A.sub = null; A.back = null; try { history.replaceState(null, '', '#' + A.tab); } catch (e) { } render(); });
   if (A.edit) return viewEdit();
-  ({ pos: viewList, tickets: viewTickets, vendors: viewVendors, reports: viewReports, export: viewExport, settings: viewSettings })[A.tab]();
+  ({ pos: viewList, tickets: viewTickets, invoices: viewInvoices, vendors: viewVendors, reports: viewReports, export: viewExport, settings: viewSettings })[A.tab]();
 }
 async function refresh() { await loadAll(); render(); }
 
@@ -583,20 +583,178 @@ const fileSize = n => n == null ? '' : n < 1024 * 1024 ? Math.max(1, Math.round(
 const invLink = u => /^https:\/\//i.test(u || '') ? u : '';
 // Says what is left to do when no invoices are in the program at all.
 const invHint = () => D.dbv < 48 ? 'Invoices are not on yet. Tap the yellow bar at the top of this page first.' : D.invErr ? 'The invoices could not be loaded: ' + D.invErr : 'The invoice list has not been brought in yet. On the Purchase orders list, click Import… and pick the file named "PO invoices".';
+const invName = x => x.vendor || (x.po_id && vendor((D.pos.find(p => p.id === x.po_id) || {}).vendor_id).name) || '';
+const invOpen = (x, inner, extra = '') => x.file_path ? `<a href="#" data-invo="${x.id}">${inner}</a>` : invLink(x.url) ? `<a href="${esc(invLink(x.url))}" target="_blank" rel="noopener">${inner}${extra}</a>` : inner;
+// An invoice added here is kept with the program, so it opens through a short-lived link.
+document.addEventListener('click', async ev => { const a = ev.target.closest && ev.target.closest('[data-invo]'); if (!a) return; ev.preventDefault(); const x = D.inv.find(y => y.id === a.dataset.invo); if (!x) return;
+  const w = window.open('', '_blank'), r = await sb.storage.from(BUCKET).createSignedUrl(x.file_path, 300); if (r.error) { if (w) w.close(); return toast(errMsg(r.error), 'bad', 6000); } if (w) w.location = r.data.signedUrl; else location.href = r.data.signedUrl; });
+const invDrop = id => D.dbv >= 55 ? `<button type="button" class="drop" id="${id}"><b>Drag invoices here</b><br><span class="small">or click to choose them. One PDF can have several invoices in it.</span></button><input type="file" id="${id}-f" accept="image/*,application/pdf,.pdf" multiple hidden>` : '';
+function wireInvDrop(id, po, el) { const b = $('#' + id); if (!b) return; const add = l => invAdd(l, po, el); b.onclick = () => $(`#${id}-f`).click(); $(`#${id}-f`).onchange = ev => { const l = [...ev.target.files]; ev.target.value = ''; add(l); }; A.invAt = [po, el]; dropOn(el === '#iq' ? $('#view .card') : b, add); invDraw(po, el); }
 function invCard(po) {
-  const list = D.invBy.get(po.id) || []; if (!list.length) return `<div class="card" id="po-inv"><h2 style="margin:0">Invoices</h2><p class="muted" style="margin:6px 0 0">${D.inv.length ? 'No invoice from the job packets matched this PO.' : esc(invHint())}</p></div>`;
-  const tot = r2(list.reduce((s, x) => s + Number(x.amount || 0), 0)), rev = totals(po).revised, urls = [...new Set(list.map(x => invLink(x.url)).filter(Boolean))], over = rev > 0 && tot > rev * 1.1 + 1;
+  const list = D.invBy.get(po.id) || [], drop = invDrop('pi-drop') + '<div id="pi-q"></div>'; if (!list.length) return `<div class="card" id="po-inv"><h2 style="margin:0">Invoices</h2><p class="muted" style="margin:6px 0 10px">${D.inv.length ? 'No invoices on this PO yet.' : esc(invHint())}</p>${drop}</div>`;
+  const tot = r2(list.reduce((s, x) => s + Number(x.amount || 0), 0)), rev = totals(po).revised, linked = list.filter(x => !x.file_path && invLink(x.url)), urls = [...new Set(linked.map(x => invLink(x.url)))], over = rev > 0 && tot > rev * 1.1 + 1;
   return `<div class="card" id="po-inv"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Invoices (${list.length})</h2>${urls.length === 1 ? `<a class="btnlink" href="${esc(urls[0])}" target="_blank" rel="noopener">Open the invoices (PDF)</a>` : ''}</div>
-    <p class="small muted" style="margin:4px 0 8px">From the job packets on the shared drive. You need to be signed in to the company's Microsoft account to open them.</p>
-    <div class="tablewrap"><table><tr><th>Invoice</th><th>Date</th><th>Vendor</th><th class="num">Amount</th><th>How it matched</th><th></th></tr>${list.map(x => `<tr><td>${urls.length > 1 && invLink(x.url) ? `<a href="${esc(invLink(x.url))}" target="_blank" rel="noopener"><b>${esc(x.invoice_no)}</b></a>` : `<b>${esc(x.invoice_no)}</b>`}${urls.length === 1 && list.length > 1 && x.page_no ? ` <span class="small muted">page ${x.page_no}</span>` : ''}</td><td>${mdy(x.inv_date)}</td><td>${esc(x.vendor || '')}</td><td class="num">${x.amount == null ? '' : money(Number(x.amount))}</td><td class="small muted">${esc(x.how || '')}</td><td class="num"><button type="button" class="ghost sm" data-invrm="${x.id}">Not this PO</button></td></tr>`).join('')}
-      <tr><td colspan="3"><b>Invoiced so far</b></td><td class="num"><b>${money(tot)}</b></td><td class="small">${rev ? `PO is ${money(rev)}${over ? ' <span class="pill warn">Over the PO</span>' : ''}` : ''}</td><td></td></tr></table></div><div class="err" id="inv-err"></div></div>`;
+    ${linked.length ? `<p class="small muted" style="margin:4px 0 8px">${linked.length === list.length ? 'From' : `${linked.length} are from`} the job packets on the shared drive. You need to be signed in to the company's Microsoft account to open ${linked.length === 1 ? 'it' : 'those'}.</p>` : ''}
+    <div class="tablewrap"><table><tr><th>Invoice</th><th>Date</th><th>Vendor</th><th class="num">Amount</th><th>How it matched</th><th></th></tr>${list.map(x => `<tr><td>${x.file_path || urls.length > 1 ? invOpen(x, `<b>${esc(x.invoice_no)}</b>`) : `<b>${esc(x.invoice_no)}</b>`}${!x.file_path && urls.length === 1 && linked.length > 1 && x.page_no ? ` <span class="small muted">page ${x.page_no}</span>` : ''}</td><td>${mdy(x.inv_date)}</td><td>${esc(x.vendor || '')}</td><td class="num">${x.amount == null ? '' : money(Number(x.amount))}</td><td class="small muted">${esc(x.how || '')}</td><td class="num"><button type="button" class="ghost sm" data-invrm="${x.id}">Not this PO</button></td></tr>`).join('')}
+      <tr><td colspan="3"><b>Invoiced so far</b></td><td class="num"><b>${money(tot)}</b></td><td class="small">${rev ? `PO is ${money(rev)}${over ? ' <span class="pill warn">Over the PO</span>' : ''}` : ''}</td><td></td></tr></table></div><div class="err" id="inv-err"></div><div style="margin-top:10px">${drop}</div></div>`;
 }
-function wireInv(po) { $$('[data-invrm]').forEach(b => b.onclick = async () => { const x = D.inv.find(y => y.id === b.dataset.invrm); if (!await confirmBox('Take it off this PO', `Take invoice ${x.invoice_no} off PO ${po.po_no}? The PDF on the shared drive is not touched.`, 'Take it off', true)) return;
-  try { must(await sb.from('po_invoices').delete().eq('id', x.id)); await loadAll(); openPo(po.id); } catch (e) { $('#inv-err').textContent = errMsg(e); } }); }
+function invAgain(po) { const h = $('#po-inv'); if (h) { h.outerHTML = invCard(po); wireInv(po); } }   // only this card, so nothing being typed on the PO is lost
+function wireInv(po) { if (!$('#po-inv')) return; wireInvDrop('pi-drop', po, '#pi-q');
+  $$('#po-inv [data-invrm]').forEach(b => b.onclick = async () => { const x = D.inv.find(y => y.id === b.dataset.invrm); if (!await confirmBox('Take it off this PO', `Take invoice ${x.invoice_no} off PO ${po.po_no}? ${x.file_path ? 'It goes to Invoices, under Need a PO.' : 'The PDF on the shared drive is not touched.'}`, 'Take it off', true)) return;
+    try { must(x.file_path ? await sb.from('po_invoices').update({ po_id: null, how: null }).eq('id', x.id) : await sb.from('po_invoices').delete().eq('id', x.id)); await loadAll(); invAgain(po); } catch (e) { $('#inv-err').textContent = errMsg(e); } }); }
+
+/* ---------- vendor invoices dropped in from the computer ---------- */
+const INV_PROMPT = `This file was sent to Waters Mechanical, Inc. (the customer) by a vendor. It holds one or more invoices.
+
+Reply with ONE JSON object and nothing else (no code fences), in exactly this shape:
+{"readable":true,"problem":null,"invoices":[{"pages":[1,1],"kind":"invoice","vendor":null,"invoice_no":null,"date":null,"po_numbers":[],"total":null,"notes":null}]}
+
+Rules:
+- invoices: one entry for each separate invoice in the file, in order. An invoice that runs over several pages is ONE entry. Never add invoices together. Skip blank pages and pages of terms.
+- pages: the first and last page of that invoice in this file, counting from 1.
+- kind: "invoice", "credit" (credit memo or refund), "statement" (a list of open invoices), "estimate" (estimate, quote, proposal or order confirmation), "proforma", "packing" (packing slip or delivery ticket) or "other". Go by what is printed on it, not by the file name.
+- vendor: the company that is billing. It is never Waters Mechanical.
+- invoice_no: the vendor's invoice number, exactly as printed, with any dash and ending. Not the order, account, ticket or customer number.
+- date: the invoice date, YYYY-MM-DD.
+- po_numbers: every value printed or handwritten as the CUSTOMER'S purchase order number (labels such as PO, P.O. No, Cust PO, Customer Order Number, Your Order). Waters Mechanical PO numbers usually start with WM and have 5 digits. Copy each one exactly as written. Use an empty list if there is none or you are not sure.
+- total: the full amount of this one invoice, with tax and freight, before any early payment discount and without earlier balances. A plain number: no $ sign, no commas. Negative for a credit.
+- notes: one short sentence if it is marked paid, past due, or says something the office should check, otherwise null.
+- If something is not printed use null. Never guess. If you cannot read the file, set readable to false and say why in problem.`;
+const INV_KIND = { statement: 'This is a statement, not an invoice.', estimate: 'This is an estimate or quote, not a bill.', proforma: 'This says pro forma, so it is not the final invoice.', packing: 'This looks like a packing slip, not a bill.', other: 'This may not be an invoice.' };
+const invNo = v => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '').replace(/^0+(?=.)/, '');
+const sameVendor = (a, b) => { const x = vnorm(a), y = vnorm(b); return !!x && !!y && (x === y || x.startsWith(y + ' ') || y.startsWith(x + ' ') || (x.split(' ')[0] === y.split(' ')[0] && x.split(' ')[0].length >= 4)); };
+const invAmt = r => { const t = String(r.amount == null ? '' : r.amount).replace(/[$,\s]/g, '').replace(/^\((.*)\)$/, '-$1'); return t === '' || !isFinite(Number(t)) ? null : r2(Number(t)); };
+const invQ = () => A.invq || (A.invq = []);
+window.addEventListener('beforeunload', ev => { if (invQ().some(r => !r.out)) { ev.preventDefault(); ev.returnValue = ''; } });
+const pdfCut = () => window.PDFLib ? Promise.resolve(PDFLib) : pdfCut.p || (pdfCut.p = new Promise((ok, no) => { const x = document.createElement('script'); x.src = 'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js'; x.onload = () => ok(PDFLib); x.onerror = () => { pdfCut.p = null; no(new Error('Could not load the PDF tool. Check the internet and try again.')); }; document.head.append(x); }));
+// Everything worth a look before an invoice is saved. stop: left out unless told otherwise. warn: needs a tick.
+function invCheck(r) {
+  const q = invQ(), amt = invAmt(r), no = invNo(r.no), po = r.poId && D.pos.find(p => p.id === r.poId), stop = [], warn = [], need = [], info = [];
+  if (r.busy) return { stop, warn, need, info, po, amt };
+  if (!no) need.push('Type the invoice number.'); if (amt == null) need.push('Type the amount.');
+  if (r.poText && !po) need.push(`There is no PO ${r.poText} in the program. Fix it or clear it.`);
+  if (no) {
+    const poNo = x => { const p = D.pos.find(y => y.id === x.po_id); return p ? `on PO ${p.po_no}` : 'waiting for a PO'; }, same = D.inv.filter(x => invNo(x.invoice_no) === no && (sameVendor(invName(x), r.vendor) || (amt != null && Math.abs(Number(x.amount || 0) - amt) < .01)));
+    if (same.length) { const t = r2(same.reduce((n, x) => n + Number(x.amount || 0), 0)); if (amt == null || same.some(x => Math.abs(Number(x.amount || 0) - amt) < .01) || Math.abs(t - amt) < .01) stop.push(`You already have this invoice, ${[...new Set(same.map(poNo))].join(' and ')}.`); else warn.push(`You already have invoice ${same[0].invoice_no} for ${money(t)}, ${poNo(same[0])}. This one is ${money(amt)}.`); }
+    const twin = q.slice(0, q.indexOf(r)).find(x => !x.out && invNo(x.no) === no && (sameVendor(x.vendor, r.vendor) || invAmt(x) === amt)); if (twin) stop.push('This invoice is in this list twice.');
+  }
+  if (r.kind === 'statement') stop.push(INV_KIND.statement); else if (INV_KIND[r.kind]) warn.push(INV_KIND[r.kind]);
+  if (po) {
+    if (po.status === 'void') warn.push(`PO ${po.po_no} is void.`);
+    const pv = vendor(po.vendor_id).name || ''; if (r.vendor && pv && !sameVendor(r.vendor, pv)) { const m = matchVendor({ name: r.vendor }); if (!m || m.id !== po.vendor_id) warn.push(`The invoice is from ${r.vendor}, but PO ${po.po_no} is for ${pv}.`); }
+    const said = r.said && r.said.length ? findPoByNumbers(r.said) : null; if (said && said.id !== po.id) warn.push(`The invoice says PO ${said.po_no}.`);
+    const rev = totals(po).revised, had = r2((D.invBy.get(po.id) || []).reduce((n, x) => n + Number(x.amount || 0), 0) + q.slice(0, q.indexOf(r)).filter(x => !x.out && x.poId === po.id).reduce((n, x) => n + (invAmt(x) || 0), 0));
+    if (amt > 0) { if (!(rev > 0)) info.push('This PO has no amount on it.'); else if (had + amt > rev * 1.1 + 1) warn.push(`Goes over the PO. The PO is ${money(rev)}${had ? `, ${money(had)} is already invoiced` : ''}, and this makes ${money(r2(had + amt))}.`); else if (had + amt > rev + .01) info.push(`A little over the PO (${money(rev)}). That may just be tax or freight.`); }
+  } else if (!r.poText) info.push('No PO. It will wait under Need a PO.');
+  if (r.date) { const d = (new Date(r.date + 'T12:00:00') - Date.now()) / 864e5; if (d > 14 || d < -400) warn.push(`Check the date, ${mdy(r.date)}.`); }
+  return { stop, warn, need, info, po, amt };
+}
+// No PO number on it: the one open PO from that vendor for the same money, with or without tax.
+function invGuess(r) {
+  const amt = invAmt(r); if (!(amt > 0) || r.poId || r.poText) return null; const m = matchVendor({ name: r.vendor });
+  const hit = D.pos.filter(p => p.status !== 'void' && !D.invBy.has(p.id) && (m ? p.vendor_id === m.id : sameVendor(vendor(p.vendor_id).name, r.vendor)) && Math.abs((new Date(p.po_date) - new Date(r.date || Date.now())) / 864e5) < 200).filter(p => { const t = totals(p).revised; return t > 0 && [0, .07, .08, .09].some(x => Math.abs(t * (1 + x) - amt) < .02 + amt * .0005); });
+  return hit.length === 1 ? hit[0] : null;
+}
+async function invAdd(files, po, el) {
+  const no = [], jobs = []; let seq = invAdd.n || 0;
+  for (const f of files) {
+    if (!isTicketFile(f)) { no.push(`${f.name}: only PDFs and pictures work here.`); continue; }
+    if (/pdf/i.test(f.type || f.name) && f.size > AI_MAX) { no.push(`${f.name}: over 6 MB. Save it as smaller PDFs.`); continue; }
+    if (invQ().some(r => r.file.name === f.name && r.file.size === f.size)) { no.push(`${f.name} is already in the list.`); continue; }
+    if (invQ().length + jobs.length >= 60) { no.push('That is enough for one time. Save these, then add the rest.'); break; }
+    const r = { k: ++seq, file: f, from: po ? po.id : null, poId: po ? po.id : null, poText: po ? String(po.po_no) : '', vendor: po ? vendor(po.vendor_id).name || '' : '', no: '', date: '', amount: '', kind: 'invoice', said: [], busy: true }; invQ().push(r); jobs.push(r);
+  }
+  invAdd.n = seq + 1000; if (no.length) toast(no.join(' '), 'bad', 8000); invDraw(po, el);
+  const run = async () => { while (jobs.length) { const r = jobs.shift(); if (!invQ().includes(r)) continue; await invRead(r, po); invDraw(...A.invAt); } }; await Promise.all([run(), run(), run()]);
+}
+async function invRead(r, po) {
+  const q = invQ();
+  try {
+    if (!D.ai.has_key) { r.note = 'The reader is not set up, so type these in.'; return; }
+    const isPdf = /pdf/i.test(r.file.type || '') || /\.pdf$/i.test(r.file.name); let n = 1, locked = false;
+    if (isPdf) try { const L = await pdfCut(), d = await L.PDFDocument.load(await r.file.arrayBuffer(), { ignoreEncryption: true }); n = d.getPageCount(); locked = d.isEncrypted; } catch (e) { n = 0; }
+    const a = await askClaude(r.file, null, INV_PROMPT), list = Array.isArray(a.invoices) ? a.invoices.filter(x => x && typeof x === 'object') : [];
+    if (a.readable === false || !list.length) { r.note = 'Could not be read' + (a.problem ? ': ' + String(a.problem).slice(0, 160) : '') + '. Type it in, or take it out.'; return; }
+    const pg = list.map(x => { const [b, e] = Array.isArray(x.pages) ? x.pages.map(Number) : []; return Number.isInteger(b) && Number.isInteger(e) && b >= 1 && e >= b && e <= n ? [b, e] : null; }), split = isPdf && n > 1 && !locked && pg.every(Boolean) && (list.length > 1);
+    const rows = list.map((x, i) => { const s = v => String(v == null ? '' : v).replace(/\s+/g, ' ').trim(), t = i ? { k: r.k + i / 1000, file: r.file, from: r.from } : r, said = (Array.isArray(x.po_numbers) ? x.po_numbers : []).map(s).filter(Boolean), hit = findPoByNumbers(said) || po || null;
+      const raw = Number(String(x.total == null ? '' : x.total).replace(/[$,\s]/g, '')), tot = x.total == null || x.total === '' || !isFinite(raw) ? '' : r2(x.kind === 'credit' ? -Math.abs(raw) : raw);
+      return Object.assign(t, { vendor: s(x.vendor).slice(0, 120) || t.vendor || '', no: s(x.invoice_no).slice(0, 100), date: /^\d{4}-\d\d-\d\d$/.test(x.date || '') && !isNaN(new Date(x.date)) ? x.date : '', amount: tot, kind: INV_KIND[x.kind] || x.kind === 'credit' ? x.kind : 'invoice', said, poId: hit ? hit.id : null, poText: hit ? String(hit.po_no) : '', note: s(x.notes).slice(0, 200), pages: split ? pg[i] : null, page: !split && pg[i] ? pg[i][0] : null, read: true, how: findPoByNumbers(said) ? 'PO number on the invoice' : '', busy: false }); });
+    if (rows.length > 1 && q.includes(r)) q.splice(q.indexOf(r) + 1, 0, ...rows.slice(1));
+  } catch (e) { r.note = errMsg(e) + ' Type it in, or take it out and drop it again.'; }
+  finally { r.busy = false; for (const x of q) if (x.file === r.file && x.out == null && invCheck(x).stop.length) x.out = true; }
+}
+async function invBlob(r) {   // just this invoice's pages, or the file as it came
+  if (/pdf/i.test(r.file.type || '') || /\.pdf$/i.test(r.file.name)) { if (!r.pages) return new Blob([r.file], { type: 'application/pdf' });
+    const L = await pdfCut(), src = r.file._pdf || (r.file._pdf = await L.PDFDocument.load(await r.file.arrayBuffer(), { ignoreEncryption: true })), d = await L.PDFDocument.create(), ix = []; for (let i = r.pages[0]; i <= r.pages[1]; i++) ix.push(i - 1); (await d.copyPages(src, ix)).forEach(p => d.addPage(p)); return new Blob([await d.save()], { type: 'application/pdf' }); }
+  const d = await fileForAi(r.file); return b64Blob(d.data, d.media);
+}
+function invDraw(po, el) {
+  const box = $(el); if (!box) return; const q = invQ().filter(r => !po || r.from === po.id); if (!q.length) { box.innerHTML = ''; return; }
+  // another file can finish reading while a box is being typed in: keep what is typed
+  const at = n => invQ().find(r => String(r.k) === n.closest('[data-iq]').dataset.iq), set = (r, k, v) => { r[k] = v.trim(); r.ok = false; r.err = ''; if (k === 'poText') { const p = r.poText ? findPoByNumbers([r.poText]) : null; r.poId = p ? p.id : null; if (p) r.poText = String(p.po_no); r.how = ''; } };
+  const act = document.activeElement, focus = act && act.dataset.f && box.contains(act) ? { k: act.dataset.f, iq: act.closest('[data-iq]').dataset.iq, v: act.value, dirty: act.value !== act.defaultValue } : null; if (focus && focus.dirty && at(act)) set(at(act), focus.k, focus.v);
+  const C = new Map(q.map(r => [r, invCheck(r)])), busy = q.filter(r => r.busy).length, go = q.filter(r => !r.busy && !r.out), hold = go.filter(r => C.get(r).need.length || ((C.get(r).warn.length || C.get(r).stop.length) && !r.ok)), sum = r2(go.reduce((n, r) => n + (C.get(r).amt || 0), 0));
+  box.innerHTML = `<h3 style="margin:14px 0 4px">Check these, then save${busy ? ` <span class="muted small">Reading ${busy} file${busy === 1 ? '' : 's'}…</span>` : ''}</h3>
+    ${q.map(r => { const c = C.get(r), bad = c.stop.length && !r.ok, tone = r.busy ? '#cbd5e1' : r.out ? '#94a3b8' : c.need.length || bad ? '#dc2626' : c.warn.length ? '#d97706' : '#16a34a', g = !r.busy && !r.out ? invGuess(r) : null, F = (k, l, w, v, x = '') => `<div style="width:${w}px;max-width:100%"><label style="margin:0">${l}</label><input data-f="${k}" value="${esc(v)}" ${x}></div>`;
+      return `<div data-iq="${r.k}" style="border:1px solid var(--line);border-left:5px solid ${tone};border-radius:10px;padding:10px 12px;margin-top:8px${r.out ? ';opacity:.7' : ''}">
+        <div class="row" style="align-items:center;gap:8px"><span class="small muted grow" style="overflow-wrap:anywhere">${esc(r.file.name)}${r.pages ? ` · page${r.pages[0] === r.pages[1] ? ' ' + r.pages[0] : `s ${r.pages[0]} to ${r.pages[1]}`}` : ''}</span>${r.busy ? '<span class="muted small">Reading…</span>' : '<button type="button" class="sec sm" data-see>View</button>'}${r.out ? '<button type="button" class="sec sm" data-in>Put back</button>' : '<button type="button" class="ghost sm" data-out>Take out</button>'}</div>
+        ${r.busy ? '' : r.out ? `<div class="small"><b>${esc([r.vendor, r.no && 'invoice ' + r.no, c.amt == null ? '' : money(c.amt)].filter(Boolean).join(' · ') || 'Left out')}</b>. ${c.stop.length ? esc(c.stop.join(' ')) + ' ' : ''}Left out, so it won't be saved.</div>` : `<div class="row" style="gap:10px;align-items:flex-end;margin-top:6px">${F('poText', 'PO', 110, r.poText, 'placeholder="None" autocomplete="off"')}${F('vendor', 'Vendor', 230, r.vendor, 'maxlength="120"')}${F('no', 'Invoice no', 150, r.no, 'maxlength="100"')}${F('date', 'Date', 150, r.date, 'type="date"')}${F('amount', 'Amount', 120, r.amount === '' ? '' : c.amt == null ? r.amount : c.amt.toFixed(2), 'inputmode="decimal"')}</div>
+        ${c.po ? `<div class="small muted" style="margin-top:4px">PO ${esc(c.po.po_no)}: ${esc([vendor(c.po.vendor_id).name, c.po.description, jobLabel(c.po.job_id)].filter(Boolean).join(' · '))}</div>` : ''}
+        ${g ? `<div class="small" style="margin-top:4px">Same vendor and amount as PO <b>${esc(g.po_no)}</b>${g.description ? ' (' + esc(g.description) + ')' : ''}. <button type="button" class="sec sm" data-use="${g.id}">Use it</button></div>` : ''}
+        ${c.need.map(t => `<div class="err" style="margin:4px 0 0">${esc(t)}</div>`).join('')}${[...c.stop, ...c.warn].map(t => `<div class="small" style="margin-top:4px;color:${c.stop.includes(t) ? 'var(--bad)' : 'var(--warn)'};font-weight:600">${esc(t)}</div>`).join('')}${[...c.info, r.note].filter(Boolean).map(t => `<div class="small muted" style="margin-top:4px">${esc(t)}</div>`).join('')}
+        ${c.warn.length || c.stop.length ? `<label style="font-weight:400;display:flex;gap:8px;align-items:center;margin:6px 0 0"><input type="checkbox" data-ok style="width:auto" ${r.ok ? 'checked' : ''}> I checked it. Save it anyway</label>` : ''}${r.err ? `<div class="err">${esc(r.err)}</div>` : ''}`}</div>`; }).join('')}
+    <div class="row" style="margin-top:12px;align-items:center;justify-content:flex-end"><span class="small muted grow">${hold.length ? `${hold.length} still need${hold.length === 1 ? 's' : ''} you to look at ${hold.length === 1 ? 'it' : 'them'}.` : ''}</span><button type="button" class="sec" data-clear>Clear the list</button><button type="button" data-save ${go.length && !hold.length && !busy ? '' : 'disabled'}>Save ${go.length} invoice${go.length === 1 ? '' : 's'}${go.length ? ', ' + money(sum) : ''}</button></div>`;
+  const again = () => invDraw(po, el), on = (s, f) => $$(s, box).forEach(n => f(n));
+  on('[data-f]', n => n.onchange = () => { set(at(n), n.dataset.f, n.value); setTimeout(again, 0); });
+  on('[data-ok]', n => n.onchange = () => { at(n).ok = n.checked; again(); }); on('[data-out]', n => n.onclick = () => { at(n).out = true; again(); }); on('[data-in]', n => n.onclick = () => { at(n).out = false; again(); });
+  on('[data-use]', n => n.onclick = () => { const r = at(n), p = D.pos.find(x => x.id === n.dataset.use); r.poId = p.id; r.poText = String(p.po_no); r.how = 'same vendor and amount'; again(); });
+  on('[data-see]', n => n.onclick = async () => { const w = window.open('', '_blank'); try { const u = URL.createObjectURL(await invBlob(at(n))); if (w) w.location = u; setTimeout(() => URL.revokeObjectURL(u), 120000); } catch (e) { if (w) w.close(); toast(errMsg(e), 'bad', 6000); } });
+  on('[data-clear]', n => n.onclick = async () => { if (go.length && !await confirmBox('Clear the list', 'Nothing in this list has been saved yet. Clear it?', 'Clear', true)) return; A.invq = invQ().filter(r => !q.includes(r)); again(); });
+  on('[data-save]', n => n.onclick = () => invSave(go, po, el));
+  if (focus) { const n = $(`[data-iq="${focus.iq}"] [data-f="${focus.k}"]`, box); if (n) { if (focus.dirty) n.value = focus.v; n.focus(); } }
+}
+async function invSave(rows, po, el) {
+  const btn = $('[data-save]', $(el)); $$('input,button', $(el)).forEach(x => x.disabled = true); let done = 0, bad = 0, wait = 0;
+  for (const r of rows) {
+    btn.textContent = `Saving ${done + bad + 1} of ${rows.length}…`; let path = '';
+    try {
+      const c = invCheck(r), b = await invBlob(r), nm = `${(r.vendor || 'Invoice').slice(0, 40)} ${r.no}`.replace(/[^\w.\- ]+/g, '_').trim() + (b.type === 'application/pdf' ? '.pdf' : '.jpg');
+      path = `invoices/${crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random().toString(36).slice(2)}-${nm}`; const up = await sb.storage.from(BUCKET).upload(path, b, { contentType: b.type, upsert: false }); if (up.error) { path = ''; throw up.error; }
+      must(await sb.from('po_invoices').insert({ po_id: r.poId || null, invoice_no: r.no, inv_date: r.date || null, amount: c.amt, vendor: r.vendor || null, pages: r.pages ? r.pages[1] - r.pages[0] + 1 : null, page_no: r.pages ? null : r.page || null, url: null, how: [r.poId ? r.how || 'Picked by the office' : null, c.stop.length || c.warn.length ? 'checked by the office' : null].filter(Boolean).join(', ') || null, note: r.note && r.read ? r.note : null, file_path: path, file_name: nm, file_size: b.size, mime: b.type }));
+      A.invq = invQ().filter(x => x !== r); done++; if (!r.poId) wait++;
+    } catch (e) { bad++; if (path) await sb.storage.from(BUCKET).remove([path]).then(() => { }, () => { }); r.err = 'Not saved: ' + (/po_invoices_once|duplicate key/i.test(errMsg(e)) ? 'this same invoice is already on that PO.' : errMsg(e)); }
+  }
+  if (!bad) A.invq = invQ().filter(x => !(x.out && (!po || x.from === po.id)));   // nothing left to do with the ones taken out
+  await loadAll().catch(() => { }); if (po) invAgain(po); else render();
+  toast(`${done} invoice${done === 1 ? '' : 's'} saved${wait ? `. ${wait} waiting for a PO` : ''}${bad ? `. ${bad} not saved` : ''}`, bad ? 'bad' : 'ok', 6000);
+}
+const invNeed = () => D.inv.filter(x => !x.po_id);
+function viewInvoices() {
+  if (D.dbv < 55) { $('#view').innerHTML = '<div class="card"><h2>Invoices</h2><p>One more step: tap the yellow bar at the top of this page to turn this on.</p></div>'; return; }
+  const need = invNeed(), f = A.iv || (A.iv = { show: '', q: '' }); if (!f.show || (f.show === 'need' && !need.length)) f.show = need.length ? 'need' : 'new';
+  const pn = x => (D.pos.find(p => p.id === x.po_id) || {}).po_no || '', t = f.q.toLowerCase().trim(), base = f.show === 'need' ? need : f.show === 'new' ? D.inv.filter(x => x.file_path) : D.inv;
+  const rows = base.filter(x => !t || [x.invoice_no, invName(x), pn(x), Number(x.amount || 0).toFixed(2)].join(' ').toLowerCase().includes(t) || (invNo(t) && invNo(x.invoice_no).includes(invNo(t)))).sort((a, b) => f.show === 'all' ? String(b.inv_date || '').localeCompare(String(a.inv_date || '')) : String(b.created_at).localeCompare(String(a.created_at)));
+  $('#view').innerHTML = `<div class="card"><h2 style="margin:0 0 6px">Invoices</h2>
+      <p class="small muted" style="margin:0 0 10px">Drop in vendor invoices. ${D.ai.has_key ? 'The reader finds the PO number and amount, and you check them before anything is saved.' : 'Type in the PO and amount, then save.'} It tells you if you already have one or if it goes over the PO.</p>
+      ${invDrop('iq-drop')}<div id="iq"></div></div>
+    <div class="card"><div class="row" style="align-items:center"><select id="iv-show" style="width:auto"><option value="need" ${f.show === 'need' ? 'selected' : ''}>Need a PO (${need.length})</option><option value="new" ${f.show === 'new' ? 'selected' : ''}>Added here</option><option value="all" ${f.show === 'all' ? 'selected' : ''}>All invoices (${D.inv.length.toLocaleString()})</option></select><input id="iv-q" class="grow" placeholder="Search invoice, vendor, PO or amount" value="${esc(f.q)}"></div>
+      ${rows.length ? `<div class="tablewrap" style="margin-top:10px"><table><tr><th>Invoice</th><th>Date</th><th>Vendor</th><th class="num">Amount</th><th>PO</th><th></th></tr>${rows.slice(0, 200).map(x => { const p = D.pos.find(y => y.id === x.po_id); return `<tr data-iv="${x.id}"><td>${invOpen(x, `<b>${esc(x.invoice_no)}</b>`)}${x.note ? `<div class="small muted">${esc(x.note)}</div>` : ''}</td><td>${mdy(x.inv_date)}</td><td>${esc(invName(x))}</td><td class="num">${x.amount == null ? '' : money(Number(x.amount))}</td>
+        <td>${p ? `<a href="#" data-po="${p.id}"><b>${esc(p.po_no)}</b></a> <span class="small muted">${esc(jobLabel(p.job_id))}</span>` : `<span style="display:flex;gap:6px"><input data-pn placeholder="PO number" style="width:110px" aria-label="PO number for invoice ${esc(x.invoice_no)}"><button type="button" class="sm" data-put>Put on PO</button></span>`}</td><td class="num">${x.file_path || !p ? '<button type="button" class="ghost sm" data-del>Delete</button>' : ''}</td></tr>`; }).join('')}</table></div>${rows.length > 200 ? `<p class="small muted">Showing the first 200 of ${rows.length.toLocaleString()}. Search to find the rest.</p>` : ''}` : `<p class="muted">${t ? 'Nothing matches that.' : f.show === 'need' ? 'No invoices are waiting for a PO.' : 'No invoices added here yet.'}</p>`}<div class="err" id="iv-err2"></div></div>`;
+  wireInvDrop('iq-drop', null, '#iq'); const err = e => { $('#iv-err2').textContent = e ? errMsg(e) : ''; };
+  $('#iv-show').onchange = ev => { f.show = ev.target.value; f.q = ''; render(); }; $('#iv-q').onchange = ev => { f.q = ev.target.value; render(); };
+  $$('[data-iv]').forEach(tr => { const x = D.inv.find(y => y.id === tr.dataset.iv);
+    if ($('[data-po]', tr)) $('[data-po]', tr).onclick = ev => { ev.preventDefault(); openPo(x.po_id); };
+    if ($('[data-put]', tr)) { const put = async () => { err(); const v = $('[data-pn]', tr).value.trim(), p = v && findPoByNumbers([v]); if (!p) return err(v ? `There is no PO ${v} in the program.` : 'Type the PO number first.');
+      const tot = r2((D.invBy.get(p.id) || []).reduce((n, y) => n + Number(y.amount || 0), 0) + Number(x.amount || 0)), rev = totals(p).revised, pv = vendor(p.vendor_id).name || '', w = [invName(x) && pv && !sameVendor(invName(x), pv) ? `The invoice is from ${invName(x)}, but PO ${p.po_no} is for ${pv}.` : '', rev > 0 && Number(x.amount) > 0 && tot > rev * 1.1 + 1 ? `It goes over the PO: the PO is ${money(rev)} and this makes ${money(tot)}.` : ''].filter(Boolean);
+      if (w.length && !await confirmBox('Check this first', w.join(' ') + ' Put it on this PO anyway?', 'Put on PO')) return;
+      try { must(await sb.from('po_invoices').update({ po_id: p.id, how: 'Picked by the office' + (w.length ? ', checked by the office' : '') }).eq('id', x.id)); await refresh(); toast('Put on PO ' + p.po_no, 'ok'); } catch (e) { err(e); } };
+      $('[data-put]', tr).onclick = put; $('[data-pn]', tr).onkeydown = ev => { if (ev.key === 'Enter') put(); }; }
+    if ($('[data-del]', tr)) $('[data-del]', tr).onclick = async () => { if (!await confirmBox('Delete invoice', x.file_path ? `Delete invoice ${x.invoice_no} and its PDF from the program for good?` : `Delete invoice ${x.invoice_no} from the program? The PDF on the shared drive is not touched.`, 'Delete', true)) return; try { const d = await sb.from('po_invoices').delete().eq('id', x.id); if (d.error) throw d.error; if (x.file_path) await sb.storage.from(BUCKET).remove([x.file_path]); await refresh(); toast('Deleted', 'ok'); } catch (e) { err(e); } }; });
+}
 function invImport(list, remove) {
   if (D.dbv < 48) return toast('Tap the yellow bar at the top of this page first.', 'bad', 6000);
-  const byNo = new Map(D.pos.map(p => [String(p.po_no).trim(), p])), key = (p, x) => [p, String(x.invoice_no || '').trim().toLowerCase(), x.inv_date || '', r2(Number(x.amount || 0))].join('|'), have = new Map(D.inv.map(x => [key(x.po_id, x), x])), seen = new Set();
-  const rows = list.map(x => { const p = byNo.get(String(x.po_no == null ? '' : x.po_no).trim()), k = p && key(p.id, x), cur = k && have.get(k), dup = k && seen.has(k); if (k) seen.add(k); const mv = cur && (cur.url !== x.url || (cur.page_no || null) !== (x.page_no || null));
+  const byNo = new Map(D.pos.map(p => [String(p.po_no).trim(), p])), key = (p, x) => [p, invNo(x.invoice_no), x.inv_date || '', r2(Number(x.amount || 0))].join('|'), have = new Map(D.inv.map(x => [key(x.po_id, x), x])), seen = new Set();
+  const rows = list.map(x => { const p = byNo.get(String(x.po_no == null ? '' : x.po_no).trim()), k = p && key(p.id, x), cur = k && have.get(k), dup = k && seen.has(k); if (k) seen.add(k); const mv = cur && !cur.file_path && (cur.url !== x.url || (cur.page_no || null) !== (x.page_no || null));
     return { x, p, cur, why: !p ? 'their PO is not in the program' : !x.invoice_no || !invLink(x.url) ? 'incomplete' : dup ? 'listed twice' : cur && !mv ? 'already here' : '' }; });
   const ok = rows.filter(r => !r.why), add = ok.filter(r => !r.cur), upd = ok.filter(r => r.cur), skip = [...groupBy(rows.filter(r => r.why), 'why')], pos = new Set(ok.map(r => r.p.id)).size;
   const off = (Array.isArray(remove) ? remove : []).map(x => { const p = byNo.get(String(x.po_no == null ? '' : x.po_no).trim()); return p && have.get(key(p.id, x)); }).filter(Boolean);   // put on the wrong PO by an earlier file
@@ -1985,7 +2143,7 @@ function viewJob(f) {
     ${sec('gc', 'Change orders', '#7c3aed', gc, ['CO no', 'Title', 'Date', "GC's no", '$Total', 'Status'], c => tr('gc', c.id, [`<b>${c.co_no}</b>`, esc(c.title), mdy(c.co_date), esc(c.gc_ref || ''), [money(gcTotal(c))], gcPill(c)]), '', 'gc')}
     ${sec('rfi', 'RFIs', '#0891b2', rfi, ['RFI', 'Title', 'Date', 'Respond by', "GC's no", 'Status'], r => tr('rfi', r.id, [`<b>${r.rfi_no == null ? "GC's" : r.rfi_no}</b>`, esc(r.title), mdy(r.rfi_date), mdy(r.due_date), esc(r.gc_ref || ''), rfiPill(r)]), '', 'rfi')}
     ${sec('sub', 'Submittals', '#be185d', sub, ['Spec', 'Item', 'Submittal', 'Sent', 'Due back', 'Status'], s => tr('sub', s.id, [`<b style="white-space:nowrap">${esc(s.spec)}</b>`, esc(s.item), esc(s.title), mdy(s.sent_on), subOpen(s) ? mdy(s.due_on) : '', subPill(s)]), x.sub.length > x.ours.length ? `${x.sub.length - x.ours.length} not ours or not applicable left out` : '', 'sub')}
-    ${sec('inv', 'Invoices', '#d97706', inv, ['Invoice', 'Date', 'Vendor', 'PO no', '$Amount', ''], v => { const p = x.pos.find(q => q.id === v.po_id); return `<tr><td><b>${esc(v.invoice_no)}</b></td><td>${mdy(v.inv_date)}</td><td>${esc(v.vendor || vendor(p.vendor_id).name || '')}</td><td>${esc(p.po_no)}</td><td class="num">${v.amount == null ? '' : money(Number(v.amount))}</td><td>${invLink(v.url) ? `<a href="${esc(v.url)}" target="_blank" rel="noopener">Open${v.page_no > 1 ? ` (page ${v.page_no})` : ''}</a>` : ''}</td></tr>`; }, 'matched to this job’s POs')}`;
+    ${sec('inv', 'Invoices', '#d97706', inv, ['Invoice', 'Date', 'Vendor', 'PO no', '$Amount', ''], v => { const p = x.pos.find(q => q.id === v.po_id); return `<tr><td><b>${esc(v.invoice_no)}</b></td><td>${mdy(v.inv_date)}</td><td>${esc(v.vendor || vendor(p.vendor_id).name || '')}</td><td>${esc(p.po_no)}</td><td class="num">${v.amount == null ? '' : money(Number(v.amount))}</td><td>${v.file_path || invLink(v.url) ? invOpen(v, `Open${v.page_no > 1 ? ` (page ${v.page_no})` : ''}`) : ''}</td></tr>`; }, 'matched to this job’s POs')}`;
   $('#j-back').onclick = () => { f.job = ''; render(); window.scrollTo(0, 0); };
   $$('[data-jmore]').forEach(b => b.onclick = () => { f.more[b.dataset.jmore] = !f.more[b.dataset.jmore]; const y = window.scrollY; render(); window.scrollTo(0, y); });
   $$('[data-jopen]').forEach(t => t.onclick = () => jobOpen(t.dataset.jopen, t.dataset.id));
@@ -2008,7 +2166,7 @@ async function start() {
     D.dbv = v.data;
     await loadAll();
   } catch (e) { $('#out').hidden = false; return err(errMsg(e)); }
-  if (/^#(jobs|pos|tickets|gc|rfi|submittals|vendors|export|settings)$/.test(location.hash) && !start.linked) { A.tab = location.hash.slice(1); start.linked = true; }
+  if (/^#(jobs|pos|tickets|invoices|gc|rfi|submittals|vendors|export|settings)$/.test(location.hash) && !start.linked) { A.tab = location.hash.slice(1); start.linked = true; }
   $('#loading').hidden = true; $('#signin').hidden = true; $('#app').hidden = false; $('#out').hidden = false; $('#nav').hidden = false; $('#who').textContent = session.user.email; render();
 }
 $('#si').onsubmit = async e => {
@@ -2024,7 +2182,7 @@ $('#si').onsubmit = async e => {
 // Signing out here signs the time clock and the forms page out on this computer too (and only on this computer)
 $('#out').onclick = async () => { await sb.auth.signOut({ scope: 'local' }); A.edit = null; start(); };
 // The Purchase orders and Change orders buttons switch programs without leaving the page
-window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (!/^(jobs|pos|gc|rfi|submittals|tickets|vendors|export|settings)$/.test(h) || $('#app').hidden || h === A.tab) return; A.tab = h; A.edit = null; A.gc = null; A.rfi = null; A.sub = null; A.back = null; render(); });
+window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (!/^(jobs|pos|gc|rfi|submittals|tickets|invoices|vendors|export|settings)$/.test(h) || $('#app').hidden || h === A.tab) return; A.tab = h; A.edit = null; A.gc = null; A.rfi = null; A.sub = null; A.back = null; render(); });
 sb.auth.onAuthStateChange(ev => { if (ev === 'SIGNED_OUT' && !$('#app').hidden) setTimeout(() => { A.edit = null; start(); }, 0); });
 start().catch(e => { $('#loading').hidden = true; $('#signin').hidden = false; $('#si-err').textContent = errMsg(e); });
 </script>

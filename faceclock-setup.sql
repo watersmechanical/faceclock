@@ -1937,7 +1937,7 @@ begin
   select decrypted_secret into v_key from vault.decrypted_secrets where name = 'anthropic_api_key';
   if v_key is null or v_key not like 'sk-ant-%' then raise exception 'The quote reader is not set up yet. Add the Claude API key in Settings.'; end if;
   if not exists (select 1 from pg_extension where extname = 'pg_net') then raise exception 'The quote reader needs the pg_net extension turned on in Supabase.'; end if;
-  if (select count(*) from public.po_reads where created_at > now() - interval '1 hour') >= 60 then raise exception 'Too many documents have been read in the last hour. Try again later.'; end if;
+  if (select count(*) from public.po_reads where created_at > now() - interval '1 hour') >= 200 then raise exception 'Too many documents have been read in the last hour. Try again later.'; end if;
   v_model := coalesce(nullif(trim(p_model), ''), 'claude-sonnet-5-6');
   if v_model !~ '^claude-[a-z0-9.-]{3,60}$' then raise exception 'Check the model name in Settings.'; end if;
   v_doc := jsonb_build_object('type', case when p_media = 'application/pdf' then 'document' else 'image' end,
@@ -3602,8 +3602,24 @@ end $$;
 revoke all on function public.web_stubs_open(text, text), public.web_stubs_file(text, text, uuid) from public;
 grant execute on function public.web_stubs_open(text, text), public.web_stubs_file(text, text, uuid) to anon, authenticated;
 
+-- ===== Version 3.10: vendor invoices dropped in from the computer =====
+-- The PDF is kept in the private po-docs storage (office logins only). One with no PO yet waits in the Invoices tab.
+alter table public.po_invoices alter column po_id drop not null;
+alter table public.po_invoices alter column url drop not null;
+alter table public.po_invoices add column if not exists file_path text;
+alter table public.po_invoices add column if not exists file_name text;
+alter table public.po_invoices add column if not exists file_size bigint;
+alter table public.po_invoices add column if not exists mime text;
+alter table public.po_invoices add column if not exists note text;
+alter table public.po_invoices drop constraint if exists po_invoices_has_file;
+alter table public.po_invoices add constraint po_invoices_has_file check (url is not null or file_path is not null);
+create unique index if not exists po_invoices_path on public.po_invoices (file_path) where file_path is not null;
+-- Deleting a draft PO sends its invoices back to waiting instead of losing them.
+alter table public.po_invoices drop constraint if exists po_invoices_po_id_fkey;
+alter table public.po_invoices add constraint po_invoices_po_id_fkey foreign key (po_id) references public.pos(id) on delete set null;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 54 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 55 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
