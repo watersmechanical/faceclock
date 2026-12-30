@@ -6,6 +6,7 @@
 <meta name="robots" content="noindex">
 <title>Purchase orders (office) · Waters Mechanical</title>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.js"></script>
+<script src="dbbar.js?v=1"></script>
 <style>
   :root { --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --soft:#f1f5f9; --brand:#1A4780; --ok:#15803d; --bad:#b91c1c; --warn:#b45309; }
   * { box-sizing: border-box; }
@@ -527,7 +528,7 @@ const fileSize = n => n == null ? '' : n < 1024 * 1024 ? Math.max(1, Math.round(
 // Vendor invoices matched to the PO. The PDFs stay on the shared drive; this only keeps the link and the figures.
 const invLink = u => /^https:\/\//i.test(u || '') ? u : '';
 // Says what is left to do when no invoices are in the program at all.
-const invHint = () => D.dbv < 48 ? 'Invoices are not on yet. Open the time clock and tap the yellow bar at the top, then reload this page.' : D.invErr ? 'The invoices could not be loaded: ' + D.invErr : 'The invoice list has not been brought in yet. On the Purchase orders list, click Import… and pick the file named "PO invoices".';
+const invHint = () => D.dbv < 48 ? 'Invoices are not on yet. Tap the yellow bar at the top of this page first.' : D.invErr ? 'The invoices could not be loaded: ' + D.invErr : 'The invoice list has not been brought in yet. On the Purchase orders list, click Import… and pick the file named "PO invoices".';
 function invCard(po) {
   const list = D.invBy.get(po.id) || []; if (!list.length) return `<div class="card" id="po-inv"><h2 style="margin:0">Invoices</h2><p class="muted" style="margin:6px 0 0">${D.inv.length ? 'No invoice from the job packets matched this PO.' : esc(invHint())}</p></div>`;
   const tot = r2(list.reduce((s, x) => s + Number(x.amount || 0), 0)), rev = totals(po).revised, urls = [...new Set(list.map(x => invLink(x.url)).filter(Boolean))], over = rev > 0 && tot > rev * 1.1 + 1;
@@ -539,7 +540,7 @@ function invCard(po) {
 function wireInv(po) { $$('[data-invrm]').forEach(b => b.onclick = async () => { const x = D.inv.find(y => y.id === b.dataset.invrm); if (!await confirmBox('Take it off this PO', `Take invoice ${x.invoice_no} off PO ${po.po_no}? The PDF on the shared drive is not touched.`, 'Take it off', true)) return;
   try { must(await sb.from('po_invoices').delete().eq('id', x.id)); await loadAll(); openPo(po.id); } catch (e) { $('#inv-err').textContent = errMsg(e); } }); }
 function invImport(list) {
-  if (D.dbv < 48) return toast('Tap the yellow bar on the time clock first, then reload this page.', 'bad', 6000);
+  if (D.dbv < 48) return toast('Tap the yellow bar at the top of this page first.', 'bad', 6000);
   const byNo = new Map(D.pos.map(p => [String(p.po_no).trim(), p])), key = (p, x) => [p, String(x.invoice_no || '').trim().toLowerCase(), x.inv_date || '', r2(Number(x.amount || 0))].join('|'), have = new Map(D.inv.map(x => [key(x.po_id, x), x])), seen = new Set();
   const rows = list.map(x => { const p = byNo.get(String(x.po_no == null ? '' : x.po_no).trim()), k = p && key(p.id, x), cur = k && have.get(k), dup = k && seen.has(k); if (k) seen.add(k); const mv = cur && (cur.url !== x.url || (cur.page_no || null) !== (x.page_no || null));
     return { x, p, cur, why: !p ? 'their PO is not in the program' : !x.invoice_no || !invLink(x.url) ? 'incomplete' : dup ? 'listed twice' : cur && !mv ? 'already here' : '' }; });
@@ -1197,7 +1198,7 @@ function gcDates(after) {
   const m = modal(`<h2>Contract end dates</h2><p class="small muted" style="margin-top:0">The line below can print on every change order request, with the job's own contract end date. That is the date the contract says our work must be finished. Both dates are kept on the job, so you can also set them in the time clock under Jobs and sites.</p>
     <label>Wording ({date} and {rate} are filled in for each job)</label><textarea id="gk-text" rows="3">${esc(s.gcClause)}</textarea>
     <label>Usual rate per calendar day</label><input id="gk-rate" class="num" inputmode="decimal" style="max-width:140px" value="${esc(num(s.gcRate) ? num(s.gcRate).toFixed(2) : '')}">
-    ${old ? '<p class="err">To set contract end dates, run the database update first (yellow bar in the time clock admin), then reload this page.</p>' : ''}
+    ${old ? '<p class="err">To set contract end dates, run the database update first (yellow bar at the top of this page).</p>' : ''}
     <div class="tablewrap" style="margin-top:10px;max-height:46vh;overflow:auto"><table><tr><th>Job</th><th style="width:110px">Contract date</th><th style="width:160px">Contract end date</th><th style="width:150px">Rate, if different</th></tr>
       ${jobs.map(j => `<tr data-j="${j.id}"><td>${esc(jobLabel(j.id))}</td><td class="small">${j.contract_date ? mdy(j.contract_date) : '<span class="muted">—</span>'}</td><td><input type="date" data-d value="${esc(gcDate(j.id))}" ${old ? 'disabled' : ''}></td><td><input data-r class="num" inputmode="decimal" placeholder="usual" value="${esc(num(gcJobSet(j.id).rate) ? num(gcJobSet(j.id).rate).toFixed(2) : '')}"></td></tr>`).join('')}</table></div>
     <div class="err" id="gk-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="gk-save">Save</button></div>`);
@@ -1215,7 +1216,7 @@ function gcDates(after) {
 }
 const gcBlank = () => ({ description: '', qty: 1, um: 'Each', unit_cost: 0, markup_pct: 0, hours: '', cost_code: '', cost_class: '' });
 function viewGc() {
-  if (D.dbv < 27) { $('#view').innerHTML = '<div class="card"><h2>Change orders to the GC</h2><p>One more step: open the time clock admin, click <b>Copy database script</b> on the yellow bar, and run it in Supabase. Then reload this page.</p></div>'; return; }
+  if (D.dbv < 27) { $('#view').innerHTML = '<div class="card"><h2>Change orders to the GC</h2><p>One more step: tap the yellow bar at the top of this page to finish the update.</p></div>'; return; }
   if (A.gc) return viewGcEdit();
   const f = A.gf = A.gf || { job: '', status: '' }, is = st => c => c.status === st, many = { estimate: 'Estimates' };
   const all = !f.job, inJob = D.gc.filter(c => all || f.job === 'all' || c.job_id === f.job), jobsWith = [...new Set(D.gc.map(c => c.job_id))];
@@ -1298,7 +1299,7 @@ function viewGcEdit() {
       <div style="grid-column:span 2"><label>Schedule impact notes (prints on the request)</label><textarea id="g-snote" rows="2" ${dis}>${v('sched_notes')}</textarea></div></div>
     <div class="small" id="g-clause" style="margin-top:8px">${gcOwnClause(c) ? '<span class="muted">This change order\'s own wording already has the equitable adjustment line, so it is not added a second time.</span>'
       : `<label style="font-weight:normal;margin:0"><input type="checkbox" id="g-eq" ${gcEqOn(c) ? 'checked' : ''} ${locked || D.dbv < 29 ? 'disabled' : ''}> <b>Print the equitable adjustment line on this request</b></label>
-        ${D.dbv < 29 ? '<div class="muted">To turn it off for one change order, run the database update first (yellow bar in the time clock admin).</div>' : ''}
+        ${D.dbv < 29 ? '<div class="muted">To turn it off for one change order, run the database update first (yellow bar at the top of this page).</div>' : ''}
         <div style="margin:2px 0 0 24px">${gcClause(c) ? `<span class="muted">${esc(gcClause(c))}</span> <a href="#" id="g-cdates">Change</a>` : `<span class="pill warn">No contract end date</span> Job ${esc(job(c.job_id).code || '')} has no contract end date yet, so the line cannot print. Set it here or on the time clock's Jobs list. <a href="#" id="g-cdates">Set the contract end date</a>`}</div>`}</div>
     <h3>Scope of work and pricing</h3>
     <datalist id="dl-codes">${lists.codes.map(([k, n]) => `<option value="${esc(k)}">${esc(n)}</option>`).join('')}</datalist><datalist id="dl-classes">${lists.classes.map(([k, n]) => `<option value="${esc(k)}">${esc(n)}</option>`).join('')}</datalist>
@@ -1417,7 +1418,7 @@ const subLinks = s => (s.want_files || []).filter(w => subLink(w)), subLinkName 
 const subMissing = list => list.filter(s => (s.want_files || []).some(w => !subLink(w) && !subFiles(s.id).some(f => f.name === subBase(w))));
 const subBase = p => String(p).split('/').pop();
 function viewSub() {
-  if (D.dbv < 47) { $('#view').innerHTML = '<div class="card"><h2>Submittals</h2><p>One more step: open the time clock and tap the yellow bar at the top to finish the update. Then reload this page.</p></div>'; return; }
+  if (D.dbv < 47) { $('#view').innerHTML = '<div class="card"><h2>Submittals</h2><p>One more step: tap the yellow bar at the top of this page to finish the update.</p></div>'; return; }
   if (A.sub) return viewSubEdit();
   const jobsWith = [...new Set(D.sub.map(s => s.job_id))], f = A.sf = A.sf || { job: '', show: 'ours', q: '' };
   const all = !f.job, inJob = D.sub.filter(s => all || f.job === 'all' || s.job_id === f.job), ours = s => s.status !== 'not_ours' && s.status !== 'na', q = f.q.trim().toLowerCase();
@@ -1629,7 +1630,7 @@ function jobTable(ids, cols, list) {
   return `<div class="tablewrap"><table><tr><th>Job</th>${cols.map(c => `<th class="num">${c[0]}</th>`).join('')}<th></th></tr>${jobs.map(j => `<tr class="click" data-pickjob="${j.id}"><td><b style="color:var(--brand)">${esc(jobLabel(j.id))}</b>${j.active ? '' : ' <span class="small muted">(inactive)</span>'}</td>${cells(list.filter(x => x.job_id === j.id))}<td class="num muted">›</td></tr>`).join('')}${jobs.length > 1 ? `<tr class="click" data-pickjob="all"><td>Every job together</td>${cells(list)}<td class="num muted">›</td></tr>` : ''}</table></div>`;
 }
 function viewRfi() {
-  if (D.dbv < 31) { $('#view').innerHTML = '<div class="card"><h2>RFIs</h2><p>One more step: open the time clock admin, click <b>Copy database script</b> on the yellow bar, and run it in Supabase. Then reload this page.</p></div>'; return; }
+  if (D.dbv < 31) { $('#view').innerHTML = '<div class="card"><h2>RFIs</h2><p>One more step: tap the yellow bar at the top of this page to finish the update.</p></div>'; return; }
   if (A.rfi) return viewRfiEdit();
   const f = A.rf = A.rf || { job: '', show: '' };
   const all = !f.job, inJob = D.rfi.filter(r => all || f.job === 'all' || r.job_id === f.job), shows = { '': ['All', () => true], open: ['Open', rfiIsOpen], late: ['Overdue', rfiLate], answered: ['Answered', r => r.status === 'answered'], draft: ['Drafts', r => r.status === 'draft'], ...(D.rfi.some(r => r.rfi_no == null) ? { gc: ['From the GC', r => r.rfi_no == null] } : {}) };
@@ -1673,7 +1674,7 @@ function rfiImport(list) {
     if (note && (!old || note.startsWith(old) || /no answer was typed there/.test(old))) u.note = note;
     return u; };
   const rows = list.map(x => { const j = byCode(x.job), gc = x.rfi_no == null, no = gc ? null : Math.round(Number(x.rfi_no)), key = v => String(v || '').trim().toLowerCase(), st = RFI_STATUS[x.status] ? x.status : 'draft', cur = j && D.rfi.find(r => r.job_id === j.id && (gc ? r.rfi_no == null && key(r.gc_ref) === key(x.gc_ref) : r.rfi_no === no)), up = fill(x, cur);
-    return { x, j, no, st, cur, up, why: up ? '' : !j ? `job ${x.job} is not in the time clock's job list` : gc && D.dbv < 46 ? 'tap the yellow bar on the time clock first' : !gc && !(no > 0) ? 'no RFI number' : !String(x.title || '').trim() ? 'no title' : cur ? 'already here' : '' }; });
+    return { x, j, no, st, cur, up, why: up ? '' : !j ? `job ${x.job} is not in the time clock's job list` : gc && D.dbv < 46 ? 'tap the yellow bar at the top of the page first' : !gc && !(no > 0) ? 'no RFI number' : !String(x.title || '').trim() ? 'no title' : cur ? 'already here' : '' }; });
   const ok = rows.filter(r => !r.why), skip = rows.filter(r => r.why), nUp = ok.filter(r => r.up).length, nNew = ok.length - nUp;
   const m = modal(`<h2>Import RFIs</h2><p><b>${nNew}</b> to bring in${nUp ? `, <b>${nUp}</b> already here get an answer` : ''}${skip.length ? `, <b>${skip.length}</b> skipped` : ''}. Numbers are kept, so the next new one on each job carries on from the highest.</p>
     <div class="tablewrap" style="max-height:340px;overflow:auto"><table><tr><th>Job</th><th>RFI</th><th>Title</th><th>Status</th><th></th></tr>${rows.map(r => `<tr${r.why ? ' class="muted"' : ''}><td>${esc(r.j ? r.j.code : r.x.job)}</td><td>${r.no || esc('GC ' + (r.x.gc_ref || ''))}</td><td>${esc(String(r.x.title || '').slice(0, 70))}</td><td>${RFI_STATUS[r.st][0]}</td><td class="small">${r.why ? 'Skipped: ' + esc(r.why) : r.up ? 'Adds the answer' : nUp ? 'New' : ''}</td></tr>`).join('')}</table></div>
@@ -1802,8 +1803,9 @@ async function start() {
     const role = must(await sb.from('app_users').select('role').eq('user_id', session.user.id).maybeSingle());
     if (!role || role.role !== 'admin' || kioskDevice()) return gate('This device is signed in as a job site time clock, not as the office. Open this page on the office computer.', true);
     try { if (!localStorage.getItem('fc.cfg')) localStorage.setItem('fc.cfg', JSON.stringify({ url: SUPABASE_URL, key: SUPABASE_KEY })); } catch (e) { }
+    if (window.dbBar) dbBar(sb);
     const v = await sb.rpc('fc_schema_version');
-    if (v.error || v.data < NEED_DB) { $('#out').hidden = false; return err('One more step: open the time clock admin, click "Copy database script" on the yellow bar, and run it in Supabase. Then reload this page.'); }
+    if (v.error || v.data < NEED_DB) { $('#out').hidden = false; return err('One more step: tap the yellow bar at the top of this page to finish the update.'); }
     D.dbv = v.data;
     await loadAll();
   } catch (e) { $('#out').hidden = false; return err(errMsg(e)); }

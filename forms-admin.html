@@ -6,6 +6,7 @@
 <meta name="robots" content="noindex">
 <title>Employee forms (office) · Waters Mechanical</title>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.1/dist/umd/supabase.js"></script>
+<script src="dbbar.js?v=1"></script>
 <script src="https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
 <style>
   :root { --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --soft:#f1f5f9; --brand:#1d4ed8; --ok:#15803d; --bad:#b91c1c; --warn:#b45309; }
@@ -129,6 +130,7 @@ async function route() {
     $('gerr').textContent = who.error ? 'Could not check this login. Try again.' : 'This device is signed in as a job site time clock, not as the office. Open this page on the office computer.';
     return;
   }
+  if (window.dbBar) dbBar(sb);
   const { data: aal } = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
   if (aal.currentLevel === 'aal2' && codeOk(session.user.id)) return openApp();
   const { data: f } = await sb.auth.mfa.listFactors();

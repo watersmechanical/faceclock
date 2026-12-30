@@ -3533,7 +3533,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.94';
+const APP_VERSION = '2.95';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5816,12 +5816,15 @@ function tryReload() {
     const tb = $('.topbar'); if (tb) tb.after(d);
   }
 }
+const sqlEditorUrl = () => { try { return 'https://supabase.com/dashboard/project/' + new URL(S.cfg.url).hostname.split('.')[0] + '/sql/new'; } catch (e) { return 'https://supabase.com/dashboard'; } };
+window.addEventListener('focus', () => { if (S.admin && $('#db-bar')) checkSchema(); });   // back from Supabase
 async function checkSchema() {
   const v = await dbVersion(true);
-  if (v >= SCHEMA_VERSION || $('#db-bar')) return;
+  if (v >= SCHEMA_VERSION) { if ($('#db-bar')) { $('#db-bar').remove(); toast('Database updated', 'ok'); renderAdmin(); } return; }
+  if ($('#db-bar')) return;
   const d = document.createElement('div'); d.id = 'db-bar';
   d.style.cssText = 'background:#fef3c7;color:#92400e;padding:10px 18px;font-weight:600';
-  d.innerHTML = `Database update needed: tap <button type="button" class="sm warn">Copy database script</button>, then paste it in Supabase → SQL Editor and press Run. Some features won't work until then.`;
+  d.innerHTML = `Database update needed: tap <button type="button" class="sm warn">Copy database script</button>, then <a href="${sqlEditorUrl()}" target="_blank" rel="noopener" style="color:inherit">open the SQL Editor in Supabase</a>, paste it and press Run. Some features won't work until then.`;
   d.querySelector('button').onclick = () => copyText($('#setup-sql').textContent.trim());
   const tb = $('.topbar'); if (tb) tb.after(d);
 }
