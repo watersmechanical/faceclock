@@ -20,20 +20,30 @@
     const f = rx(p[0]), l = rx(p.slice(p.length > 2 && p[1].length > 1 && p.length > 3 ? 2 : p.length - 1).join(' ')), mid = p.length > 2 ? p[1][0] : '';
     return { any: new RegExp(`\\b(?:${f}(?: [A-Z]+)? ${l}|${l}(?: (?:JR|SR|II|III|IV))? ${f})\\b`), mid: mid ? new RegExp(`\\b(?:${f} ${mid}[A-Z]* ${l}|${l}(?: (?:JR|SR|II|III|IV))? ${f} ${mid})`) : null };
   }
+  // Looser, for people with two last names or a second first name: "Juan C Garcia Alamo" shows up as "GARCIA, JUAN". Only used when nothing better fits.
+  function looseRx(name) {
+    const p = norm(name).split(' ').filter(x => x && !/^(JR|SR|II|III|IV)$/.test(x)); if (p.length < 2) return null;
+    const f = rx(p[0]), rest = p.slice(1).filter(x => x.length > 2); if (!rest.length || p[0].length < 2) return null;
+    const l = `(?:${[...new Set([...rest, p.slice(1).filter(x => x.length > 1).join('')])].map(rx).join('|')})`;
+    return new RegExp(`\\b(?:${f}(?: [A-Z]+)? ${l}|${l}(?: [A-Z]+)? ${f})\\b`);
+  }
   const codeRx = c => { c = norm(c); return c ? new RegExp(`\\b(?:EMPLOYEE|EMP|EE)(?: (?:NUMBER|NO|NUM|ID|CODE))? 0*${rx(c.replace(/^0+(?=.)/, ''))}\\b`) : null; };
   function match(texts, people) {
-    const P = people.map(e => ({ e, n: nameRx(e.name), c: codeRx(e.emp_code) })), T = texts.map(norm);
-    const pages = T.map(t => ({ t, byName: P.filter(p => p.n && p.n.any.test(t)), byCode: P.filter(p => p.c && p.c.test(t)) }));
+    const P = people.map(e => ({ e, n: nameRx(e.name), l: looseRx(e.name), c: codeRx(e.emp_code) })), T = texts.map(norm);
+    const pages = T.map(t => ({ t, byName: P.filter(p => p.n && p.n.any.test(t)), byLoose: P.filter(p => p.l && p.l.test(t)), byCode: P.filter(p => p.c && p.c.test(t)) }));
     // Someone whose name is on most pages signs the checks. Their name alone does not mean the stub is theirs.
     const count = new Map(); pages.forEach(g => g.byName.forEach(p => count.set(p, (count.get(p) || 0) + 1))); const signer = p => pages.length >= 4 && count.get(p) > pages.length * 0.6;
-    return pages.map(({ t, byName, byCode }) => {
+    return pages.map(({ t, byName, byLoose, byCode }) => {
       let names = byName.filter(p => !signer(p)); const both = byName.filter(p => byCode.includes(p));
       if (both.length === 1 && byCode.length === 1) return { emp: both[0].e, how: 'sure' };
       if (names.length > 1) { const act = names.filter(p => p.e.active); if (act.length && new Set(names.map(p => norm(p.e.name))).size === 1) names = act; }
       if (names.length > 1) { const m = names.filter(p => p.n.mid && p.n.mid.test(t)); if (m.length === 1 && names.every(p => p === m[0] || p.n.any.source.split(' ')[0] === m[0].n.any.source.split(' ')[0])) names = m; }
       if (names.length > 1) return { emp: null, how: 'many', who: names.map(p => p.e.name) };
       if (names.length === 1) return byCode.length && !byCode.includes(names[0]) ? { emp: null, how: 'clash', who: [names[0].e.name, byCode[0].e.name] } : { emp: names[0].e, how: byCode.length === 1 ? 'sure' : 'name' };
-      if (byCode.length === 1) return { emp: byCode[0].e, how: 'code' };
+      let part = byLoose.filter(p => !signer(p)); if (part.length > 1 && part.some(p => p.e.active)) part = part.filter(p => p.e.active);
+      if (byCode.length === 1) return part.length && !part.includes(byCode[0]) ? { emp: null, how: 'clash', who: [part[0].e.name, byCode[0].e.name] } : { emp: byCode[0].e, how: part.length ? 'sure' : 'code' };
+      if (part.length === 1) return { emp: part[0].e, how: 'part' };
+      if (part.length > 1) return { emp: null, how: 'many', who: part.map(p => p.e.name) };
       return { emp: null, how: 'none' };
     });
   }
@@ -67,12 +77,12 @@
     } catch (x) { cur = null; $('ps-review').innerHTML = ''; throw x; }
   }
   async function already() { cur.have = new Set(); if (!cur.date) return; const r = await sb.from('pay_stubs').select('employee_id').eq('pay_date', cur.date); if (r.error) throw r.error; cur.have = new Set(r.data.map(x => x.employee_id)); }
-  const HOW = { sure: ['ok', 'Name and number match'], name: ['ok', 'Name matches'], code: ['', 'Only the number matches. Check it'], many: ['bad', 'More than one name on it'], clash: ['bad', 'Name and number don\'t agree'], none: ['bad', 'No name found'] };
+  const HOW = { part: ['', 'Part of the name matches. Check it'], sure: ['ok', 'Name and number match'], name: ['ok', 'Name matches'], code: ['', 'Only the number matches. Check it'], many: ['bad', 'Could be more than one person'], clash: ['bad', 'Name and number don\'t agree'], none: ['bad', 'No name found'] };
   async function bytes(g) { const d = await PDFLib.PDFDocument.create(); (await d.copyPages(cur.src, g.pages)).forEach(p => d.addPage(p)); d.setTitle('Pay stub'); return d.save(); }
   function draw() {
     const act = emps.filter(e => e.active && !e.pending), G = cur.groups, dup = new Map(); G.forEach(g => { if (g.emp && g.emp !== 'skip') dup.set(g.emp, (dup.get(g.emp) || 0) + 1); });
     const again = g => g.emp && g.emp !== 'skip' && cur.have.has(g.emp), left = G.filter(g => !g.emp).length, going = G.filter(g => g.emp && g.emp !== 'skip' && !again(g)), noIn = [...new Set(going.map(g => g.emp))].map(id => emps.find(e => e.id === id)).filter(e => !e.has_pin || !e.has_ssn4), pg = a => a.slice(0, 8).map(i => i + 1).join(', ') + (a.length > 8 ? ` and ${a.length - 8} more` : '');
-    const rank = g => !g.emp ? 0 : g.how === 'code' ? 1 : g.gone ? 2 : again(g) ? 3 : 4;
+    const rank = g => !g.emp ? 0 : g.how === 'code' || g.how === 'part' ? 1 : g.gone ? 2 : again(g) ? 3 : 4;
     const row = g => { const i = G.indexOf(g), h = HOW[g.how]; return `<tr><td>${g.pages.length > 1 ? `${g.pages[0] + 1}–${g.pages[g.pages.length - 1] + 1}` : g.pages[0] + 1}</td><td><select data-g="${i}" aria-label="Whose stub is page ${g.pages[0] + 1}"><option value="">Pick a person…</option><option value="skip" ${g.emp === 'skip' ? 'selected' : ''}>Leave this one out</option>${act.map(e => `<option value="${e.id}" ${e.id === g.emp ? 'selected' : ''}>${esc(e.name)}${e.emp_code ? ` (${esc(e.emp_code)})` : ''}</option>`).join('')}</select></td>
       <td>${g.picked ? '<span class="pill ok">You picked</span>' : g.gone ? `<span class="pill">${esc(g.gone)} is not active, so they can't sign in. Mail or hand them theirs</span>` : `<span class="pill ${h[0]}">${h[1]}</span>`}${g.who && !g.picked ? `<div class="small muted">${g.who.slice(0, 3).map(esc).join(', ')}</div>` : ''}${again(g) ? '<div><span class="pill">Already posted for this date, so it will be skipped</span></div>' : ''}${g.emp && g.emp !== 'skip' && dup.get(g.emp) > 1 ? '<div class="small muted">Has more than one stub in this file</div>' : ''}</td><td><button class="sm sec" data-see="${i}">View</button></td></tr>`; };
     const block = cur.ssn.length ? `<div class="note bad"><b>This file shows full Social Security numbers</b> (page ${pg(cur.ssn)}), so it can't be posted. In Foundation, change the stub to hide the SSN or show only the last 4, then save the PDF again.</div>` : '';
