@@ -12,8 +12,8 @@
   body { margin:0; font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--soft); }
   header { background:#0f172a; color:#fff; padding:12px 20px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
   a.btnlink { display:inline-block; background:#0d9488; color:#fff; text-decoration:none; font-weight:700; font-size:13px; border-radius:8px; padding:6px 12px; white-space:nowrap; } a.btnlink:hover { filter:brightness(1.1); }
-  @media (max-width:800px) { #nav { display:flex; flex-wrap:wrap; gap:6px; width:100%; } #nav a { margin-left:0 !important; } }
-  #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; margin-left:8px; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; } #nav a.co { background:#7c3aed; } #nav a.rfi { background:#0891b2; } #nav a.sub { background:#be185d; }
+  #nav { order:9; display:flex; flex-wrap:wrap; gap:8px; width:100%; }
+  #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; } #nav a.co { background:#7c3aed; } #nav a.rfi { background:#0891b2; } #nav a.sub { background:#be185d; }
   header b { font-size:18px; } header .grow { flex:1; }
   header button { background:#334155; }
   main { max-width:1200px; margin:18px auto; padding:0 14px 60px; }
@@ -55,7 +55,8 @@
 <body>
 <header><b>Waters Mechanical</b><span class="muted" id="sub">Purchase orders</span><span class="grow"></span><span id="nav" hidden><a class="clock" href="./">Time clock</a><a class="po" href="#pos" id="nav-po">Purchase orders</a><a class="co" href="#gc" id="nav-co">Change orders</a><a class="rfi" href="#rfi" id="nav-rfi">RFIs</a><a class="sub" href="#submittals" id="nav-sub">Submittals</a><a class="forms" href="forms-admin.html">Employee forms</a></span><span class="small muted" id="who"></span><button id="out" class="sm" hidden>Sign out</button></header>
 <main>
-  <div class="card narrow" id="signin">
+  <p class="muted" id="loading" role="status" style="text-align:center;padding:40px 0">Loading…</p>
+  <div class="card narrow" id="signin" hidden>
     <h1>Office sign-in</h1><p class="muted small">Use your time clock admin email and password.</p>
     <form id="si"><label>Email</label><input id="email" type="email" autocomplete="username" required>
     <label>Password</label><input id="pw" type="password" autocomplete="current-password" required>
@@ -1785,10 +1786,11 @@ async function rfiPrint(r) {
 
 /* ---------- sign-in ---------- */
 async function start() {
+  $('#signin').hidden = true; $('#loading').hidden = !$('#app').hidden;   // the sign-in form only shows once we know nobody is signed in
   const { data: { session } } = await sb.auth.getSession();
-  const gate = (msg, noForm) => { $('#signin').hidden = false; $('#app').hidden = true; $('#out').hidden = true; $('#nav').hidden = true; $('#who').textContent = ''; $('#si').hidden = !!noForm; $('#si-err').textContent = msg || ''; };
+  const gate = (msg, noForm) => { $('#loading').hidden = true; $('#signin').hidden = false; $('#app').hidden = true; $('#out').hidden = true; $('#nav').hidden = true; $('#who').textContent = ''; $('#si').hidden = !!noForm; $('#si-err').textContent = msg || ''; };
   if (!session) return gate('');
-  const err = t => { $('#signin').hidden = false; $('#app').hidden = true; $('#si').hidden = true; $('#si-err').textContent = t; };
+  const err = t => { $('#loading').hidden = true; $('#signin').hidden = false; $('#app').hidden = true; $('#si').hidden = true; $('#si-err').textContent = t; };
   try {
     const role = must(await sb.from('app_users').select('role').eq('user_id', session.user.id).maybeSingle());
     if (!role || role.role !== 'admin' || kioskDevice()) return gate('This device is signed in as a job site time clock, not as the office. Open this page on the office computer.', true);
@@ -1799,7 +1801,7 @@ async function start() {
     await loadAll();
   } catch (e) { $('#out').hidden = false; return err(errMsg(e)); }
   if (/^#(pos|tickets|gc|rfi|submittals|vendors|export|settings)$/.test(location.hash) && !start.linked) { A.tab = location.hash.slice(1); start.linked = true; }
-  $('#signin').hidden = true; $('#app').hidden = false; $('#out').hidden = false; $('#nav').hidden = false; $('#who').textContent = session.user.email; render();
+  $('#loading').hidden = true; $('#signin').hidden = true; $('#app').hidden = false; $('#out').hidden = false; $('#nav').hidden = false; $('#who').textContent = session.user.email; render();
 }
 $('#si').onsubmit = async e => {
   e.preventDefault(); $('#si-err').textContent = ''; $('#si-go').disabled = true;
@@ -1816,7 +1818,7 @@ $('#out').onclick = async () => { await sb.auth.signOut({ scope: 'local' }); A.e
 // The Purchase orders and Change orders buttons switch programs without leaving the page
 window.addEventListener('hashchange', () => { const h = location.hash.slice(1); if (!/^(pos|gc|rfi|submittals|tickets|vendors|export|settings)$/.test(h) || $('#app').hidden || h === A.tab) return; A.tab = h; A.edit = null; A.gc = null; A.rfi = null; A.sub = null; render(); });
 sb.auth.onAuthStateChange(ev => { if (ev === 'SIGNED_OUT' && !$('#app').hidden) setTimeout(() => { A.edit = null; start(); }, 0); });
-start();
+start().catch(e => { $('#loading').hidden = true; $('#signin').hidden = false; $('#si-err').textContent = errMsg(e); });
 </script>
 </body>
 </html>

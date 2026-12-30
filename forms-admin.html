@@ -11,10 +11,10 @@
   :root { --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --soft:#f1f5f9; --brand:#1d4ed8; --ok:#15803d; --bad:#b91c1c; --warn:#b45309; }
   * { box-sizing: border-box; }
   body { margin:0; font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--soft); }
-  header { background:#0f172a; color:#fff; padding:14px 20px; display:flex; gap:12px; align-items:center; }
+  header { background:#0f172a; color:#fff; padding:14px 20px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
   header b { font-size:18px; } header button { margin:0 0 0 auto; width:auto; padding:6px 14px; background:#334155; }
-  #nav { margin-left:auto; } #nav:not([hidden]) + button { margin-left:6px; }
-  #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; margin-left:8px; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; } #nav a.co { background:#7c3aed; } #nav a.rfi { background:#0891b2; } #nav a.sub { background:#be185d; }
+  #nav { order:9; display:flex; flex-wrap:wrap; gap:8px; width:100%; }
+  #nav a { color:#fff; text-decoration:none; border-radius:8px; padding:7px 14px; font-size:14px; font-weight:700; white-space:nowrap; box-shadow:0 1px 0 rgba(255,255,255,.25) inset; } #nav a:hover { filter:brightness(1.12); } #nav a.clock { background:#2563eb; } #nav a.po { background:#16a34a; } #nav a.forms { background:#d97706; } #nav a.co { background:#7c3aed; } #nav a.rfi { background:#0891b2; } #nav a.sub { background:#be185d; }
   main { max-width:900px; margin:24px auto; padding:0 16px 40px; }
   .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:20px; margin-bottom:16px; }
   .narrow { max-width:440px; margin-left:auto; margin-right:auto; }
@@ -40,7 +40,8 @@
 <body>
 <header><b>Waters Mechanical</b><span class="muted">Employee forms (office)</span><span id="nav" hidden><a class="clock" href="./">Time clock</a><a class="po" href="po.html">Purchase orders</a><a class="co" href="po.html#gc">Change orders</a><a class="rfi" href="po.html#rfi">RFIs</a><a class="sub" href="po.html#submittals">Submittals</a></span><button id="out" hidden>Sign out</button></header>
 <main>
-  <div class="card narrow" id="login">
+  <p class="muted" id="loading" role="status" style="text-align:center;padding:40px 0">Loading…</p>
+  <div class="card narrow" id="login" hidden>
     <h1>Office sign-in</h1>
     <p class="muted small" style="margin:0">Use your FaceClock admin email and password.</p>
     <form id="lf">
@@ -111,7 +112,7 @@ const setCodeOk = uid => { try { uid ? sessionStorage.setItem('fc.forms.code', u
 const KIND = { w4: 'W-4 (federal tax)', g4: 'G-4 (Georgia tax)', i9: 'I-9 Section 1', documents: 'Base access documents', direct_deposit: 'Direct deposit', info_change: 'Address & contact', handbook: 'Handbook acknowledgment' };
 const $ = id => document.getElementById(id);
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const show = id => ['login', 'enroll', 'mfa', 'app', 'setup'].forEach(x => $(x).hidden = x !== id);
+const show = id => ['loading', 'login', 'enroll', 'mfa', 'app', 'setup'].forEach(x => $(x).hidden = x !== id);
 let tab = 'new', enrollId = null;
 
 async function busy(btn, errEl, fn) { errEl.textContent = ''; btn.disabled = true; try { await fn(); } catch (e) { errEl.textContent = e.message || String(e); } finally { btn.disabled = false; } }
