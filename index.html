@@ -3721,7 +3721,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '3.07';
+const APP_VERSION = '3.08';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5796,18 +5796,21 @@ function groupLeave(done) {
       const row = { kind, start_date: s, end_date: e, hours_per_day: h, note: $m('#gl-n').value.trim() || null, status: 'approved', decided_at: new Date().toISOString(), decision_note: 'Added by office', ...(S.dbv >= 35 ? { job_id: $m('#gl-j').value || null } : {}) };
       const r = await db().from('leave_requests').insert(ids.map(id => ({ employee_id: id, ...row }))); if (r.error) throw r.error;
     } catch (x) { count(); return err(errMsg(x)); }
-    toast(`Added ${LEAVE_KIND[kind]} for ${ids.length} ${ids.length === 1 ? 'person' : 'people'}`, 'ok', 5000); m.close(); done();
+    toast(`Added ${LEAVE_KIND[kind]} for ${ids.length} ${ids.length === 1 ? 'person' : 'people'}`, 'ok', 5000); m.close(); done(s);
   };
   count(); recheck();
 }
 async function tabLeave() {
   A.empView = 'leave';
-  $('#page').innerHTML = `${peopleNav()}<div class="card"><div class="row"><h2 class="grow" style="margin:0">Time-off requests</h2><button type="button" class="sec" id="lv-add">+ Add for an employee</button> <button type="button" class="teal" id="lv-grp">+ Add for a group</button></div><div id="lv-list" class="muted" style="margin-top:10px">Loading…</div></div>`;
+  const wsOf = d => ymd(weekStartOf(d, settings().weekStart)), showDay = d => { if (d && !A.lvAll) A.lvWk = wsOf(parseYmd(d)); tabLeave(); };
+  if (!A.lvWk) A.lvWk = wsOf(new Date());
+  const wk = A.lvWk = wsOf(parseYmd(A.lvWk)), we = ymd(addDays(parseYmd(wk), 6)), days = [0, 1, 2, 3, 4, 5, 6].map(i => addDays(parseYmd(wk), i)), dk = days.map(ymd), run = A.lvRun = (A.lvRun || 0) + 1;
+  $('#page').innerHTML = `${peopleNav()}<div class="card"><div class="row"><h2 class="grow" style="margin:0">Time off</h2><button type="button" class="sec" id="lv-add">+ Add for an employee</button> <button type="button" class="teal" id="lv-grp">+ Add for a group</button></div><div id="lv-list" class="muted" style="margin-top:10px">Loading…</div></div>`;
   wirePeopleNav();
-  $('#lv-grp').onclick = () => groupLeave(tabLeave);
+  $('#lv-grp').onclick = () => groupLeave(showDay);
   $('#lv-add').onclick = () => {
     const m = openModal(`${modalHead('Add time off')}<label>Employee</label><select id="lv-emp">${S.data.employees.filter(e => e.active).map(e => `<option value="${e.id}">${esc(e.name)}</option>`).join('')}</select><div id="lv-f"></div>`, { sticky: true });
-    const draw = () => {
+    let day = ''; const draw = () => {
       const emp = empById($('#lv-emp', m.el).value);
       $('#lv-f', m.el).innerHTML = leaveFormHTML(emp).replace(/^[\s\S]*?<\/div>/, '').replace('Send request', 'Add as approved');
       $$('[data-close]', m.el).forEach(b => b.onclick = () => m.close());
@@ -5816,23 +5819,45 @@ async function tabLeave() {
         $('#lv-n', m.el).insertAdjacentHTML('afterend', `<label for="lv-job">Job</label><select id="lv-job">${leaveJobOptions(null)}</select><div class="small muted" style="margin-top:4px">The job this time is charged to in the Foundation file.</div>`);
         lastJobs([emp.id]).then(l => { const c = $('#lv-job', m.el), j = l[emp.id]; if (!c || c.value || $('#lv-emp', m.el).value !== emp.id) return; c.innerHTML = leaveJobOptions(j && S.data.jobs.some(x => x.id === j && x.active) ? j : null, j); });
       }
-      wireLeaveForm(m, emp, db(), () => ({ status: 'approved', decided_at: new Date().toISOString(), decision_note: 'Added by office', ...(S.dbv >= 35 ? { job_id: $('#lv-job', m.el).value || null } : {}) })).then(tabLeave);
+      wireLeaveForm(m, emp, db(), () => { day = $('#lv-s', m.el).value; return { status: 'approved', decided_at: new Date().toISOString(), decision_note: 'Added by office', ...(S.dbv >= 35 ? { job_id: $('#lv-job', m.el).value || null } : {}) }; }).then(() => showDay(day));
     };
     $('#lv-emp', m.el).onchange = draw; draw();
   };
-  const r = await db().from('leave_requests').select('*').gte('end_date', ymd(addDays(new Date(), -120))).order('created_at', { ascending: false }).limit(300);
-  if (r.error) { $('#lv-list').innerHTML = `<div class="err">${esc(errMsg(r.error))}</div>`; return; }
-  const dq = await db().from('leave_docs').select('id,request_id,mime');
+  const r = { data: [] };   // everything waiting, whatever its dates, and what was decided for this week
+  try {
+    const Q1 = f => fetchAll(() => f(db().from('leave_requests').select('*')).order('start_date').order('id'));
+    const [p, d] = await Promise.all([Q1(q => q.eq('status', 'pending')), A.lvAll ? Q1(q => q.neq('status', 'pending').gte('end_date', ymd(addDays(new Date(), -120)))) : Q1(q => q.neq('status', 'pending').lte('start_date', we).gte('end_date', wk))]);
+    r.data = [...p, ...d];
+  } catch (e) { if ($('#lv-list') && run === A.lvRun) $('#lv-list').innerHTML = `<div class="err">${esc(errMsg(e))}</div>`; return; }
+  const dq = await db().from('leave_docs').select('id,request_id,mime'); if (run !== A.lvRun) return;
   const docs = {}; for (const d of (dq.data || [])) (docs[d.request_id] = docs[d.request_id] || []).push(d);
   const jobsOn = S.dbv >= 35, last = jobsOn ? await lastJobs([...new Set(r.data.filter(x => !x.job_id).map(x => x.employee_id))]) : {};
-  if (!$('#lv-list')) return;
+  if (!$('#lv-list') || run !== A.lvRun) return;
   const pending = r.data.filter(x => x.status === 'pending'), done = r.data.filter(x => x.status !== 'pending');
   const row = (x, act) => `<tr><td><b>${esc((empById(x.employee_id) || {}).name || '?')}</b></td><td>${LEAVE_KIND[x.kind]}</td><td>${esc(leaveDates(x))}</td><td class="num">${Number(x.hours_per_day)} h/day</td>${jobsOn ? `<td>${x.status === 'denied' ? '' : `<select data-lvjob="${x.id}" aria-label="Job" style="max-width:220px">${leaveJobOptions(x.job_id, last[x.employee_id])}</select>`}</td>` : ''}<td class="small">${esc(x.note || '')}${(docs[x.id] || []).map((d, i) => ` <button type="button" class="sm sec" data-doc="${d.id}">Doctor's note${(docs[x.id].length > 1) ? ' ' + (i + 1) : ''}</button>`).join('')}</td><td class="small muted">${esc(fmtDT(x.created_at))}</td>
     <td style="white-space:nowrap">${act ? `<button type="button" class="sm ok" data-ap="${x.id}">Approve</button> <button type="button" class="sm danger" data-dn="${x.id}">Deny</button> <button type="button" class="ghost sm" data-lvdel="${x.id}" title="Remove it completely, as if it was never entered">Delete</button>` : `${x.status === 'approved' ? '<span class="pill ok">Approved</span>' : '<span class="pill bad">Denied</span>'} <span class="small muted">${esc(x.decision_note || '')}</span> <button type="button" class="ghost sm" data-undo="${x.id}">Change</button> <button type="button" class="ghost sm" data-lvdel="${x.id}" title="Remove it completely, as if it was never entered">Delete</button>`}</td></tr>`;
   $('#lv-list').classList.remove('muted');
+  // The week, laid out like Timesheets: a line for each request, a column for each day
+  const nm = x => (empById(x.employee_id) || {}).name || '?', h2 = n => (Math.round(n * 100) / 100).toString(), on = (x, d) => x.start_date <= d && x.end_date >= d, KO = Object.keys(LEAVE_KIND);
+  const list = done.slice().sort((a, b) => (a.status === 'denied') - (b.status === 'denied') || nm(a).localeCompare(nm(b)) || KO.indexOf(a.kind) - KO.indexOf(b.kind)), ok = list.filter(x => x.status === 'approved'), inWk = x => dk.filter(d => on(x, d)).length * Number(x.hours_per_day), tot = l => l.reduce((n, x) => n + inWk(x), 0);
+  const kinds = KO.filter(k => ok.some(x => x.kind === k)), dn = list.length - ok.length, wait = pending.filter(x => x.start_date <= we && x.end_date >= wk).length;
+  const wkRow = x => `<tr${x.status === 'denied' ? ' style="opacity:.65"' : ''}><td><b>${esc(nm(x))}</b>${x.start_date < wk || x.end_date > we ? `<div class="small muted">${esc(leaveDates(x))}</div>` : ''}</td><td>${LEAVE_KIND[x.kind]}</td>${dk.map(d => `<td class="num">${on(x, d) ? (x.status === 'denied' ? '–' : h2(Number(x.hours_per_day))) : ''}</td>`).join('')}<td class="num"><b>${x.status === 'denied' ? '' : h2(inWk(x))}</b></td>
+    ${jobsOn ? `<td>${x.status === 'denied' ? '' : `<select data-lvjob="${x.id}" aria-label="Job for ${esc(nm(x))}" style="max-width:180px">${leaveJobOptions(x.job_id, last[x.employee_id])}</select>`}</td>` : ''}<td class="small">${esc(x.note || '')}${(docs[x.id] || []).map((d, i) => ` <button type="button" class="sm sec" data-doc="${d.id}">Doctor's note${docs[x.id].length > 1 ? ' ' + (i + 1) : ''}</button>`).join('')}${x.status === 'denied' ? ' <span class="pill bad">Denied</span>' : ''}${x.decision_note && x.decision_note !== 'Added by office' ? ` <span class="muted">${esc(x.decision_note)}</span>` : ''}</td>
+    <td style="white-space:nowrap"><button type="button" class="ghost sm" data-undo="${x.id}" title="Puts it back in Waiting for you">Change</button> <button type="button" class="ghost sm" data-lvdel="${x.id}" title="Remove it completely, as if it was never entered">Delete</button></td></tr>`;
+  const label = `${days[0].toLocaleDateString([], { month: 'short', day: 'numeric' })} – ${days[6].toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })}`, now = wsOf(new Date());
+  const week = `<div class="row" style="margin-top:18px;align-items:flex-end"><h3 class="grow" style="margin:0">Week of ${esc(label)}</h3>
+      <button type="button" class="sec" id="lw-prev" aria-label="Week before">◀ Week</button><button type="button" class="sec" id="lw-next" aria-label="Week after">Week ▶</button>${wk === now ? '' : '<button type="button" class="sec" id="lw-now">This week</button>'}
+      <div><label for="lw-day" style="margin-top:0">Go to a date</label><input type="date" id="lw-day" value="${wk}"></div><button type="button" class="ghost" id="lw-all">See the last 4 months</button></div>
+    <p style="margin:8px 0">${ok.length ? `<b>${h2(tot(ok))} hours</b> for ${(n => `${n} ${n === 1 ? 'person' : 'people'}`)(new Set(ok.map(x => x.employee_id)).size)}: ${kinds.map(k => `${LEAVE_KIND[k]} ${h2(tot(ok.filter(x => x.kind === k)))}`).join(', ')}.` : ''}${wait ? ` <span class="pill warn">${wait} for this week still waiting for you</span>` : ''}</p>
+    ${list.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th>Type</th>${days.map(d => `<th class="num">${d.toLocaleDateString([], { weekday: 'short' })}<div class="small muted" style="font-weight:400">${d.getMonth() + 1}/${d.getDate()}</div></th>`).join('')}<th class="num">Total</th>${jobsOn ? '<th>Job</th>' : ''}<th>Reason</th><th></th></tr>${list.map(wkRow).join('')}
+      ${ok.length > 1 ? `<tr><td><b>Total</b></td><td></td>${dk.map(d => `<td class="num"><b>${(n => n ? h2(n) : '')(ok.filter(x => on(x, d)).reduce((n, x) => n + Number(x.hours_per_day), 0))}</b></td>`).join('')}<td class="num"><b>${h2(tot(ok))}</b></td>${jobsOn ? '<td></td>' : ''}<td></td><td></td></tr>` : ''}</table></div>` : '<p class="muted">No time off this week.</p>'}`;
   $('#lv-list').innerHTML = `<h3>Waiting for you (${pending.length})</h3>${pending.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th>Type</th><th>Dates</th><th class="num">Hours</th>${jobsOn ? '<th>Job</th>' : ''}<th>Reason</th><th>Sent</th><th></th></tr>${pending.map(x => row(x, true)).join('')}</table></div>` : '<p class="muted">Nothing waiting.</p>'}
-    <h3>Decided (last 4 months)</h3>${done.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th>Type</th><th>Dates</th><th class="num">Hours</th>${jobsOn ? '<th>Job</th>' : ''}<th>Reason</th><th>Sent</th><th></th></tr>${done.map(x => row(x, false)).join('')}</table></div>` : '<p class="muted">None yet.</p>'}
+    ${!A.lvAll ? week : `<div class="row" style="margin-top:18px"><h3 class="grow" style="margin:0">Decided (last 4 months)</h3><button type="button" class="sec" id="lw-wk">Show by week</button></div>${list.length ? `<div class="tablewrap"><table><tr><th>Employee</th><th>Type</th><th>Dates</th><th class="num">Hours</th>${jobsOn ? '<th>Job</th>' : ''}<th>Reason</th><th>Sent</th><th></th></tr>${list.slice().sort((a, b) => a.start_date < b.start_date ? 1 : a.start_date > b.start_date ? -1 : 0).map(x => row(x, false)).join('')}</table></div>` : '<p class="muted">None yet.</p>'}`}
     <p class="small muted">Approved time off shows on Timesheets and in the exports as Sick, Vacation, Holiday, SMWDP and Other time off, and is added into Total with time off. Entered one by mistake? Click <b>Delete</b> to remove it completely; nothing shows to the employee. <b>Deny</b> is for a real request you are turning down.${jobsOn ? ' <b>Job</b> is where the time goes in the Foundation file. Automatic uses the job they worked most in the dates you export, or the last one they clocked in at.' : ''}</p>`;
+  const go = d => { A.lvWk = d; tabLeave(); }, W = (id, f) => { const b = $(id); if (b) b.onclick = f; };
+  W('#lw-prev', () => go(ymd(addDays(parseYmd(wk), -7)))); W('#lw-next', () => go(ymd(addDays(parseYmd(wk), 7)))); W('#lw-now', () => go(now));
+  W('#lw-all', () => { A.lvAll = true; tabLeave(); }); W('#lw-wk', () => { A.lvAll = false; tabLeave(); });
+  if ($('#lw-day')) $('#lw-day').onchange = ev => { if (ev.target.value) go(ev.target.value); };
   const decide = async (id, status) => {
     const note = status === 'denied' ? await askNote('Deny request', 'Reason (optional, the employee sees it)') : '';
     if (note === null) return;
