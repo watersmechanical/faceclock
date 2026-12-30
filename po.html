@@ -289,7 +289,7 @@ function viewList() {
   $('#f-q').oninput = () => { A.listN = 0; f.q = $('#f-q').value; draw(); };
   $('#f-st').onchange = () => { f.status = $('#f-st').value; draw(); }; $('#f-job').onchange = () => { f.job = $('#f-job').value; draw(); };
   if ($('#po-imp')) { $('#po-imp').onclick = () => $('#po-imp-file').click();
-    $('#po-imp-file').onchange = async ev => { const fl = ev.target.files[0]; ev.target.value = ''; if (!fl) return; let x; try { x = JSON.parse(await fl.text()); if (x.type === 'po-invoices' && Array.isArray(x.invoices) && x.invoices.length) return invImport(x.invoices); if (x.type !== 'phq-pos' || !Array.isArray(x.pos) || !x.pos.length) throw 0; } catch (e) { return toast('That file is not a PO import file.', 'bad', 5000); } poImport(x.pos); }; }
+    $('#po-imp-file').onchange = async ev => { const fl = ev.target.files[0]; ev.target.value = ''; if (!fl) return; let x; try { x = JSON.parse(await fl.text()); if (x.type === 'po-invoices' && Array.isArray(x.invoices) && x.invoices.length) return invImport(x.invoices, x.remove); if (x.type !== 'phq-pos' || !Array.isArray(x.pos) || !x.pos.length) throw 0; } catch (e) { return toast('That file is not a PO import file.', 'bad', 5000); } poImport(x.pos); }; }
   $('#new-po').onclick = () => newPo('po'); $('#new-sub').onclick = () => newPo('sub');
   draw();
 }
@@ -591,20 +591,22 @@ function invCard(po) {
 }
 function wireInv(po) { $$('[data-invrm]').forEach(b => b.onclick = async () => { const x = D.inv.find(y => y.id === b.dataset.invrm); if (!await confirmBox('Take it off this PO', `Take invoice ${x.invoice_no} off PO ${po.po_no}? The PDF on the shared drive is not touched.`, 'Take it off', true)) return;
   try { must(await sb.from('po_invoices').delete().eq('id', x.id)); await loadAll(); openPo(po.id); } catch (e) { $('#inv-err').textContent = errMsg(e); } }); }
-function invImport(list) {
+function invImport(list, remove) {
   if (D.dbv < 48) return toast('Tap the yellow bar at the top of this page first.', 'bad', 6000);
   const byNo = new Map(D.pos.map(p => [String(p.po_no).trim(), p])), key = (p, x) => [p, String(x.invoice_no || '').trim().toLowerCase(), x.inv_date || '', r2(Number(x.amount || 0))].join('|'), have = new Map(D.inv.map(x => [key(x.po_id, x), x])), seen = new Set();
   const rows = list.map(x => { const p = byNo.get(String(x.po_no == null ? '' : x.po_no).trim()), k = p && key(p.id, x), cur = k && have.get(k), dup = k && seen.has(k); if (k) seen.add(k); const mv = cur && (cur.url !== x.url || (cur.page_no || null) !== (x.page_no || null));
     return { x, p, cur, why: !p ? 'their PO is not in the program' : !x.invoice_no || !invLink(x.url) ? 'incomplete' : dup ? 'listed twice' : cur && !mv ? 'already here' : '' }; });
   const ok = rows.filter(r => !r.why), add = ok.filter(r => !r.cur), upd = ok.filter(r => r.cur), skip = [...groupBy(rows.filter(r => r.why), 'why')], pos = new Set(ok.map(r => r.p.id)).size;
-  const m = modal(`<h2>Import invoices</h2><p><b>${add.length.toLocaleString()}</b> invoices to put on <b>${pos.toLocaleString()}</b> POs, ${money(add.reduce((s, r) => s + Number(r.x.amount || 0), 0))} in all.${upd.length ? ` <b>${upd.length}</b> already here get a new link.` : ''}</p>${skip.length ? `<p class="small muted">Left out: ${esc(skip.map(([w, a]) => `${a.length.toLocaleString()} ${w}`).join(', '))}.</p>` : ''}
-    <div class="err" id="iv-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button>${ok.length ? '<button type="button" id="iv-go">Import</button>' : ''}</div>`);
-  if (!ok.length) return;
+  const off = (Array.isArray(remove) ? remove : []).map(x => { const p = byNo.get(String(x.po_no == null ? '' : x.po_no).trim()); return p && have.get(key(p.id, x)); }).filter(Boolean);   // put on the wrong PO by an earlier file
+  const m = modal(`<h2>Import invoices</h2><p><b>${add.length.toLocaleString()}</b> invoices to put on <b>${pos.toLocaleString()}</b> POs, ${money(add.reduce((s, r) => s + Number(r.x.amount || 0), 0))} in all.${upd.length ? ` <b>${upd.length}</b> already here get a new link.` : ''}${off.length ? ` <b>${off.length}</b> that were on the wrong PO come off it.` : ''}</p>${skip.length ? `<p class="small muted">Left out: ${esc(skip.map(([w, a]) => `${a.length.toLocaleString()} ${w}`).join(', '))}.</p>` : ''}
+    <div class="err" id="iv-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button>${ok.length || off.length ? '<button type="button" id="iv-go">Import</button>' : ''}</div>`);
+  if (!ok.length && !off.length) return;
   $('#iv-go', m.el).onclick = async () => { const b = $('#iv-go', m.el); b.disabled = true;
     try { const todo = add.filter(r => !r.done); for (let i = 0; i < todo.length; i += 200) { const part = todo.slice(i, i + 200); b.textContent = `Importing ${(i + part.length).toLocaleString()} of ${todo.length.toLocaleString()}…`;
         must(await sb.from('po_invoices').insert(part.map(({ x, p }) => ({ po_id: p.id, invoice_no: String(x.invoice_no).trim().slice(0, 100), inv_date: /^\d{4}-\d\d-\d\d$/.test(x.inv_date || '') ? x.inv_date : null, amount: x.amount == null ? null : r2(Number(x.amount)), vendor: String(x.vendor || '').slice(0, 120) || null, pages: x.pages || null, page_no: x.page_no || null, url: x.url, how: String(x.how || '').slice(0, 200) || null })))); part.forEach(r => r.done = true); }
       for (const r of upd) { if (r.done) continue; must(await sb.from('po_invoices').update({ url: r.x.url, page_no: r.x.page_no || null }).eq('id', r.cur.id)); r.done = true; }
-      m.close(); await refresh(); toast(`${add.length.toLocaleString()} invoices imported`, 'ok', 5000);
+      for (let i = 0; i < off.length; i += 100) must(await sb.from('po_invoices').delete().in('id', off.slice(i, i + 100).map(x => x.id)));
+      m.close(); await refresh(); toast(`${add.length.toLocaleString()} invoices imported${off.length ? `, ${off.length} taken off the wrong PO` : ''}`, 'ok', 5000);
     } catch (e) { $('#iv-err', m.el).textContent = errMsg(e); b.disabled = false; b.textContent = 'Try the rest again'; await loadAll(); } };
 }
 function docsCard(po, coNo) {
