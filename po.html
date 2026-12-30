@@ -334,7 +334,9 @@ function poImport(list) {
 }
 
 /* ---------- PO editor ---------- */
-const blankLine = (prev, v) => ({ item_no: '', description: '', qty: 1, um: prev ? prev.um : 'EA', unit_cost: 0, amount: 0, taxable: false,
+// Tax starts ticked on purchase orders, not on subcontracts or change orders. Once every line is unticked, new lines stay unticked too.
+const autoTax = lines => { const E = A.edit; return !!E && E.po.kind === 'po' && !E.co && (!lines || !lines.length || lines.some(l => l.taxable)); };
+const blankLine = (prev, v, tax) => ({ item_no: '', description: '', qty: 1, um: prev ? prev.um : 'EA', unit_cost: 0, amount: 0, taxable: !!tax,
   gl_account: prev ? prev.gl_account || '' : (v && v.gl_account) || '', cost_code: prev ? prev.cost_code || '' : (v && v.cost_code) || '', cost_class: prev ? prev.cost_class || '' : (v && v.cost_class) || '' });
 // Fill empty G/L account, cost code and cost class on every line from the vendor's defaults (never overwrites what was typed)
 function vendorDefaults(lines, v) { if (!v) return; for (const l of lines) for (const k of ['gl_account', 'cost_code', 'cost_class']) if (!String(l[k] || '').trim() && v[k]) l[k] = v[k]; }
@@ -344,7 +346,7 @@ const capText = (f, val) => { const k = String(val || '').trim().split(/\s/)[0];
 function newPo(kind) {
   if (!D.vendors.some(v => v.active)) return toast('Add a vendor first (Vendors tab)', 'bad', 4000);
   const s = S();
-  A.edit = { po: { kind, vendor_id: '', job_id: '', po_date: today(), delivery_date: '', description: '', ship_to: officeShip(), instructions: '', terms: s.terms, retainage_pct: kind === 'sub' ? 10 : 0, tax_pct: Number(s.taxPct) || 0, status: 'draft' }, lines: [blankLine()], co: null, ship: 'job' };
+  A.edit = { po: { kind, vendor_id: '', job_id: '', po_date: today(), delivery_date: '', description: '', ship_to: officeShip(), instructions: '', terms: s.terms, retainage_pct: kind === 'sub' ? 10 : 0, tax_pct: Number(s.taxPct) || 0, status: 'draft' }, lines: [blankLine(null, null, kind === 'po')], co: null, ship: 'job' };
   render();
 }
 function openPo(id, coNo) {
@@ -352,7 +354,7 @@ function openPo(id, coNo) {
   const co = coNo ? D.changes.find(c => c.po_id === id && c.co_no === coNo) : null;
   const lines = linesOf(id, co ? co.co_no : 0).map(l => ({ ...l }));
   const js = jobShip(po.job_id), ship = !String(po.ship_to || '').trim() || (js && sameText(po.ship_to, js)) ? 'job' : sameText(po.ship_to, officeShip()) ? 'office' : 'custom';
-  A.edit = { po: { ...po }, lines: lines.length ? lines : [blankLine(null, vendor(po.vendor_id))], co: co ? { ...co } : null, ship, from: '' };
+  A.edit = { po: { ...po }, lines: lines.length ? lines : [blankLine(null, vendor(po.vendor_id), po.kind === 'po' && !co)], co: co ? { ...co } : null, ship, from: '' };
   if (!co && isCard(vendor(po.vendor_id))) { const [f, d] = splitCardDesc(po.description); A.edit.from = f; A.edit.po.description = d; }
   render();
 }
@@ -389,8 +391,8 @@ function wireLines(lines, onChange, redraw, getVendor) {
     const cap = $(`[data-cap="${f}"]`, tr); if (cap) cap.textContent = capText(f, inp.value);
     $('[data-amt]', tr).textContent = money(l.amount); onChange();
   });
-  $$('[data-del]').forEach(b => b.onclick = () => { lines.splice(Number(b.dataset.del), 1); if (!lines.length) lines.push(blankLine(null, getVendor && getVendor())); redraw(); });
-  if ($('#add-line')) $('#add-line').onclick = () => { lines.push(blankLine(lines[lines.length - 1], getVendor && getVendor())); redraw(); const ins = $$('.lines [data-f=description]'); ins[ins.length - 1].focus(); };
+  $$('[data-del]').forEach(b => b.onclick = () => { lines.splice(Number(b.dataset.del), 1); if (!lines.length) lines.push(blankLine(null, getVendor && getVendor(), autoTax())); redraw(); });
+  if ($('#add-line')) $('#add-line').onclick = () => { lines.push(blankLine(lines[lines.length - 1], getVendor && getVendor(), autoTax(lines))); redraw(); const ins = $$('.lines [data-f=description]'); ins[ins.length - 1].focus(); };
 }
 const cleanLines = lines => lines.filter(l => String(l.description || '').trim()).map(l => ({ item_no: l.item_no || '', description: String(l.description).trim(), qty: num(l.qty), um: l.um || '', unit_cost: num(l.unit_cost), amount: r2(num(l.qty) * num(l.unit_cost)), phase: l.phase || '', cost_code: String(l.cost_code || '').trim().split(/\s/)[0] || '', cost_class: codeClean(l.cost_class), gl_account: glClean(l.gl_account), taxable: !!l.taxable }));
 
@@ -730,25 +732,26 @@ function applyQuote(E, q, fileName) {
   if (!String(po.description || '').trim()) po.description = cut(q.description, 60);
   if (!String(po.instructions || '').trim() && cut(q.quote_no, 40)) po.instructions = `Per your quote ${cut(q.quote_no, 40)}${/^\d{4}-\d\d-\d\d$/.test(q.quote_date || '') ? ' dated ' + mdy(q.quote_date) : ''}.`;
   if (!String(po.terms || '').trim() && cut(q.terms, 40)) po.terms = cut(q.terms, 40);
-  const tax = qn(q.tax) || 0, lines = [];
+  const tax = qn(q.tax) || 0, noTax = qn(q.tax) == null && po.kind === 'po', lines = [];   // noTax: the quote doesn't mention tax, so it is added
   (Array.isArray(q.lines) ? q.lines : []).forEach((l, i) => {
     const d = cut(l && l.description, 200); if (!d) return;
     let qty = qn(l.qty); if (qty == null || qty === 0) qty = 1;
     const amt = qn(l.amount); let uc = qn(l.unit_cost); if (uc == null) uc = amt != null ? r2(amt / qty * 10000) / 10000 : 0;
     const mine = r2(qty * uc);
     if (amt != null && Math.abs(mine - amt) > 0.02) warn.push(`Line ${lines.length + 1}: the quote shows ${money(amt)}, but quantity × unit cost comes to ${money(mine)}.`);
-    lines.push({ item_no: cut(l.item_no, 30), description: d, qty, um: cut(l.um, 6).toUpperCase() || 'EA', unit_cost: uc, amount: mine, taxable: tax > 0 && !l.is_freight, gl_account: '', cost_code: '', cost_class: '' });
+    lines.push({ item_no: cut(l.item_no, 30), description: d, qty, um: cut(l.um, 6).toUpperCase() || 'EA', unit_cost: uc, amount: mine, taxable: (tax > 0 || noTax) && !l.is_freight, gl_account: '', cost_code: '', cost_class: '' });
   });
   if (lines.length) { vendorDefaults(lines, vendor(po.vendor_id)); E.lines = lines; } else warn.push('No priced lines could be read. Enter the items by hand.');
   const sub = r2(lines.reduce((a, l) => a + l.amount, 0)), base = r2(lines.filter(l => l.taxable).reduce((a, l) => a + l.amount, 0));
   if (tax > 0 && base > 0) { const pct = Math.round(tax / base * 10000) / 100; if (pct > 0 && pct <= 15) { po.tax_pct = Math.abs(pct - Math.round(pct * 4) / 4) < 0.03 ? Math.round(pct * 4) / 4 : pct; } }
   const mineTax = r2(base * Number(po.tax_pct || 0) / 100), total = qn(q.total);
   if (lines.length) {
-    const mine = r2(sub + mineTax);
-    if (total == null) notes.push(`No total was found on the quote to check against. These lines come to ${money(mine)}.`);
-    else if (Math.abs(mine - total) <= 0.05) notes.push(`The lines add up to the quote total, ${money(total)}${mineTax ? ', including ' + money(mineTax) + ' sales tax' : ''}.`);
-    else warn.push(`The quote total is ${money(total)}, but these lines${mineTax ? ' with tax' : ''} come to ${money(mine)}. Check the lines${tax ? ' and the tax' : ''}.`);
-    if (!tax) notes.push('No sales tax was shown on the quote, so no line is marked taxable.');
+    const mine = r2(sub + (noTax ? 0 : mineTax));
+    if (total == null) notes.push(`No total was found on the quote to check against. These lines come to ${money(mine)}${noTax ? ' before tax' : ''}.`);
+    else if (Math.abs(mine - total) <= 0.05) notes.push(`The lines add up to the quote total, ${money(total)}${noTax ? ' before tax' : mineTax ? ', including ' + money(mineTax) + ' sales tax' : ''}.`);
+    else warn.push(`The quote total is ${money(total)}, but these lines${mineTax && !noTax ? ' with tax' : ''} come to ${money(mine)}. Check the lines${tax ? ' and the tax' : ''}.`);
+    if (noTax && mineTax) notes.push(`The quote doesn't show sales tax, so ${Number(po.tax_pct)}% was added (${money(mineTax)}). Untick Tax on the lines if there is none.`);
+    else if (!tax) notes.push('No sales tax was shown on the quote, so no line is marked taxable.');
   }
   if (cut(q.notes, 300)) notes.push('From the quote: ' + cut(q.notes, 300));
   E.ai = { file: fileName, notes, warn, vendor: v ? null : { name: cut(qv.name, 120), address1: cut(qv.address, 120), city: cut(qv.city, 60), state: cut(qv.state, 2).toUpperCase(), zip: cut(qv.zip, 10), phone: cut(qv.phone, 30), email: cut(qv.email, 120), contact: cut(qv.contact, 80) } };
