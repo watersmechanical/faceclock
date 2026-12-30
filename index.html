@@ -1736,7 +1736,7 @@ begin
   if v_total = 0 and not p_force then return 'nothing new'; end if;
   for r in
     select i.at, i.device, i.message, e.name as emp, s.name as site, i.detail ->> 'closest' as closest, i.detail ->> 'typed' as typed, i.detail ->> 'guess' as guess, i.detail ->> 'maybe' as maybe,
-      case i.detail ->> 'page' when 'timeoff' then 'Sick leave' when 'ticket' then 'Delivery ticket' when 'writeup' then 'Write-up' when 'sign' then 'Signing a write-up' when 'mytime' then 'Approve my hours' when 'newhire' then 'New hire sign-up' when 'forms' then 'Onboarding and update my info' end as page
+      case i.detail ->> 'page' when 'timeoff' then 'Sick leave' when 'ticket' then 'Delivery ticket' when 'writeup' then 'Write-up' when 'sign' then 'Signing a write-up' when 'submittals' then 'Submittals (foremen)' when 'mytime' then 'Approve my hours' when 'newhire' then 'New hire sign-up' when 'forms' then 'Onboarding and update my info' end as page
     from public.clock_issues i
     left join public.employees e on e.id = i.employee_id
     left join public.sites s on s.id = i.site_id
@@ -2810,7 +2810,7 @@ declare v_msg text := left(trim(regexp_replace(coalesce(p_message, ''), '[[:spac
         v_name text := nullif(left(trim(regexp_replace(coalesce(p_name, ''), '[[:space:][:cntrl:]]+', ' ', 'g')), 80), '');
         v_emp uuid; v_try uuid; v_full text; n int; d jsonb;
 begin
-  if p_page is null or p_page not in ('timeoff', 'ticket', 'mytime', 'newhire', 'forms', 'writeup', 'sign') then return; end if;
+  if p_page is null or p_page not in ('timeoff', 'ticket', 'mytime', 'newhire', 'forms', 'writeup', 'sign', 'submittals') then return; end if;
   if p_code is null or p_code not in ('web_refused', 'web_server', 'web_offline', 'web_left', 'web_crash', 'web_form', 'web_pin') then return; end if;
   if v_msg = '' then return; end if;
   if (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 minute') >= 40
@@ -2851,7 +2851,7 @@ begin
   if (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 minute') >= 40
      or (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 day') >= 600 then return; end if;
   v_page := case when v_fn in ('web_request_leave', 'web_my_requests', 'web_add_doc') then 'timeoff' when v_fn in ('web_ticket_open', 'web_add_ticket') then 'ticket' when v_fn in ('web_writeup_open', 'web_add_writeup') then 'writeup' when v_fn in ('web_writeup_mine', 'web_writeup_sign', 'web_writeup_refuse') then 'sign'
-                 when v_fn in ('web_my_week', 'web_approve_week') then 'mytime' when v_fn = 'web_save_face' then 'newhire'
+                 when v_fn in ('web_subs_open', 'web_subs_job', 'web_subs_para') then 'submittals' when v_fn in ('web_my_week', 'web_approve_week') then 'mytime' when v_fn = 'web_save_face' then 'newhire'
                  when v_fn in ('web_forms_login', 'web_submit_form') then 'forms' end;
   if p_locked then
     v_msg := 'Too many wrong tries. They have to wait an hour.';
@@ -3523,8 +3523,58 @@ grant select, insert, update, delete on public.spec_paras to authenticated;
 drop policy if exists fc_admin_all on public.spec_paras;
 create policy fc_admin_all on public.spec_paras for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin());
 
+-- ===== Version 2.97: foremen can look at the submittals on their phone (submittals.html). Looking only: nothing here changes anything. =====
+create or replace function public.fc_foreman_view(p_emp_code text, p_pin text, out who text, out err text)
+language plpgsql security definer set search_path = public as $$
+declare c record; e public.employees;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then err := c.err; return; end if;
+  select * into e from public.employees where id = c.emp;
+  if not coalesce(e.foreman, false) then err := 'Only foremen can see the submittals here. Call the office.'; return; end if;
+  who := e.name;
+end $$;
+revoke all on function public.fc_foreman_view(text, text) from public, anon, authenticated;
+-- The active jobs that have submittals, with how many are approved.
+create or replace function public.web_subs_open(p_emp_code text, p_pin text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare c record;
+begin
+  select * into c from public.fc_foreman_view(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  return jsonb_build_object('name', c.who, 'jobs', coalesce((select jsonb_agg(jsonb_build_object('id', x.id, 'code', x.code, 'name', x.name, 'total', x.total, 'approved', x.approved) order by x.code)
+    from (select j.id, j.code, j.name, count(*) as total, count(*) filter (where s.status = 'approved') as approved
+          from public.jobs j join public.submittals s on s.job_id = j.id where j.active and s.status not in ('not_ours', 'na') group by j.id, j.code, j.name) x), '[]'::jsonb));
+end $$;
+-- One job's list. The office's own notes are left out.
+create or replace function public.web_subs_job(p_emp_code text, p_pin text, p_job uuid) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare c record;
+begin
+  select * into c from public.fc_foreman_view(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  if not exists (select 1 from public.jobs j where j.id = p_job and j.active) then return jsonb_build_object('error', 'That job is not open. Pick another one.'); end if;
+  return jsonb_build_object('list', coalesce((select jsonb_agg(jsonb_build_object('id', s.id, 'spec', s.spec, 'spec_title', s.spec_title, 'item', s.item, 'title', s.title, 'para', s.para, 'kind', s.kind, 'status', s.status, 'code', s.code,
+      'gc_no', s.gc_no, 'gov_no', s.gov_no, 'vendor', s.vendor, 'sent_on', s.sent_on, 'due_on', s.due_on, 'returned_on', s.returned_on, 'comments', s.comments, 'spec_url', s.spec_url,
+      'links', (select coalesce(jsonb_agg(w), '[]'::jsonb) from jsonb_array_elements_text(case when jsonb_typeof(s.want_files) = 'array' then s.want_files else '[]'::jsonb end) w where w ~* '^https://'),
+      'files', (select coalesce(jsonb_agg(f.name order by f.name), '[]'::jsonb) from public.submittal_files f where f.submittal_id = s.id)) order by s.sort, s.spec, s.id)
+    from public.submittals s where s.job_id = p_job and s.status not in ('not_ours', 'na')), '[]'::jsonb));
+end $$;
+-- What the spec says for one item.
+create or replace function public.web_subs_para(p_emp_code text, p_pin text, p_id uuid) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare c record;
+begin
+  select * into c from public.fc_foreman_view(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  return jsonb_build_object('body', (select p.body from public.submittals s join public.jobs j on j.id = s.job_id and j.active join public.spec_paras p on p.job_id = s.job_id and p.spec = s.spec and p.para = trim(s.para)
+    where s.id = p_id and s.status not in ('not_ours', 'na') limit 1));
+end $$;
+revoke all on function public.web_subs_open(text, text), public.web_subs_job(text, text, uuid), public.web_subs_para(text, text, uuid) from public;
+grant execute on function public.web_subs_open(text, text), public.web_subs_job(text, text, uuid), public.web_subs_para(text, text, uuid) to anon, authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 50 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 51 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -3533,7 +3583,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.96';
+const APP_VERSION = '2.97';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5426,7 +5476,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday', smwdp: 'SMWDP' };   // employees can only ask for Sick; the office adds the others
-const SCHEMA_VERSION = 50;
+const SCHEMA_VERSION = 51;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
@@ -6395,7 +6445,7 @@ function issueBadge(fresh) {
   };
   run().catch(() => { });
 }
-const WEB_PAGE = { timeoff: 'Sick leave', ticket: 'Delivery ticket', writeup: 'Write-up', sign: 'Signing a write-up', mytime: 'Approve my hours', newhire: 'New hire sign-up', forms: 'Onboarding / update my info' };
+const WEB_PAGE = { timeoff: 'Sick leave', ticket: 'Delivery ticket', writeup: 'Write-up', sign: 'Signing a write-up', submittals: 'Submittals (foremen)', mytime: 'Approve my hours', newhire: 'New hire sign-up', forms: 'Onboarding / update my info' };
 const WEB_FORM = { w4: 'W-4', g4: 'G-4', i9: 'I-9', documents: 'ID documents', direct_deposit: 'Direct deposit', info_change: 'Address and contact', handbook: 'Handbook' };
 // The Problems tab: what went wrong, then the punches worth a second look.
 function tabProblems() {

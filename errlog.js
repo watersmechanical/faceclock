@@ -3,7 +3,7 @@
    It never sends PINs, Social Security digits, bank details or anything else typed in a box. */
 (function () {
   const PAGE = (location.pathname.split('/').pop() || '').replace(/\.html$/, '');
-  if (!['timeoff', 'ticket', 'mytime', 'newhire', 'forms', 'writeup', 'sign'].includes(PAGE)) return;
+  if (!['timeoff', 'ticket', 'mytime', 'newhire', 'forms', 'writeup', 'sign', 'submittals'].includes(PAGE)) return;
   const KEY = 'wm.errlog', V = 1, realFetch = window.fetch.bind(window);
   const QUIET = ['web_ticket_status', 'web_face_notice', 'web_log_issue'];   // background checks nobody is waiting on
   let base = null, head = null, name = null, busy = false, sentCount = 0, leaving = false;

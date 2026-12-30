@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Submittals · Waters Mechanical</title>
+<style>
+  :root { --ink:#0f172a; --muted:#64748b; --line:#e2e8f0; --soft:#f1f5f9; --brand:#1A4780; --ok:#15803d; --bad:#b91c1c; --warn:#b45309; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:17px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--ink); background:var(--soft); }
+  header { background:#0f172a; color:#fff; padding:14px 20px; display:flex; gap:12px; align-items:center; }
+  header b { font-size:18px; } header span { color:#cbd5e1; }
+  main { max-width:560px; margin:20px auto; padding:0 14px 40px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:14px; padding:18px; margin-bottom:16px; }
+  h1 { font-size:24px; margin:0 0 4px; } h2 { font-size:19px; margin:0 0 8px; }
+  label { display:block; font-weight:600; margin:14px 0 4px; font-size:15px; }
+  input, select, textarea { width:100%; font:inherit; padding:11px 12px; border:1px solid #cbd5e1; border-radius:10px; background:#fff; }
+  textarea { min-height:70px; resize:vertical; }
+  .row { display:flex; gap:12px; } .row > * { flex:1; }
+  button { font:inherit; font-weight:600; border:0; border-radius:10px; padding:13px 18px; background:var(--brand); color:#fff; cursor:pointer; width:100%; margin-top:16px; }
+  button.sec { background:#e2e8f0; color:var(--ink); } button.big { padding:22px 18px; font-size:19px; }
+  button:disabled { opacity:.6; cursor:default; }
+  .muted { color:var(--muted); } .small { font-size:14px; }
+  .err { color:var(--bad); font-weight:600; margin-top:10px; min-height:1em; }
+  .job { display:flex; justify-content:space-between; align-items:center; gap:12px; text-align:left; background:#fff; color:var(--ink); border:1px solid var(--line); margin-top:10px; } .job span { color:var(--muted); font-weight:400; font-size:14px; white-space:nowrap; }
+  .spec { background:#334155; color:#fff; font-weight:700; border-radius:10px; padding:9px 12px; margin:16px 0 8px; font-size:15px; }
+  .item { border:1px solid var(--line); border-left:6px solid var(--c); background:var(--b); border-radius:10px; margin-top:8px; } .item > summary { padding:11px 12px; cursor:pointer; list-style:none; } .item > summary::-webkit-details-marker { display:none; }
+  .body { background:#fff; border-top:1px solid var(--line); padding:10px 12px; border-radius:0 0 8px 8px; } .body div { margin-top:4px; overflow-wrap:anywhere; }
+  .pill { display:inline-block; background:var(--c); color:#fff; border-radius:99px; padding:1px 10px; font-size:13px; font-weight:700; }
+  .body a { font-weight:700; } .says { white-space:pre-wrap; font:13px/1.5 Consolas,Menlo,monospace; background:#f8fafc; border:1px solid var(--line); border-radius:8px; padding:10px; max-height:60vh; overflow:auto; }
+  .small-btn { width:auto; padding:9px 14px; margin-top:10px; font-size:15px; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<header><b>Waters Mechanical</b><span>Submittals</span></header>
+<main>
+  <div class="card" id="login">
+    <h1>See the submittals</h1>
+    <p class="muted small" style="margin:0">For foremen. Enter the last 4 digits of your Social Security number and the PIN you use on the time clock.</p>
+    <form id="lf" autocomplete="off">
+      <div class="row">
+        <div><label for="code">Last 4 of SSN</label><input id="code" type="password" inputmode="numeric" maxlength="4" required></div>
+        <div><label for="pin">PIN</label><input id="pin" type="password" inputmode="numeric" maxlength="6" required></div>
+      </div>
+      <div class="err" id="lerr"></div>
+      <button type="submit" id="lgo">Continue</button>
+    </form>
+  </div>
+
+  <div class="card" id="jobs" hidden>
+    <h2>Hi, <span id="who"></span></h2><p class="muted small" style="margin:0">Pick the job.</p>
+    <div id="joblist"></div><div class="err" id="jerr"></div>
+    <button type="button" class="sec" id="out1">Sign out</button>
+  </div>
+
+  <div class="card" id="list" hidden>
+    <div class="row"><button type="button" class="sec small-btn" id="back" style="margin-top:0">← All jobs</button><button type="button" class="sec small-btn" id="out2" style="margin-top:0">Sign out</button></div>
+    <h2 id="jname" style="margin-top:14px"></h2>
+    <label for="q">Search</label><input id="q" type="search" autocomplete="off" placeholder="e.g. dampers or 23 30 00">
+    <label for="st">Show</label><select id="st"></select>
+    <p class="muted small" id="count" style="margin:12px 0 0"></p>
+    <div id="rows"></div>
+  </div>
+</main>
+<script src="errlog.js?v=4"></script>
+<script>
+const SUPABASE_URL = 'https://tzjwkevdyhhfazcxidrr.supabase.co';
+const SUPABASE_KEY = 'sb_publishable_jhOgjlyD-s6Cme2a66ji3w_fEeTCwdL';
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const mdy = s => { if (!s) return ''; const [y, m, d] = String(s).slice(0, 10).split('-'); return `${m}/${d}/${y}`; };
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+const web = u => /^https:\/\//i.test(u || '') ? u : '';
+const fname = u => { try { return decodeURIComponent(u.split(/[?#]/)[0].split('/').pop()); } catch (e) { return u; } };
+// Same names and colors as the office's Submittals page
+const ST = { approved: ['Approved', '#15803d', '#dcfce7'], submitted: ['Waiting on the Corps', '#1d4ed8', '#dbeafe'], with_gc: ['With the GC', '#0e7490', '#cffafe'], resubmit: ['Approved, resubmit', '#b45309', '#fef3c7'], disapproved: ['Not approved', '#b91c1c', '#fee2e2'], todo: ['Not submitted', '#475569', '#ffffff'], after_install: ['After installation', '#7e22ce', '#f3e8ff'] };
+const CODES = { A: 'Approved as submitted', B: 'Approved, except as noted', C: 'Approved, resubmission required', E: 'Disapproved', F: 'Receipt acknowledged', G: 'Other', X: 'Receipt acknowledged, does not comply' };
+let creds = null, jobs = [], list = [];
+
+async function rpc(fn, args) {
+  let r;
+  try { r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fn}`, { method: 'POST', headers: { apikey: SUPABASE_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify(args) }); }
+  catch (e) { throw new Error('No connection. Check your signal and try again.'); }
+  const j = await r.json().catch(() => null);
+  if (!r.ok) throw new Error(j && /fc_schema|does not exist|Could not find the function/i.test(JSON.stringify(j)) ? 'Submittals are not turned on for phones yet. Call the office.' : 'The system could not be reached. Try again, or call the office.');
+  if (j && j.error) throw new Error(j.error);
+  return j;
+}
+function show(id) { ['login', 'jobs', 'list'].forEach(x => $(x).hidden = x !== id); window.scrollTo(0, 0); }
+async function busy(btn, errEl, fn) { btn.disabled = true; errEl.textContent = ''; try { await fn(); } catch (e) { errEl.textContent = e.message || String(e); } finally { btn.disabled = false; } }
+
+$('lf').addEventListener('submit', ev => { ev.preventDefault(); busy($('lgo'), $('lerr'), async () => {
+  const code = $('code').value.trim(), pin = $('pin').value.trim();
+  if (!/^\d{4}$/.test(code)) throw new Error('Enter the last 4 digits of your SSN.');
+  if (!/^\d{4,6}$/.test(pin)) throw new Error('Your PIN is 4 to 6 digits.');
+  const r = await rpc('web_subs_open', { p_emp_code: code, p_pin: pin });
+  creds = { p_emp_code: code, p_pin: pin }; jobs = r.jobs || []; $('who').textContent = r.name;
+  $('joblist').innerHTML = jobs.map(j => `<button type="button" class="job" data-job="${esc(j.id)}">${esc(j.code)}${j.name ? ' · ' + esc(j.name) : ''}<span>${j.approved} of ${j.total} approved</span></button>`).join('') || '<p>No open job has submittals yet.</p>';
+  document.querySelectorAll('[data-job]').forEach(b => b.onclick = () => busy(b, $('jerr'), () => openJob(b.dataset.job)));
+  $('jerr').textContent = ''; show('jobs');
+}); });
+function signOut() { creds = null; jobs = []; list = []; $('code').value = ''; $('pin').value = ''; $('who').textContent = ''; $('joblist').innerHTML = ''; $('rows').innerHTML = ''; show('login'); }
+$('out1').onclick = signOut; $('out2').onclick = signOut; $('back').onclick = () => { list = []; $('rows').innerHTML = ''; show('jobs'); };
+
+async function openJob(id) {
+  const mine = creds, r = await rpc('web_subs_job', { ...creds, p_job: id }); if (creds !== mine) return;
+  list = r.list || []; const j = jobs.find(x => x.id === id) || {}, n = k => list.filter(s => s.status === k).length;
+  $('jname').textContent = [j.code, j.name].filter(Boolean).join(' · '); $('q').value = '';
+  $('st').innerHTML = `<option value="">All (${list.length})</option>` + Object.entries(ST).filter(([k]) => n(k)).map(([k, v]) => `<option value="${k}">${v[0]} (${n(k)})</option>`).join('');
+  draw(); show('list');
+}
+function draw() {
+  const q = $('q').value.trim().toLowerCase(), st = $('st').value; let last = null;
+  const rows = list.filter(s => (!st || s.status === st) && (!q || [s.spec, s.spec_title, s.item, s.title, s.vendor, s.gc_no, s.gov_no, s.kind].some(x => String(x || '').toLowerCase().includes(q))));
+  $('count').textContent = rows.length ? `${rows.length} shown. Tap one to see more.` : 'Nothing matches.';
+  $('rows').innerHTML = rows.map(s => {
+    const h = s.spec === last ? '' : `<div class="spec">${esc(s.spec)} ${esc(s.spec_title || '')}</div>`; last = s.spec; const c = ST[s.status] || [s.status, '#475569', '#fff'];
+    return h + `<details class="item" data-id="${esc(s.id)}" style="--c:${c[1]};--b:${c[2]}"><summary><b>${esc(s.item)}. ${esc(s.title)}</b><br><span class="pill">${esc(c[0])}</span></summary><div class="body"></div></details>`; }).join('');
+  document.querySelectorAll('.item').forEach(d => d.ontoggle = () => { if (d.open && !d.dataset.full) { d.dataset.full = '1'; fill(d, list.find(s => s.id === d.dataset.id)); } });
+}
+function fill(d, s) {
+  const box = d.querySelector('.body'), late = s.status === 'submitted' && s.due_on && s.due_on < today(), open = s.status === 'submitted' || s.status === 'with_gc', line = (l, v) => v ? `<div><span class="muted">${l}:</span> ${v}</div>` : '';
+  const links = (s.links || []).map(web).filter(Boolean), files = s.files || [];
+  box.innerHTML = line('Type', esc(s.kind)) + line('Vendor', esc(s.vendor)) + line('Code', s.code ? esc(s.code) + (CODES[s.code] ? ' - ' + esc(CODES[s.code]) : '') : '') + line('Sent', mdy(s.sent_on)) + line('Due back', open && s.due_on ? mdy(s.due_on) + (late ? ' <b style="color:var(--bad)">overdue</b>' : '') : '') + line('Returned', mdy(s.returned_on)) + line("GC's no", esc(s.gc_no)) + line("Government's no", esc(s.gov_no))
+    + (s.comments ? `<div><b>Reviewer's comments</b></div><div style="white-space:pre-wrap">${esc(s.comments)}</div>` : '')
+    + (links.length || web(s.spec_url) ? `<div><b>Files</b></div>${web(s.spec_url) ? `<div><a href="${esc(s.spec_url)}" target="_blank" rel="noopener">Spec section ${esc(s.spec)}</a></div>` : ''}${links.map(u => `<div><a href="${esc(u)}" target="_blank" rel="noopener">${esc(fname(u))}</a></div>`).join('')}<div class="muted small">These are on the shared drive. They ask for a Waters Microsoft sign-in.</div>` : '')
+    + (files.length ? `<div class="muted small">The office also has: ${files.map(esc).join(', ')}. Ask the office for a copy.</div>` : '')
+    + (s.para ? `<button type="button" class="sec small-btn" data-says>What the spec says (¶ ${esc(s.para)})</button><div class="err" hidden></div>` : '');
+  if (!box.innerHTML) box.innerHTML = '<div class="muted">Nothing more on this one yet.</div>';
+  const b = box.querySelector('[data-says]'); if (!b) return; const er = box.querySelector('.err');
+  b.onclick = () => { er.hidden = false; busy(b, er, async () => { const r = await rpc('web_subs_para', { ...creds, p_id: s.id }); const t = document.createElement('div'); t.className = r.body ? 'says' : 'muted'; t.textContent = r.body || 'The wording for this one has not been brought in.'; b.replaceWith(t); }); };
+}
+$('q').oninput = draw; $('st').onchange = draw;
+</script>
+</body>
+</html>
