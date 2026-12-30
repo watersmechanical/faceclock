@@ -3532,7 +3532,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '2.91';
+const APP_VERSION = '2.92';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5492,17 +5492,74 @@ async function pendingLeaveCount() {
   const r = await db().from('leave_requests').select('id', { count: 'exact', head: true }).eq('status', 'pending');
   return r.error ? 0 : r.count || 0;
 }
+const officeKinds = () => Object.entries(LEAVE_KIND).filter(([k]) => (k !== 'holiday' || S.dbv >= 32) && (k !== 'smwdp' || S.dbv >= 36));
+// Office: add the same approved time off (SMWDP, a holiday and so on) for a group of people.
+function groupLeave(done) {
+  const today = ymd(new Date()), kinds = officeKinds(), kind0 = kinds.some(([k]) => k === 'smwdp') ? 'smwdp' : 'sick';
+  const people = S.data.employees.filter(e => e.active && !e.pending).sort((a, b) => a.name.localeCompare(b.name));
+  const trades = [...new Set(people.map(e => e.trade).filter(Boolean))].sort();
+  const m = openModal(`${modalHead('Add time off for a group')}
+    <p class="muted small" style="margin-top:0">Adds the same time off, already approved, for everyone you check.</p>
+    <label for="gl-k">Type</label><select id="gl-k">${kinds.map(([k, l]) => `<option value="${k}" ${k === kind0 ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    <div class="row"><div class="grow"><label for="gl-s">First day</label><input type="date" id="gl-s" value="${today}"></div><div class="grow"><label for="gl-e">Last day</label><input type="date" id="gl-e" value="${today}"></div>
+      <div><label for="gl-h">Hours per day</label><input type="number" id="gl-h" min="1" max="24" step="0.5" value="8" style="width:100px"></div></div>
+    <label for="gl-n">Reason (optional)</label><input id="gl-n" maxlength="300">
+    ${S.dbv >= 35 ? `<label for="gl-j">Job</label><select id="gl-j">${leaveJobOptions(null)}</select><div class="small muted" style="margin-top:4px">Automatic charges each person's time to the job they work on.</div>` : ''}
+    <label>Who</label>
+    <div class="row" style="gap:6px;margin-bottom:6px"><input id="gl-q" placeholder="Search name" aria-label="Search name" style="flex:1;min-width:120px">
+      ${trades.length ? `<select id="gl-t" aria-label="Trade"><option value="">Any trade</option>${trades.map(t => `<option>${esc(t)}</option>`).join('')}</select>` : ''}
+      <button type="button" class="ghost sm" id="gl-all">Check shown</button><button type="button" class="ghost sm" id="gl-none">Clear</button></div>
+    <div id="gl-list" style="max-height:34vh;overflow:auto">${people.map(e => `<label class="gl-row" data-n="${esc(e.name.toLowerCase())}" data-t="${esc(e.trade || '')}" style="display:flex;gap:10px;align-items:center;margin:6px 0;font-weight:normal"><input type="checkbox" data-gl="${e.id}" style="width:22px;height:22px"><span>${esc(e.name)}${e.trade ? ` <span class="muted small">${esc(e.trade)}</span>` : ''} <span class="small" style="color:var(--warn)" data-has="${e.id}"></span></span></label>`).join('')}</div>
+    <div class="muted small" id="gl-count" style="margin-top:4px"></div><div class="err" id="gl-err"></div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="gl-go" disabled>Add</button></div>`, { sticky: true });
+  const $m = q => $(q, m.el), err = t => { $m('#gl-err').textContent = t || ''; }, boxes = () => $$('[data-gl]', m.el); let run = 0;
+  const count = () => { const n = boxes().filter(b => b.checked).length; $m('#gl-count').textContent = `${n} checked`; $m('#gl-go').textContent = n ? `Add for ${n} ${n === 1 ? 'person' : 'people'}` : 'Add'; $m('#gl-go').disabled = !n; };
+  const filter = () => { const q = $m('#gl-q').value.trim().toLowerCase(), t = $m('#gl-t') ? $m('#gl-t').value : ''; $$('.gl-row', m.el).forEach(r => { r.style.display = (!q || r.dataset.n.includes(q)) && (!t || r.dataset.t === t) ? 'flex' : 'none'; }); };
+  // Marks who already has time off on those days. The same type can't be added twice.
+  const check = async () => {
+    const s = $m('#gl-s').value, e = $m('#gl-e').value, k = $m('#gl-k').value, me = ++run; if (!s || !e || e < s) return [];
+    const have = await fetchAll(() => db().from('leave_requests').select('id,employee_id,kind,start_date,end_date,status').neq('status', 'denied').lte('start_date', e).gte('end_date', s).order('id'));
+    if (me !== run) return null;
+    const dropped = [];
+    boxes().forEach(b => { const mine = have.filter(x => String(x.employee_id) === b.dataset.gl), same = mine.some(x => x.kind === k); if (same && b.checked) { b.checked = false; dropped.push(empById(b.dataset.gl).name); } b.disabled = same;
+      $(`[data-has="${b.dataset.gl}"]`, m.el).textContent = mine.length ? 'already has ' + mine.map(x => `${LEAVE_KIND[x.kind]} ${leaveDates(x)}`).join(', ') : ''; });
+    count(); return dropped;
+  };
+  const recheck = () => { err(); check().catch(e => err(errMsg(e))); };
+  $m('#gl-list').onchange = count; $m('#gl-q').oninput = filter; if ($m('#gl-t')) $m('#gl-t').onchange = filter;
+  $m('#gl-k').onchange = recheck; $m('#gl-e').onchange = recheck; $m('#gl-s').onchange = () => { if ($m('#gl-e').value < $m('#gl-s').value) $m('#gl-e').value = $m('#gl-s').value; recheck(); };
+  $m('#gl-all').onclick = () => { $$('.gl-row', m.el).forEach(r => { const b = r.querySelector('input'); if (r.style.display !== 'none' && !b.disabled) b.checked = true; }); count(); };
+  $m('#gl-none').onclick = () => { boxes().forEach(b => b.checked = false); count(); };
+  $m('#gl-go').onclick = async () => {
+    err(); const s = $m('#gl-s').value, e = $m('#gl-e').value, h = Number($m('#gl-h').value), kind = $m('#gl-k').value;
+    if (!s || !e) return err('Pick the dates.');
+    if (e < s) return err('The last day is before the first day.');
+    if ((parseYmd(e) - parseYmd(s)) / 864e5 > 31) return err('Time off can cover up to 31 days at a time.');
+    if (!(h >= 1 && h <= 24)) return err('Hours per day must be between 1 and 24.');
+    $m('#gl-go').disabled = true; let ids;
+    try {
+      const dropped = await check(); if (!dropped) return count();
+      if (dropped.length) return err(`${dropped.join(', ')} already ${dropped.length > 1 ? 'have' : 'has'} ${LEAVE_KIND[kind]} on those days and got unchecked. Nothing was saved yet. Check the list and tap Add again.`);
+      $m('#gl-go').disabled = true; ids = boxes().filter(b => b.checked).map(b => b.dataset.gl);
+      const row = { kind, start_date: s, end_date: e, hours_per_day: h, note: $m('#gl-n').value.trim() || null, status: 'approved', decided_at: new Date().toISOString(), decision_note: 'Added by office', ...(S.dbv >= 35 ? { job_id: $m('#gl-j').value || null } : {}) };
+      const r = await db().from('leave_requests').insert(ids.map(id => ({ employee_id: id, ...row }))); if (r.error) throw r.error;
+    } catch (x) { count(); return err(errMsg(x)); }
+    toast(`Added ${LEAVE_KIND[kind]} for ${ids.length} ${ids.length === 1 ? 'person' : 'people'}`, 'ok', 5000); m.close(); done();
+  };
+  count(); recheck();
+}
 async function tabLeave() {
   A.empView = 'leave';
-  $('#page').innerHTML = `${peopleNav()}<div class="card"><div class="row"><h2 class="grow" style="margin:0">Time-off requests</h2><button type="button" class="sec" id="lv-add">+ Add for an employee</button></div><div id="lv-list" class="muted" style="margin-top:10px">Loading…</div></div>`;
+  $('#page').innerHTML = `${peopleNav()}<div class="card"><div class="row"><h2 class="grow" style="margin:0">Time-off requests</h2><button type="button" class="sec" id="lv-add">+ Add for an employee</button> <button type="button" class="teal" id="lv-grp">+ Add for a group</button></div><div id="lv-list" class="muted" style="margin-top:10px">Loading…</div></div>`;
   wirePeopleNav();
+  $('#lv-grp').onclick = () => groupLeave(tabLeave);
   $('#lv-add').onclick = () => {
     const m = openModal(`${modalHead('Add time off')}<label>Employee</label><select id="lv-emp">${S.data.employees.filter(e => e.active).map(e => `<option value="${e.id}">${esc(e.name)}</option>`).join('')}</select><div id="lv-f"></div>`, { sticky: true });
     const draw = () => {
       const emp = empById($('#lv-emp', m.el).value);
       $('#lv-f', m.el).innerHTML = leaveFormHTML(emp).replace(/^[\s\S]*?<\/div>/, '').replace('Send request', 'Add as approved');
       $$('[data-close]', m.el).forEach(b => b.onclick = () => m.close());
-      $('#lv-k', m.el).innerHTML = Object.entries(LEAVE_KIND).filter(([k]) => (k !== 'holiday' || S.dbv >= 32) && (k !== 'smwdp' || S.dbv >= 36)).map(([k, l]) => `<option value="${k}">${l}</option>`).join('');   // the office can add every kind; employees only see Sick
+      $('#lv-k', m.el).innerHTML = officeKinds().map(([k, l]) => `<option value="${k}">${l}</option>`).join('');   // the office can add every kind; employees only see Sick
       if (S.dbv >= 35) {
         $('#lv-n', m.el).insertAdjacentHTML('afterend', `<label for="lv-job">Job</label><select id="lv-job">${leaveJobOptions(null)}</select><div class="small muted" style="margin-top:4px">The job this time is charged to in the Foundation file.</div>`);
         lastJobs([emp.id]).then(l => { const c = $('#lv-job', m.el), j = l[emp.id]; if (!c || c.value || $('#lv-emp', m.el).value !== emp.id) return; c.innerHTML = leaveJobOptions(j && S.data.jobs.some(x => x.id === j && x.active) ? j : null, j); });
@@ -6921,12 +6978,12 @@ async function tabNow() {
       <h2 class="grow" style="margin:0">Clock people in and out</h2>
       <div><label>Show</label><select id="n-site"><option value="">Everyone</option><option value="__on" ${A.nowSite === '__on' ? 'selected' : ''}>Only people on the clock</option>${sites.map(x => `<option value="${x.id}" ${A.nowSite === x.id ? 'selected' : ''}>On the clock at ${esc(x.name)}</option>`).join('')}</select></div>
       <div><label>Search</label><input id="n-q" placeholder="Name" value="${esc(A.nowQ || '')}"></div>
-      <div style="align-self:flex-end"><button type="button" class="sec" id="n-who">Who clocks in, trades…</button> <button type="button" class="teal" id="n-group">Group past day…</button> <button type="button" class="warn" id="n-gout">Group clock out…</button></div>
+      <div style="align-self:flex-end"><button type="button" class="sec" id="n-who">Who clocks in, trades…</button> <button type="button" class="teal" id="n-group">Group past day…</button> <button type="button" id="n-gin">Group clock in…</button> <button type="button" class="warn" id="n-gout">Group clock out…</button></div>
     </div>
     <p class="muted small" style="margin:6px 0 0">Punches made here are marked as office punches on the timesheet, with the reason you give.</p></div>
     <div class="card" style="margin-top:14px"><div id="n-out" class="tablewrap muted">Loading…</div></div>`;
   $('#n-site').onchange = () => { A.nowSite = $('#n-site').value; tabNow(); };
-  $('#n-group').onclick = () => pastShiftGroup(tabNow); $('#n-gout').onclick = () => groupClockOut(tabNow); $('#n-who').onclick = () => whoClocksIn(tabNow);
+  $('#n-group').onclick = () => pastShiftGroup(tabNow); $('#n-gin').onclick = () => groupClockIn(tabNow); $('#n-gout').onclick = () => groupClockOut(tabNow); $('#n-who').onclick = () => whoClocksIn(tabNow);
   const r = await db().from('punches').select('id,employee_id,site_id,kind,ts,job_id').gte('ts', new Date(Date.now() - 40 * 3600e3).toISOString()).order('ts');
   if (r.error) { $('#n-out').textContent = errMsg(r.error); return; }
   const by = new Map(); for (const x of r.data) { if (!by.has(x.employee_id)) by.set(x.employee_id, []); by.get(x.employee_id).push(x); }
@@ -6995,6 +7052,66 @@ async function dayPunches(emp, day, done) {
     if (error) return toast(errMsg(error), 'bad');
     toast('Deleted', 'ok'); m.close(); after();
   });
+}
+// Office: clock in a group of people today, all at the same site and job.
+async function lastPunches() {
+  const ps = await fetchAll(() => db().from('punches').select('id,employee_id,site_id,job_id,kind,ts').gte('ts', new Date(Date.now() - 40 * 3600e3).toISOString()).order('ts').order('id'));
+  return new Map(ps.map(p => [p.employee_id, p]));
+}
+function groupClockIn(done) {
+  const sites = S.data.sites.filter(x => x.active), today = ymd(new Date()), nowT = localInputValue(new Date()).slice(11, 16);
+  const people = S.data.employees.filter(e => e.active && !e.pending && e.clocks_in !== false).sort((a, b) => a.name.localeCompare(b.name));
+  const trades = [...new Set(people.map(e => e.trade).filter(Boolean))].sort();
+  const site0 = A.nowSite && A.nowSite !== '__on' ? A.nowSite : sites.length === 1 ? sites[0].id : '';
+  const jobOpts = sid => `<option value="">— No job —</option>${S.data.jobs.filter(j => j.active && (!j.site_id || !sid || j.site_id === sid)).map(j => `<option value="${j.id}">${esc(j.code)}${j.name ? ' · ' + esc(j.name) : ''}</option>`).join('')}`;
+  const m = openModal(`${modalHead('Group clock in')}
+    <p class="muted small" style="margin-top:0">Clocks in everyone you check, for today. For an earlier day, use Group past day instead.</p>
+    <div class="row" style="align-items:flex-end"><div><label for="gi-t">Clock in time</label><input type="time" id="gi-t" value="${nowT}"></div>
+      <div class="grow"><label for="gi-s">Site</label><select id="gi-s"><option value="">— Choose site —</option>${sites.map(x => `<option value="${x.id}" ${x.id === site0 ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></div></div>
+    <label for="gi-j">Job</label><select id="gi-j">${jobOpts(site0)}</select>${ccField('gi-cc', '', '')}
+    <label for="gi-n">Reason (kept with the punches)</label><input id="gi-n" value="Clocked in by the office" maxlength="200">
+    <label>Who</label>
+    <div class="row" style="gap:6px;margin-bottom:6px"><input id="gi-q" placeholder="Search name" aria-label="Search name" style="flex:1;min-width:120px">
+      ${trades.length ? `<select id="gi-tr" aria-label="Trade"><option value="">Any trade</option>${trades.map(t => `<option>${esc(t)}</option>`).join('')}</select>` : ''}
+      <button type="button" class="ghost sm" id="gi-all">Check shown</button><button type="button" class="ghost sm" id="gi-none">Clear</button></div>
+    <div id="gi-list" class="muted" style="max-height:36vh;overflow:auto">Loading…</div>
+    <div class="muted small" id="gi-count" style="margin-top:4px"></div><div class="muted small" id="gi-on" style="margin-top:4px"></div><div class="err" id="gi-err"></div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="gi-go" disabled>Clock in</button></div>`, { sticky: true });
+  const $m = q => $(q, m.el), err = t => { $m('#gi-err').textContent = t || ''; }; let last = new Map();
+  const boxes = () => $$('[data-gi]', m.el), idOf = p => p ? String(p.id) : '';
+  const isOn = p => !!p && p.kind !== 'out' && Date.now() - new Date(p.ts) <= settings().missedOutHours * 3600e3;
+  const count = () => { const n = boxes().filter(b => b.checked).length; $m('#gi-count').textContent = `${n} checked`; $m('#gi-go').textContent = n ? `Clock in ${n} ${n === 1 ? 'person' : 'people'}` : 'Clock in'; $m('#gi-go').disabled = !n; };
+  const filter = () => { const q = $m('#gi-q').value.trim().toLowerCase(), t = $m('#gi-tr') ? $m('#gi-tr').value : ''; $$('.gi-row', m.el).forEach(r => { r.style.display = (!q || r.dataset.n.includes(q)) && (!t || r.dataset.t === t) ? 'flex' : 'none'; }); };
+  const load = async () => {
+    const keep = new Set(boxes().filter(b => b.checked).map(b => b.dataset.gi));
+    last = await lastPunches(); const off = people.filter(e => !isOn(last.get(e.id))), on = people.filter(e => isOn(last.get(e.id)));
+    $m('#gi-list').classList.toggle('muted', !off.length);
+    $m('#gi-list').innerHTML = off.length ? off.map(e => { const p = last.get(e.id), was = p && p.kind === 'out' && ymd(p.ts) === today ? `clocked out at ${fmtTime(p.ts)} today` : p && p.kind !== 'out' ? `never clocked out ${fmtDate(p.ts)}` : '';
+      return `<label class="gi-row" data-n="${esc(e.name.toLowerCase())}" data-t="${esc(e.trade || '')}" style="display:flex;gap:10px;align-items:center;margin:6px 0;font-weight:normal"><input type="checkbox" data-gi="${e.id}" ${keep.has(String(e.id)) ? 'checked' : ''} style="width:22px;height:22px"><span>${esc(e.name)}${e.trade ? ` <span class="muted small">${esc(e.trade)}</span>` : ''}${was ? ` <span class="small" style="color:var(--warn)">${was}</span>` : ''}</span></label>`; }).join('') : '<p>Everyone is already on the clock.</p>';
+    $m('#gi-on').textContent = on.length ? `Already on the clock: ${on.map(e => e.name).join(', ')}` : '';
+    boxes().forEach(b => b.onchange = count); filter(); count();
+  };
+  $m('#gi-q').oninput = filter; if ($m('#gi-tr')) $m('#gi-tr').onchange = filter;
+  $m('#gi-all').onclick = () => { $$('.gi-row', m.el).forEach(r => { if (r.style.display !== 'none') r.querySelector('input').checked = true; }); count(); };
+  $m('#gi-none').onclick = () => { boxes().forEach(b => b.checked = false); count(); };
+  $m('#gi-s').onchange = () => { $m('#gi-j').innerHTML = jobOpts($m('#gi-s').value); ccSync(m.el, '', 'gi-cc'); }; ccWire(m.el, '#gi-j', 'gi-cc');
+  $m('#gi-go').onclick = async () => {
+    err(); const t = $m('#gi-t').value; if (!t) return err('Pick the time.');
+    const at = new Date(`${today}T${t}`); if (at > new Date()) return err("The clock-in can't be in the future.");
+    const site_id = $m('#gi-s').value || null; if (!site_id && sites.length) return err('Choose the site.');
+    const job_id = $m('#gi-j').value || null, note = $m('#gi-n').value.trim(); if (!note) return err('Please give a reason.');
+    const pick = boxes().filter(b => b.checked).map(b => empById(b.dataset.gi));
+    const late = pick.filter(e => last.get(e.id) && at <= new Date(last.get(e.id).ts)); if (late.length) return err(`${late.map(e => `${e.name} (${fmtTime(last.get(e.id).ts)})`).join(', ')} already punched after that time. Pick a later time, or uncheck them and use Edit times.`);
+    $m('#gi-go').disabled = true;
+    try {
+      const now = await lastPunches(), changed = pick.filter(e => idOf(now.get(e.id)) !== idOf(last.get(e.id)));   // someone may have clocked in while this was open
+      if (changed.length) { await load(); return err(`${changed.map(e => e.name).join(', ')} punched while this was open, so nothing was saved. Check the list and try again.`); }
+      const cc = ccVal(m.el, 'gi-cc');
+      const r = await db().from('punches').insert(pick.map(e => ({ employee_id: e.id, kind: 'in', ts: at.toISOString(), site_id, job_id, note, method: 'admin', client_id: uuid(), ...(cc ? { cost_code: cc } : {}) }))); if (r.error) throw r.error;
+    } catch (e) { $m('#gi-go').disabled = false; return err(errMsg(e)); }
+    toast(`Clocked in ${pick.length} ${pick.length === 1 ? 'person' : 'people'} at ${fmtTime(at)}`, 'ok', 5000); m.close(); done();
+  };
+  load().catch(e => { $m('#gi-list').innerHTML = ''; err(errMsg(e)); });
 }
 // Office: clock out a group of people who clocked in on a day and never clocked out.
 async function openShiftsOn(day) {
