@@ -1627,7 +1627,7 @@ begin
   if v_total = 0 and not p_force then return 'nothing new'; end if;
   for r in
     select i.at, i.device, i.message, e.name as emp, s.name as site, i.detail ->> 'closest' as closest, i.detail ->> 'typed' as typed, i.detail ->> 'guess' as guess, i.detail ->> 'maybe' as maybe,
-      case i.detail ->> 'page' when 'timeoff' then 'Sick leave' when 'ticket' then 'Delivery ticket' when 'writeup' then 'Write-up' when 'sign' then 'Signing a write-up' when 'submittals' then 'Submittals (foremen)' when 'mytime' then 'Approve my hours' when 'newhire' then 'New hire sign-up' when 'forms' then 'Onboarding and update my info' end as page
+      case i.detail ->> 'page' when 'timeoff' then 'Sick leave' when 'ticket' then 'Delivery ticket' when 'writeup' then 'Write-up' when 'sign' then 'Signing a write-up' when 'submittals' then 'Submittals (foremen)' when 'paystubs' then 'Pay stubs' when 'mytime' then 'Approve my hours' when 'newhire' then 'New hire sign-up' when 'forms' then 'Onboarding and update my info' end as page
     from public.clock_issues i
     left join public.employees e on e.id = i.employee_id
     left join public.sites s on s.id = i.site_id
@@ -2701,7 +2701,7 @@ declare v_msg text := left(trim(regexp_replace(coalesce(p_message, ''), '[[:spac
         v_name text := nullif(left(trim(regexp_replace(coalesce(p_name, ''), '[[:space:][:cntrl:]]+', ' ', 'g')), 80), '');
         v_emp uuid; v_try uuid; v_full text; n int; d jsonb;
 begin
-  if p_page is null or p_page not in ('timeoff', 'ticket', 'mytime', 'newhire', 'forms', 'writeup', 'sign', 'submittals') then return; end if;
+  if p_page is null or p_page not in ('timeoff', 'ticket', 'mytime', 'newhire', 'forms', 'writeup', 'sign', 'submittals', 'paystubs') then return; end if;
   if p_code is null or p_code not in ('web_refused', 'web_server', 'web_offline', 'web_left', 'web_crash', 'web_form', 'web_pin') then return; end if;
   if v_msg = '' then return; end if;
   if (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 minute') >= 40
@@ -2742,7 +2742,7 @@ begin
   if (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 minute') >= 40
      or (select count(*) from public.clock_issues where device = 'web' and at > now() - interval '1 day') >= 600 then return; end if;
   v_page := case when v_fn in ('web_request_leave', 'web_my_requests', 'web_add_doc') then 'timeoff' when v_fn in ('web_ticket_open', 'web_add_ticket') then 'ticket' when v_fn in ('web_writeup_open', 'web_add_writeup') then 'writeup' when v_fn in ('web_writeup_mine', 'web_writeup_sign', 'web_writeup_refuse') then 'sign'
-                 when v_fn in ('web_subs_open', 'web_subs_job', 'web_subs_para', 'web_subs_file') then 'submittals' when v_fn in ('web_my_week', 'web_approve_week') then 'mytime' when v_fn = 'web_save_face' then 'newhire'
+                 when v_fn in ('web_subs_open', 'web_subs_job', 'web_subs_para', 'web_subs_file') then 'submittals' when v_fn in ('web_stubs_open', 'web_stubs_file') then 'paystubs' when v_fn in ('web_my_week', 'web_approve_week') then 'mytime' when v_fn = 'web_save_face' then 'newhire'
                  when v_fn in ('web_forms_login', 'web_submit_form') then 'forms' end;
   if p_locked then
     v_msg := 'Too many wrong tries. They have to wait an hour.';
@@ -3540,8 +3540,70 @@ grant execute on function public.web_subs_job(text, text, uuid), public.web_subs
 -- ===== Version 2.99: each person's job location. The iPad there compares faces with its own crew first. Empty = moves around. =====
 alter table public.employees add column if not exists home_site uuid references public.sites(id) on delete set null;
 
+-- ===== Version 3.0: pay stubs. The office loads each payday's stubs behind the authenticator code; each person sees only their own with their PIN (paystubs.html). =====
+create table if not exists public.pay_stubs (
+  id          uuid primary key default gen_random_uuid(),
+  employee_id uuid not null references public.employees(id) on delete cascade,
+  pay_date    date not null,
+  batch       uuid not null,               -- one payroll loaded at one time
+  path        text not null unique,
+  size        bigint,
+  pages       int not null default 1,
+  released_at timestamptz,                 -- empty = the employee can't see it
+  opened_at   timestamptz,                 -- first time the employee opened it
+  uploaded_by text,
+  uploaded_at timestamptz not null default now()
+);
+create index if not exists pay_stubs_emp on public.pay_stubs (employee_id, pay_date desc);
+create index if not exists pay_stubs_batch on public.pay_stubs (batch);
+alter table public.pay_stubs enable row level security;
+revoke all on public.pay_stubs from anon, authenticated;
+grant select, insert, update, delete on public.pay_stubs to authenticated;
+drop policy if exists fc_admin_all on public.pay_stubs;
+create policy fc_admin_all on public.pay_stubs for all to authenticated
+  using (public.fc_is_admin() and coalesce(auth.jwt() ->> 'aal', '') = 'aal2')
+  with check (public.fc_is_admin() and coalesce(auth.jwt() ->> 'aal', '') = 'aal2');
+drop trigger if exists pay_stub_stamp on public.pay_stubs;
+create trigger pay_stub_stamp before insert on public.pay_stubs for each row execute function public.rfi_file_stamp();
+do $$ begin
+  insert into storage.buckets (id, name, public, file_size_limit) values ('pay-stubs', 'pay-stubs', false, 10485760) on conflict (id) do nothing;
+  drop policy if exists pay_stubs_admin on storage.objects;
+  create policy pay_stubs_admin on storage.objects for all to authenticated
+    using (bucket_id = 'pay-stubs' and public.fc_is_admin() and coalesce(auth.jwt() ->> 'aal', '') = 'aal2')
+    with check (bucket_id = 'pay-stubs' and public.fc_is_admin() and coalesce(auth.jwt() ->> 'aal', '') = 'aal2');
+  drop policy if exists pay_stubs_pass on storage.objects;
+  create policy pay_stubs_pass on storage.objects for select to anon using (bucket_id = 'pay-stubs' and public.fc_file_pass(name));
+exception when others then raise notice 'Could not set up pay stub storage: %', sqlerrm;
+end $$;
+-- The signed-in person's own stubs.
+create or replace function public.web_stubs_open(p_emp_code text, p_pin text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare c record;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  return jsonb_build_object('name', (select name from public.employees where id = c.emp),
+    'list', coalesce((select jsonb_agg(jsonb_build_object('id', s.id, 'pay_date', s.pay_date, 'new', s.opened_at is null) order by s.pay_date desc, s.uploaded_at desc)
+      from public.pay_stubs s where s.employee_id = c.emp and s.released_at is not null), '[]'::jsonb));
+end $$;
+-- Opens one of them: that one file can be fetched for two minutes.
+create or replace function public.web_stubs_file(p_emp_code text, p_pin text, p_id uuid) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare c record; v_path text;
+begin
+  select * into c from public.web_check_employee(p_emp_code, p_pin);
+  if c.err is not null then return jsonb_build_object('error', c.err); end if;
+  update public.pay_stubs s set opened_at = coalesce(s.opened_at, now()) where s.id = p_id and s.employee_id = c.emp and s.released_at is not null returning s.path into v_path;
+  if v_path is null then return jsonb_build_object('error', 'That pay stub is not here anymore. Call the office.'); end if;
+  delete from public.file_passes where until < now();
+  insert into public.file_passes (path, until) values (v_path, now() + interval '2 minutes') on conflict (path) do update set until = excluded.until;
+  return jsonb_build_object('path', v_path);
+end $$;
+revoke all on function public.web_stubs_open(text, text), public.web_stubs_file(text, text, uuid) from public;
+grant execute on function public.web_stubs_open(text, text), public.web_stubs_file(text, text, uuid) to anon, authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 53 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 54 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

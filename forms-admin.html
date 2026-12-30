@@ -33,6 +33,7 @@
   .pill.entered { background:#dcfce7; color:var(--ok); }
   .tabs button { width:auto; margin:0 6px 12px 0; padding:6px 14px; background:#e2e8f0; color:var(--ink); }
   .tabs button.on { background:var(--brand); color:#fff; }
+  .tabs.big { margin-bottom:4px; } .tabs.big button { padding:10px 18px; } .pill.ok { background:#dcfce7; color:var(--ok); } .pill.bad { background:#fee2e2; color:var(--bad); } .note { background:#fffbeb; border:1px solid #fcd34d; border-radius:10px; padding:10px 14px; margin:12px 0; font-size:15px; } .note.bad { background:#fef2f2; border-color:#fca5a5; } .scroll { overflow-x:auto; } #ps-review select { padding:6px 8px; min-width:190px; }
   .qr { text-align:center; } .qr img { width:200px; height:200px; }
   code { background:var(--soft); padding:2px 6px; border-radius:6px; word-break:break-all; }
   [hidden] { display:none !important; }
@@ -78,7 +79,18 @@
   </div>
 
   <div id="app" hidden>
-    <div class="card">
+    <div class="tabs big"><button data-view="forms" class="on">Employee forms</button><button data-view="stubs">Pay stubs</button></div>
+    <div id="v-stubs" hidden>
+      <div class="card">
+        <h1>Pay stubs</h1>
+        <p class="small muted" style="margin:0">Save one payroll's stubs from Foundation as a PDF, then load it here. Each person sees only their own at <b id="ps-link"></b> <button class="sm sec" id="ps-copy" style="margin:0 0 0 4px">Copy link</button></p>
+        <div id="ps-start"><button class="sm" id="ps-pick" style="margin-top:14px;padding:10px 18px">Load a payroll…</button><input type="file" id="ps-file" accept="application/pdf,.pdf" hidden></div>
+        <div class="err" id="ps-err"></div>
+        <div id="ps-review"></div>
+      </div>
+      <div class="card"><h2>Posted payrolls</h2><div id="ps-list"></div><div class="err" id="ps-lerr"></div></div>
+    </div>
+    <div id="v-forms"><div class="card">
       <h1>Employee forms</h1>
       <p class="small muted" style="margin:0 0 12px">Open a form to print it or save it to the employee's file, enter it in payroll, then mark it entered. Delete forms once they're filed, so SSNs and bank numbers don't stay online longer than needed.</p>
       <div class="tabs"><button data-tab="new" class="on">New</button><button data-tab="entered">Entered</button></div>
@@ -93,7 +105,7 @@ PO Box 23, Glennville, GA 30427</textarea>
       <label>Federal EIN</label><input id="er_ein" placeholder="XX-XXXXXXX">
       <label>Georgia withholding number (WH#)</label><input id="er_wh">
       <button id="er_save" class="sm" style="margin-top:12px">Save</button>
-    </details>
+    </details></div>
   </div>
   <div class="card" id="setup" hidden>
     <h2>One more setup step</h2>
@@ -419,5 +431,6 @@ async function buildPdf(r) {
 
 route().catch(e => { show('login'); $('lerr').textContent = e.message; });
 </script>
+<script src="paystubs-admin.js?v=1"></script>
 </body>
 </html>
