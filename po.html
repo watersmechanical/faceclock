@@ -115,7 +115,7 @@ function must(r) { if (r.error) throw r.error; return r.data; }
 const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [], gc: [], gcl: [], gcf: [], rfi: [], rfif: [], sub: [], subf: [], specf: [], inv: [], invBy: new Map(), dbv: 0 };
 const A = { tab: 'pos', f: { q: '', status: '', job: '' } };
 const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 9, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
-  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glAccounts: '', cardVendors: 'American Express\nQueensborough', sameVendors: 'Macon Supply = Southern Safety', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', gcRate: 1196.59, gcJobs: {},
+  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glAccounts: '6000 - Advertising Expense\n6036 - Bank Charges: Credit Card Fees\n6072 - Bank Charges: Service Charges\n6108 - Charitable Contributions\n6144 - Dues and Subscriptions\n6180 - Insurance Expense\n6216 - Loan: Fees\n6288 - Loan: Interest\n6324 - Maintenance\n6360 - Miscellaneous\n6396 - Office Supplies\n6450 - Postage & Shipping\n6468 - Professional & Legal Fees\n6480 - Rent - Office\n6612 - Taxes: Property Taxes\n6648 - Taxes: State Income Tax pr yr\n6684 - Travel & Ent & Meals\n6720 - Utilities: Answering Service\n6756 - Utilities: Cable\n6792 - Utilities: Electric and Gas\n6828 - Utilities: Tele and Internet\n6840 - Utilities: Trash Pickup\n6972 - Vehicle Expense: Maintenance', cardVendors: 'American Express\nQueensborough', sameVendors: 'Macon Supply = Southern Safety', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', gcRate: 1196.59, gcJobs: {},
   gcClause: 'For each day beyond {date}, Waters Mechanical reserves its rights for equitable adjustment at the rate of {rate} per calendar day for general conditions.', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
 const S = () => ({ ...DEF, ...(D.set || {}) });
 // The database hands back at most 1,000 rows at a time, so long lists are read in pages
@@ -276,7 +276,7 @@ function viewList() {
       <div class="grow"><label>Search</label><input id="f-q" placeholder="PO, vendor, or any number on an invoice" value="${esc(f.q)}"></div>
       <div><label>Status</label><select id="f-st"><option value="">All</option>${Object.entries(STATUS).map(([k, v]) => `<option value="${k}" ${f.status === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select></div>
       <div><label>Job</label><select id="f-job"><option value="">All jobs</option>${D.jobs.map(j => `<option value="${j.id}" ${f.job === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select></div>
-      <button type="button" id="new-po">+ New PO</button><button type="button" class="sec" id="new-sub">+ New subcontract</button>${impBtn()}
+      <button type="button" id="new-po">+ New PO</button><button type="button" id="new-gl" title="Vehicle repairs, office supplies and anything else that is not for a job">+ Non-job PO</button><button type="button" class="sec" id="new-sub">+ New subcontract</button>${impBtn()}
     </div>${D.pos.length && !D.inv.length ? `<div class="ai w" id="inv-hint" style="margin-top:12px"><b>Invoices:</b> ${esc(invHint())}</div>` : ''}</div><div class="card"><div class="tablewrap" id="list"></div></div>`;
   const draw = () => {
     const q = f.q.trim().toLowerCase(); txAsk(q, draw);
@@ -301,7 +301,7 @@ function viewList() {
   };
   $('#f-q').oninput = () => { A.listN = 0; f.q = $('#f-q').value; draw(); };
   $('#f-st').onchange = () => { f.status = $('#f-st').value; draw(); }; $('#f-job').onchange = () => { f.job = $('#f-job').value; draw(); };
-  $('#new-po').onclick = () => newPo('po'); $('#new-sub').onclick = () => newPo('sub');
+  $('#new-po').onclick = () => newPo('po'); $('#new-gl').onclick = () => newPo('po', true); $('#new-sub').onclick = () => newPo('sub');
   draw();
 }
 
@@ -369,12 +369,14 @@ const blankLine = (prev, v, tax) => ({ item_no: '', description: '', qty: 1, um:
 // Fill empty G/L account, cost code and cost class on every line from the vendor's defaults (never overwrites what was typed)
 function vendorDefaults(lines, v) { if (!v) return; for (const l of lines) for (const k of ['gl_account', 'cost_code', 'cost_class']) if (!String(l[k] || '').trim() && v[k]) l[k] = v[k]; }
 const CAP = { cost_code: new Map(), cost_class: new Map(), gl_account: new Map() };
-const glList = () => S().glAccounts.split('\n').map(x => x.trim()).filter(Boolean).map(x => { const m = x.match(/^(\S+)\s*(?:[-–:]\s*)?(.*)$/); return [glClean(m[1]), m[2] || '']; });
+// The accounts for POs with no job. Until Settings is saved with this list in it, the company's usual ones are added to whatever was there.
+const glLines = () => { const own = S().glAccounts.split('\n').map(x => x.trim()).filter(Boolean); if (S().glSeen) return own; const have = new Set(own.map(x => glClean(x.split(/\s/)[0]))); return own.concat(DEF.glAccounts.split('\n').filter(x => !have.has(x.split(' ')[0]))).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })); };
+const glList = () => glLines().map(x => { const m = x.match(/^(\S+)\s*(?:[-–:]\s*)?(.*)$/); return [glClean(m[1]), m[2] || '']; });
 const capText = (f, val) => { const k = String(val || '').trim().split(/\s/)[0]; return k && CAP[f].get(k) || ''; };
-function newPo(kind) {
+function newPo(kind, noJob) {
   if (!D.vendors.some(v => v.active)) return toast('Add a vendor first (Vendors tab)', 'bad', 4000);
   const s = S();
-  A.edit = { po: { kind, vendor_id: '', job_id: '', po_date: today(), delivery_date: '', description: '', ship_to: officeShip(), instructions: '', terms: s.terms, retainage_pct: kind === 'sub' ? 10 : 0, tax_pct: Number(s.taxPct) || 0, status: 'draft' }, lines: [blankLine(null, null, kind === 'po')], co: null, ship: 'job' };
+  A.edit = { po: { kind, vendor_id: '', job_id: '', po_date: today(), delivery_date: '', description: '', ship_to: officeShip(), instructions: '', terms: s.terms, retainage_pct: kind === 'sub' ? 10 : 0, tax_pct: Number(s.taxPct) || 0, status: 'draft' }, lines: [blankLine(null, null, kind === 'po')], co: null, ship: noJob ? 'office' : 'job', noJob: !!noJob };
   render();
 }
 function openPo(id, coNo) {
@@ -430,6 +432,8 @@ function viewEdit() {
   const rev = !!E.unlock && po.status !== 'draft', locked = po.status !== 'draft' && !rev, canRev = D.dbv >= 58 && (po.status === 'issued' || po.status === 'closed');
   const lists = codeLists(po.job_id);
   const t = isNew ? null : totals(po);
+  // No job: one account for the whole PO, unless the lines were given their own
+  const glUsed = [...new Set(E.lines.map(l => glClean(l.gl_account)).filter(Boolean))], glPick = glUsed.length > 1 ? 'mixed' : glUsed[0] || '', glOpts = glList(); if (glPick && glPick !== 'mixed' && !glOpts.some(x => x[0] === glPick)) glOpts.push([glPick, capText('gl_account', glPick)]);
   $('#view').innerHTML = `<div class="card">
     <div class="row" style="align-items:center"><button type="button" class="sec sm" id="back">← All POs</button><h1 style="margin:0">${po.kind === 'sub' ? 'Subcontract' : 'Purchase order'} ${isNew ? '(new)' : '· PO no. ' + esc(po.po_no)}</h1>${isNew ? '<span class="small muted">The PO number is given when you click Save.</span>' : S().printPrefix ? `<span class="small muted">Prints as ${esc(S().printPrefix + po.po_no)}</span>` : ''}${isNew ? '' : pill(po)}<span class="grow"></span>
       ${locked || rev ? '' : '<button type="button" class="sm" id="ai-read" title="Reads a quote (PDF, scan or photo) and fills in this PO for you to check">Fill in from a quote</button><input type="file" id="ai-file" accept="application/pdf,image/*,.pdf" hidden>'}
@@ -440,6 +444,7 @@ function viewEdit() {
     <div class="grid">
       <div><label>Vendor</label><select id="e-vendor" ${locked || (rev && po.exported_at) ? 'disabled' : ''}><option value="">— Choose vendor —</option>${D.vendors.filter(v => v.active || v.id === po.vendor_id).map(v => `<option value="${v.id}" ${po.vendor_id === v.id ? 'selected' : ''}>${esc(v.name)} (${esc(v.vendor_no)})</option>`).join('')}</select></div>
       <div><label>Job</label><select id="e-job" ${locked || (rev && po.exported_at) ? 'disabled' : ''}><option value="">— No job (uses G/L account) —</option>${D.jobs.filter(j => j.active || j.id === po.job_id).map(j => `<option value="${j.id}" ${po.job_id === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select></div>
+      ${po.job_id ? '' : `<div><label>Charge to (G/L account)</label><select id="e-gl" ${locked ? 'disabled' : ''}><option value="">— Choose account —</option>${glPick === 'mixed' ? '<option value="mixed" selected>Different on each line</option>' : ''}${glOpts.map(([c, n]) => `<option value="${esc(c)}" ${glPick === c ? 'selected' : ''}>${esc(c)}${n ? ' - ' + esc(n) : ''}</option>`).join('')}</select>${E.noJob ? '<div class="small muted">No job needed. This PO goes to the general ledger.</div>' : ''}</div>`}
       <div><label>Date</label><input type="date" id="e-date" value="${esc(po.po_date || '')}" ${locked ? 'disabled' : ''}></div>
       <div><label>Needed by</label><input type="date" id="e-del" value="${esc(po.delivery_date || '')}" ${locked ? 'disabled' : ''}></div>
       <div><label>Terms</label><input id="e-terms" value="${esc(po.terms || '')}" ${locked ? 'disabled' : ''}></div>
@@ -481,6 +486,7 @@ function viewEdit() {
     $('#t-sub').textContent = money(sub); $('#t-tax').textContent = money(tax); $('#t-tot').textContent = money(sub + tax); };
   const drawLines = () => { $('#lines').innerHTML = linesTable(E.lines, locked, false); wireLines(E.lines, tot, drawLines, () => vendor($('#e-vendor').value)); tot(); };
   drawLines(); $('#e-tax').oninput = tot;
+  if ($('#e-gl')) $('#e-gl').onchange = () => { const v = $('#e-gl').value; if (v === 'mixed') return; for (const l of E.lines) { l.gl_account = v; if (v) { l.cost_code = ''; l.cost_class = ''; } } drawLines(); };
   $('#e-job').onchange = () => { read(); syncShip(E); render(); };
   if ($('#ship-job')) {
     $('#ship-job').onclick = () => { read(); E.ship = 'job'; syncShip(E); render(); };
@@ -516,12 +522,12 @@ function viewEdit() {
     const card = isCard(vendor(po.vendor_id));
     if (card && !String(E.from || '').trim()) return err(`Enter who this was purchased from. ${vendor(po.vendor_id).name} is a card, so the PO needs the store or supplier.`);
     if (!po.po_date) return err('Enter the date.');
-    const lines = cleanLines(E.lines);
+    const lines = cleanLines(E.lines); if (!po.job_id) for (const l of lines) if (l.gl_account) { l.cost_code = ''; l.cost_class = ''; }   // no job, so no job cost code
     if (!lines.length) return err('Add at least one item with a description.');
     if (issue && !(change && po.imported)) {   // older POs never had cost codes
       // With a job, Foundation puts the cost on the job. With no job (shop, office, overhead) it needs the G/L account instead.
       const miss = lines.findIndex(l => po.job_id ? !l.cost_code || !l.cost_class : !l.gl_account);
-      if (miss >= 0) return err(po.job_id ? `Line ${miss + 1} needs a cost code and a cost class before issuing.` : `This PO has no job, so line ${miss + 1} needs a G/L account before issuing. Or choose the job.`);
+      if (miss >= 0) return err(po.job_id ? `Line ${miss + 1} needs a cost code and a cost class before issuing.` : `This PO has no job, so choose what to charge it to (G/L account) before issuing. Line ${miss + 1} has none. Or choose the job.`);
       if (lines.some(l => !l.amount)) return err('Every line needs an amount before issuing.');
     }
     const row = { kind: po.kind, vendor_id: po.vendor_id, job_id: po.job_id || null, po_date: po.po_date, delivery_date: po.delivery_date || null, description: (card ? cardDesc(E.from, po.description) : po.description.trim()) || null, ship_to: po.ship_to.trim() || null,
@@ -687,7 +693,7 @@ function txImport(list) {
 const INV_PROMPT = `This file was sent to Waters Mechanical, Inc. (the customer) by a vendor. It holds one or more invoices.
 
 Reply with ONE JSON object and nothing else (no code fences), in exactly this shape:
-{"readable":true,"problem":null,"invoices":[{"pages":[1,1],"kind":"invoice","vendor":null,"invoice_no":null,"date":null,"po_numbers":[],"total":null,"refs":[],"notes":null}]}
+{"readable":true,"problem":null,"invoices":[{"pages":[1,1],"kind":"invoice","vendor":null,"invoice_no":null,"date":null,"po_numbers":[],"total":null,"job":null,"refs":[],"notes":null}]}
 
 Rules:
 - invoices: one entry for each separate invoice in the file, in order. An invoice that runs over several pages is ONE entry. Never add invoices together. Skip blank pages and pages of terms.
@@ -698,6 +704,7 @@ Rules:
 - date: the invoice date, YYYY-MM-DD.
 - po_numbers: every value printed or handwritten as the CUSTOMER'S purchase order number (labels such as PO, P.O. No, Cust PO, Customer Order Number, Your Order). Waters Mechanical PO numbers usually start with WM and have 5 digits. Copy each one exactly as written. Use an empty list if there is none or you are not sure.
 - total: the full amount of this one invoice, with tax and freight, before any early payment discount and without earlier balances. A plain number: no $ sign, no commas. Negative for a credit.
+- job: the job name, job number or ship-to site printed or handwritten on it, copied as written in one short line. Leave out Waters Mechanical's own address. Otherwise null.
 - refs: other numbers someone might look this up by, exactly as printed: order, sales order, shipping ticket, tracking, quote, model and serial numbers. At most 40. Leave out phone, account, bank and card numbers.
 - notes: one short sentence if it is marked paid, past due, or says something the office should check, otherwise null.
 - If something is not printed use null. Never guess. If you cannot read the file, set readable to false and say why in problem.`;
@@ -736,6 +743,40 @@ function invGuess(r) {
   const hit = D.pos.filter(p => p.status !== 'void' && !D.invBy.has(p.id) && (m ? p.vendor_id === m.id : sameVendor(vendor(p.vendor_id).name, r.vendor)) && Math.abs((new Date(p.po_date) - new Date(r.date || Date.now())) / 864e5) < 200).filter(p => { const t = totals(p).revised; return t > 0 && [0, .07, .08, .09].some(x => Math.abs(t * (1 + x) - amt) < .02 + amt * .0005); });
   return hit.length === 1 ? hit[0] : null;
 }
+// The job the invoice names, when only one job fits
+function invJob(t) {
+  const n = ' ' + String(t || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim() + ' '; if (n.length < 4) return null; const act = D.jobs.filter(j => j.active !== false);
+  const norm = v => String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(), by = [act.filter(j => norm(j.name).length > 3 && (n.includes(' ' + norm(j.name) + ' ') || (n.trim().length > 5 && (' ' + norm(j.name) + ' ').includes(n)))), act.filter(j => j.code && n.length < 40 && n.includes(' ' + norm(j.code) + ' '))];
+  for (const l of by) if (l.length === 1) return l[0]; return null;
+}
+// Make the PO an invoice never had: one line for the whole invoice, tax included, already issued.
+function invPo(x, done) {
+  const m0 = matchVendor({ name: x.vendor }), g = invJob(x.jobText), st = { v: m0 ? m0.id : '', j: g ? g.id : '', gl: '', code: '', cls: '' }, l = { codes: S().costCodes, classes: S().costClasses };
+  const pick = t => t.split('\n').map(y => y.trim()).filter(Boolean).map(y => { const m = y.match(/^(\S+)\s*(?:[-–:]\s*)?(.*)$/); return [m[1], m[2] || '']; }), opts = (a, v) => a.map(([k, n]) => `<option value="${esc(k)}" ${String(k) === String(v) ? 'selected' : ''}>${esc(k)}${n ? ' - ' + esc(n) : ''}</option>`).join('');
+  const lost = (x.said || []).length && !findPoByNumbers(x.said) ? x.said.join(', ') : '', M = modal(`<h2>Make a PO for this invoice</h2><p class="small muted" style="margin:0">${esc([x.vendor, x.no && 'invoice ' + x.no, money(x.amt)].filter(Boolean).join(' · '))}</p>
+    ${lost ? `<div class="small" style="margin-top:8px;color:var(--warn);font-weight:600">The invoice says PO ${esc(lost)}, which is not in the program. Check that first.</div>` : ''}<div id="ip-b"></div><div class="err" id="ip-err"></div>
+    <div class="row" style="justify-content:flex-end;margin-top:12px"><button type="button" class="sec" id="ip-x">Cancel</button><button type="button" id="ip-ok">Make the PO</button></div>`), el = M.el;
+  const read = () => { for (const k of ['v', 'j', 'gl', 'code', 'cls']) { const n = $('#ip-' + k, el); if (n) st[k] = n.value.trim(); } if ($('#ip-d', el)) st.d = $('#ip-d', el).value; };
+  const defs = () => { const v = vendor(st.v); if (!st.code) st.code = v.cost_code || ''; if (!st.cls) st.cls = v.cost_class || ''; if (!st.gl) st.gl = glClean(v.gl_account); };
+  const draw = () => { defs(); const job = st.j && st.j !== 'none', open = st.v && st.j ? D.pos.filter(p => p.vendor_id === st.v && (job ? p.job_id === st.j : !p.job_id) && (p.status === 'issued' || p.status === 'draft') && !D.invBy.has(p.id)).sort((a, b) => String(b.po_date).localeCompare(String(a.po_date))).slice(0, 4) : [];
+    $('#ip-b', el).innerHTML = `<label>Vendor</label><select id="ip-v"><option value="">Choose the vendor</option>${D.vendors.filter(v => (v.active !== false || v.id === st.v) && !isCard(v)).map(v => `<option value="${v.id}" ${v.id === st.v ? 'selected' : ''}>${esc(v.name)} (${esc(v.vendor_no)})</option>`).join('')}</select>${st.v ? '' : `<div class="small muted" style="margin-top:4px">${x.vendor ? esc(x.vendor) + ' was not found in Vendors. ' : ''}<button type="button" class="sec sm" id="ip-av">+ Add vendor</button></div>`}
+      <label>Job</label><select id="ip-j"><option value="">Choose the job</option><option value="none" ${st.j === 'none' ? 'selected' : ''}>No job (uses G/L account)</option>${D.jobs.filter(y => y.active !== false || y.id === st.j).map(y => `<option value="${y.id}" ${y.id === st.j ? 'selected' : ''}>${esc(jobLabel(y.id))}</option>`).join('')}</select>${x.jobText ? `<div class="small muted" style="margin-top:4px">The invoice says: ${esc(x.jobText)}</div>` : ''}
+      ${job ? `<div class="grid"><div><label>Cost code</label><input id="ip-code" list="ip-cl" value="${esc(st.code)}"><datalist id="ip-cl">${opts(((D.jobs.find(y => y.id === st.j) || {}).cost_codes || []).length ? D.jobs.find(y => y.id === st.j).cost_codes.map(c => Array.isArray(c) ? c : typeof c === 'object' ? [c.code, c.name || c.description || ''] : [String(c).split(/\s/)[0], String(c)]) : pick(l.codes))}</datalist></div><div><label>Cost class</label><select id="ip-cls"><option value="">Choose</option>${opts(pick(l.classes), st.cls)}</select></div></div>` : st.j ? `<label>Charge to (G/L account)</label><select id="ip-gl"><option value="">Choose account</option>${opts(glList(), st.gl)}</select>` : ''}
+      <label>Description (shows in Foundation)</label><input id="ip-d" maxlength="200" value="${esc(st.d == null ? 'Invoice ' + x.no : st.d)}">
+      ${open.length ? `<div class="small" style="margin-top:10px;font-weight:600">These POs are already open with no invoice yet:</div>${open.map(p => `<div class="small" style="margin-top:4px">PO <b>${esc(p.po_no)}</b> ${money(totals(p).revised)} ${esc(p.description || '')} <button type="button" class="sec sm" data-ipu="${p.id}">Use this one</button></div>`).join('')}` : ''}
+      <p class="small muted" style="margin:10px 0 0">The PO is for the full ${money(x.amt)}, with the tax already in it.</p>`;
+    $('#ip-v', el).onchange = () => { read(); st.code = st.cls = st.gl = ''; draw(); }; $('#ip-j', el).onchange = () => { read(); draw(); }; $$('[data-ipu]', el).forEach(b => b.onclick = () => { M.close(); done(D.pos.find(p => p.id === b.dataset.ipu), false); });
+    if ($('#ip-av', el)) $('#ip-av', el).onclick = () => { read(); vendorForm(null, { name: x.vendor }, id => { st.v = id; draw(); }); }; };
+  draw(); $('#ip-x', el).onclick = () => M.close();
+  $('#ip-ok', el).onclick = async ev => { read(); const err = t => { $('#ip-err', el).textContent = t || ''; }, job = st.j && st.j !== 'none', btn = ev.currentTarget; err();
+    if (!st.v) return err('Choose the vendor.'); if (!st.j) return err('Choose the job, or No job.'); if (job && (!st.code || !st.cls)) return err('Choose the cost code and cost class.'); if (!job && !st.gl) return err('Choose what to charge it to.');
+    btn.disabled = true; const v = vendor(st.v), d = (st.d || '').trim() || 'Invoice ' + x.no; let id = '';
+    try { const no = must(await sb.rpc('po_next_no')), row = { po_no: no, kind: 'po', vendor_id: st.v, job_id: job ? st.j : null, po_date: x.date || today(), description: d, ship_to: null, instructions: null, terms: v.terms || S().terms || null, retainage_pct: 0, tax_pct: 0, status: 'draft' };
+      id = must(await sb.from('pos').insert(row).select('id').single()).id;
+      must(await sb.rpc('po_save_lines', { p_po: id, p_co: 0, p_lines: [{ item_no: '', description: d, qty: 1, um: 'EA', unit_cost: x.amt, amount: x.amt, taxable: false, gl_account: job ? '' : st.gl, cost_code: job ? st.code.split(/\s/)[0] : '', cost_class: job ? st.cls : '' }] }));
+      must(await sb.from('pos').update({ status: 'issued' }).eq('id', id)); await loadAll(); M.close(); toast(`PO ${no} made`, 'ok'); done(D.pos.find(p => p.id === id), true);
+    } catch (e) { if (id) await sb.from('pos').delete().eq('id', id).then(() => { }, () => { }); btn.disabled = false; err(errMsg(e)); } };
+}
 async function invAdd(files, po, el) {
   const no = [], jobs = []; let seq = invAdd.n || 0;
   for (const f of files) {
@@ -759,7 +800,7 @@ async function invRead(r, po) {
     const pg = list.map(x => { const [b, e] = Array.isArray(x.pages) ? x.pages.map(Number) : []; return Number.isInteger(b) && Number.isInteger(e) && b >= 1 && e >= b && e <= n ? [b, e] : null; }), split = isPdf && n > 1 && !locked && pg.every(Boolean) && (list.length > 1);
     const rows = list.map((x, i) => { const s = v => String(v == null ? '' : v).replace(/\s+/g, ' ').trim(), t = i ? { k: r.k + i / 1000, file: r.file, from: r.from } : r, said = (Array.isArray(x.po_numbers) ? x.po_numbers : []).map(s).filter(Boolean), hit = findPoByNumbers(said) || po || null;
       const raw = Number(String(x.total == null ? '' : x.total).replace(/[$,\s]/g, '')), tot = x.total == null || x.total === '' || !isFinite(raw) ? '' : r2(x.kind === 'credit' ? -Math.abs(raw) : raw);
-      return Object.assign(t, { vendor: s(x.vendor).slice(0, 120) || t.vendor || '', no: s(x.invoice_no).slice(0, 100), date: /^\d{4}-\d\d-\d\d$/.test(x.date || '') && !isNaN(new Date(x.date)) ? x.date : '', amount: tot, kind: INV_KIND[x.kind] || x.kind === 'credit' ? x.kind : 'invoice', said, poId: hit ? hit.id : null, poText: hit ? String(hit.po_no) : '', note: s(x.notes).slice(0, 200), refs: (Array.isArray(x.refs) ? x.refs : []).map(s).filter(Boolean).slice(0, 40).join(' ').slice(0, 4000), pages: split ? pg[i] : null, page: !split && pg[i] ? pg[i][0] : null, read: true, how: findPoByNumbers(said) ? 'PO number on the invoice' : '', busy: false }); });
+      return Object.assign(t, { vendor: s(x.vendor).slice(0, 120) || t.vendor || '', no: s(x.invoice_no).slice(0, 100), date: /^\d{4}-\d\d-\d\d$/.test(x.date || '') && !isNaN(new Date(x.date)) ? x.date : '', amount: tot, kind: INV_KIND[x.kind] || x.kind === 'credit' ? x.kind : 'invoice', said, jobText: s(x.job).slice(0, 200), poId: hit ? hit.id : null, poText: hit ? String(hit.po_no) : '', note: s(x.notes).slice(0, 200), refs: (Array.isArray(x.refs) ? x.refs : []).map(s).filter(Boolean).slice(0, 40).join(' ').slice(0, 4000), pages: split ? pg[i] : null, page: !split && pg[i] ? pg[i][0] : null, read: true, how: findPoByNumbers(said) ? 'PO number on the invoice' : '', busy: false }); });
     if (rows.length > 1 && q.includes(r)) q.splice(q.indexOf(r) + 1, 0, ...rows.slice(1));
   } catch (e) { r.note = errMsg(e) + ' Type it in, or take it out and drop it again.'; }
   finally { r.busy = false; for (const x of q) if (x.file === r.file && x.out == null && invCheck(x).stop.length) x.out = true; }
@@ -782,6 +823,7 @@ function invDraw(po, el) {
         ${r.busy ? '' : r.out ? `<div class="small"><b>${esc([r.vendor, r.no && 'invoice ' + r.no, c.amt == null ? '' : money(c.amt)].filter(Boolean).join(' · ') || 'Left out')}</b>. ${c.stop.length ? esc(c.stop.join(' ')) + ' ' : ''}Left out, so it won't be saved.</div>` : `<div class="row" style="gap:10px;align-items:flex-end;margin-top:6px">${F('poText', 'PO', 110, r.poText, 'placeholder="None" autocomplete="off"')}${F('vendor', 'Vendor', 230, r.vendor, 'maxlength="120"')}${F('no', 'Invoice no', 150, r.no, 'maxlength="100"')}${F('date', 'Date', 150, r.date, 'type="date"')}${F('amount', 'Amount', 120, r.amount === '' ? '' : c.amt == null ? r.amount : c.amt.toFixed(2), 'inputmode="decimal"')}</div>
         ${c.po ? `<div class="small muted" style="margin-top:4px">PO ${esc(c.po.po_no)}: ${esc([vendor(c.po.vendor_id).name, c.po.description, jobLabel(c.po.job_id)].filter(Boolean).join(' · '))}</div>` : ''}
         ${g ? `<div class="small" style="margin-top:4px">Same vendor and amount as PO <b>${esc(g.po_no)}</b>${g.description ? ' (' + esc(g.description) + ')' : ''}. <button type="button" class="sec sm" data-use="${g.id}">Use it</button></div>` : ''}
+        ${!po && !c.po && !c.stop.length && c.amt > 0 && invNo(r.no) && (r.kind === 'invoice' || r.ok) ? `<div class="small" style="margin-top:6px">${g ? 'Not that one? ' : 'No PO matches this. '}<button type="button" class="sec sm" data-mk>Make a PO for it</button></div>` : ''}
         ${c.need.map(t => `<div class="err" style="margin:4px 0 0">${esc(t)}</div>`).join('')}${[...c.stop, ...c.warn].map(t => `<div class="small" style="margin-top:4px;color:${c.stop.includes(t) ? 'var(--bad)' : 'var(--warn)'};font-weight:600">${esc(t)}</div>`).join('')}${[...c.info, r.note].filter(Boolean).map(t => `<div class="small muted" style="margin-top:4px">${esc(t)}</div>`).join('')}
         ${c.warn.length || c.stop.length ? `<label style="font-weight:400;display:flex;gap:8px;align-items:center;margin:6px 0 0"><input type="checkbox" data-ok style="width:auto" ${r.ok ? 'checked' : ''}> I checked it. Save it anyway</label>` : ''}${r.err ? `<div class="err">${esc(r.err)}</div>` : ''}`}</div>`; }).join('')}
     <div class="row" style="margin-top:12px;align-items:center;justify-content:flex-end"><span class="small muted grow">${hold.length ? `${hold.length} still need${hold.length === 1 ? 's' : ''} you to look at ${hold.length === 1 ? 'it' : 'them'}.` : ''}</span><button type="button" class="sec" data-clear>Clear the list</button><button type="button" data-save ${go.length && !hold.length && !busy ? '' : 'disabled'}>Save ${go.length} invoice${go.length === 1 ? '' : 's'}${go.length ? ', ' + money(sum) : ''}</button></div>`;
@@ -789,6 +831,7 @@ function invDraw(po, el) {
   on('[data-f]', n => n.onchange = () => { set(at(n), n.dataset.f, n.value); setTimeout(again, 0); });
   on('[data-ok]', n => n.onchange = () => { at(n).ok = n.checked; again(); }); on('[data-out]', n => n.onclick = () => { at(n).out = true; again(); }); on('[data-in]', n => n.onclick = () => { at(n).out = false; again(); });
   on('[data-use]', n => n.onclick = () => { const r = at(n), p = D.pos.find(x => x.id === n.dataset.use); r.poId = p.id; r.poText = String(p.po_no); r.how = 'same vendor and amount'; again(); });
+  on('[data-mk]', n => n.onclick = () => { const r = at(n), c = invCheck(r); invPo({ ...r, amt: c.amt }, (p, made) => { r.poId = p.id; r.poText = String(p.po_no); r.how = made ? 'PO made from this invoice' : 'Picked by the office'; r.ok = false; again(); }); });
   on('[data-see]', n => n.onclick = async () => { const w = window.open('', '_blank'); try { const u = URL.createObjectURL(await invBlob(at(n))); if (w) w.location = u; setTimeout(() => URL.revokeObjectURL(u), 120000); } catch (e) { if (w) w.close(); toast(errMsg(e), 'bad', 6000); } });
   on('[data-clear]', n => n.onclick = async () => { if (go.length && !await confirmBox('Clear the list', 'Nothing in this list has been saved yet. Clear it?', 'Clear', true)) return; A.invq = invQ().filter(r => !q.includes(r)); again(); });
   on('[data-save]', n => n.onclick = () => invSave(go, po, el));
@@ -821,11 +864,12 @@ function viewInvoices() {
       ${invDrop('iq-drop')}<div id="iq"></div></div>
     <div class="card"><div class="row" style="align-items:center"><select id="iv-show" style="width:auto"><option value="need" ${f.show === 'need' ? 'selected' : ''}>Need a PO (${need.length})</option><option value="new" ${f.show === 'new' ? 'selected' : ''}>Added here</option><option value="all" ${f.show === 'all' ? 'selected' : ''}>All invoices (${D.inv.length.toLocaleString()})</option></select><input id="iv-q" class="grow" placeholder="Search invoice, vendor, PO or amount" value="${esc(f.q)}"></div>
       ${rows.length ? `<div class="tablewrap" style="margin-top:10px"><table><tr><th>Invoice</th><th>Date</th><th>Vendor</th><th class="num">Amount</th><th>PO</th><th></th></tr>${rows.slice(0, 200).map(x => { const p = D.pos.find(y => y.id === x.po_id); return `<tr data-iv="${x.id}"><td>${invOpen(x, `<b>${esc(x.invoice_no)}</b>`)}${x.note ? `<div class="small muted">${esc(x.note)}</div>` : ''}</td><td>${mdy(x.inv_date)}</td><td>${esc(invName(x))}</td><td class="num">${x.amount == null ? '' : money(Number(x.amount))}</td>
-        <td>${p ? `<a href="#" data-po="${p.id}"><b>${esc(p.po_no)}</b></a> <span class="small muted">${esc(jobLabel(p.job_id))}</span>` : `<span style="display:flex;gap:6px"><input data-pn placeholder="PO number" style="width:110px" aria-label="PO number for invoice ${esc(x.invoice_no)}"><button type="button" class="sm" data-put>Put on PO</button></span>`}</td><td class="num">${x.file_path || !p ? '<button type="button" class="ghost sm" data-del>Delete</button>' : ''}</td></tr>`; }).join('')}</table></div>${rows.length > 200 ? `<p class="small muted">Showing the first 200 of ${rows.length.toLocaleString()}. Search to find the rest.</p>` : ''}` : `<p class="muted">${t ? 'Nothing matches that.' : f.show === 'need' ? 'No invoices are waiting for a PO.' : 'No invoices added here yet.'}</p>`}<div class="err" id="iv-err2"></div></div>`;
+        <td>${p ? `<a href="#" data-po="${p.id}"><b>${esc(p.po_no)}</b></a> <span class="small muted">${esc(jobLabel(p.job_id))}</span>` : `<span style="display:flex;gap:6px"><input data-pn placeholder="PO number" style="width:110px" aria-label="PO number for invoice ${esc(x.invoice_no)}"><button type="button" class="sm" data-put>Put on PO</button>${Number(x.amount) > 0 ? '<button type="button" class="sec sm" data-mkp>Make a PO</button>' : ''}</span>`}</td><td class="num">${x.file_path || !p ? '<button type="button" class="ghost sm" data-del>Delete</button>' : ''}</td></tr>`; }).join('')}</table></div>${rows.length > 200 ? `<p class="small muted">Showing the first 200 of ${rows.length.toLocaleString()}. Search to find the rest.</p>` : ''}` : `<p class="muted">${t ? 'Nothing matches that.' : f.show === 'need' ? 'No invoices are waiting for a PO.' : 'No invoices added here yet.'}</p>`}<div class="err" id="iv-err2"></div></div>`;
   wireInvDrop('iq-drop', null, '#iq'); const err = e => { $('#iv-err2').textContent = e ? errMsg(e) : ''; };
   $('#iv-show').onchange = ev => { f.show = ev.target.value; f.q = ''; render(); }; $('#iv-q').onchange = ev => { f.q = ev.target.value; render(); };
   $$('[data-iv]').forEach(tr => { const x = D.inv.find(y => y.id === tr.dataset.iv);
     if ($('[data-po]', tr)) $('[data-po]', tr).onclick = ev => { ev.preventDefault(); openPo(x.po_id); };
+    if ($('[data-mkp]', tr)) $('[data-mkp]', tr).onclick = () => invPo({ vendor: invName(x), no: x.invoice_no, date: x.inv_date, amt: Number(x.amount) }, async (p, made) => { try { must(await sb.from('po_invoices').update({ po_id: p.id, how: made ? 'PO made from this invoice' : 'Picked by the office' }).eq('id', x.id)); await refresh(); toast('Put on PO ' + p.po_no, 'ok'); } catch (e) { err(e); } });
     if ($('[data-put]', tr)) { const put = async () => { err(); const v = $('[data-pn]', tr).value.trim(), p = v && findPoByNumbers([v]); if (!p) return err(v ? `There is no PO ${v} in the program.` : 'Type the PO number first.');
       const tot = r2((D.invBy.get(p.id) || []).reduce((n, y) => n + Number(y.amount || 0), 0) + Number(x.amount || 0)), rev = totals(p).revised, pv = vendor(p.vendor_id).name || '', w = [invName(x) && pv && !sameVendor(invName(x), pv) ? `The invoice is from ${invName(x)}, but PO ${p.po_no} is for ${pv}.` : '', rev > 0 && Number(x.amount) > 0 && tot > rev * 1.1 + 1 ? `It goes over the PO: the PO is ${money(rev)} and this makes ${money(tot)}.` : ''].filter(Boolean);
       if (w.length && !await confirmBox('Check this first', w.join(' ') + ' Put it on this PO anyway?', 'Put on PO')) return;
@@ -1288,7 +1332,7 @@ function viewSettings() {
       <div><label>Office ship-to address</label><textarea id="s-ship" rows="5">${esc(officeShip())}</textarea><div class="small muted">POs ship to the job's site address unless you click Office on the PO.</div></div>
       <div><label>Cost classes (one per line: number - name)</label><textarea id="s-cc" rows="5">${esc(s.costClasses)}</textarea></div>
       <div><label>Cost codes (one per line: number - description)</label><textarea id="s-codes" rows="5">${esc(s.costCodes)}</textarea></div>
-      <div><label>G/L accounts to pick from (one per line: number - name)</label><textarea id="s-gls" rows="5" placeholder="e.g. 6500 - Shop supplies">${esc(s.glAccounts)}</textarea><div class="small muted">Used on POs with no job. You can still type any account on a PO.</div></div>
+      <div><label>G/L accounts to pick from (one per line: number - name)</label><textarea id="s-gls" rows="5" placeholder="e.g. 6500 - Shop supplies">${esc(glLines().join('\n'))}</textarea><div class="small muted">Used on POs with no job. You can still type any account on a PO.</div></div>
       <div><label>Credit card vendors (one per line, part of the name is enough)</label><textarea id="s-cards" rows="3">${esc(s.cardVendors)}</textarea><div class="small muted">A PO on one of these asks who it was purchased from, and puts that at the front of the description.</div></div>
       <div><label>Same company, different names (one per line, with = between them)</label><textarea id="s-same" rows="3" placeholder="Macon Supply = Southern Safety">${esc(s.sameVendors)}</textarea><div class="small muted">Invoices, quotes and searches treat these as one vendor. Part of the name is enough.</div></div></div>
     <label>Note printed at the bottom of every PO</label><textarea id="s-notes" rows="2">${esc(s.notes)}</textarea>
@@ -1327,7 +1371,7 @@ function viewSettings() {
     const r = await sb.rpc('po_ai_set_key', { p_key: '' }); if (r.error) return aiErr(errMsg(r.error)); await refresh(); toast('Key removed', 'ok'); };
   $('#s-save').onclick = async () => {
     const next = Math.floor(num($('#s-next').value)); if (!(next > 0)) return $('#s-err').textContent = 'Check the next PO number.';
-    const data = { ...D.set, company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), costCodes: $('#s-codes').value.trim(), glAccounts: $('#s-gls').value.trim(), sameVendors: $('#s-same').value.trim(), cardVendors: $('#s-cards').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked, glExport: $('#s-gl').checked, printPrefix: $('#s-pre').value.trim(), printLogo: $('#s-logo').checked, aiModel: S().aiModel };
+    const data = { ...D.set, company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), costCodes: $('#s-codes').value.trim(), glAccounts: $('#s-gls').value.trim(), glSeen: true, sameVendors: $('#s-same').value.trim(), cardVendors: $('#s-cards').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked, glExport: $('#s-gl').checked, printPrefix: $('#s-pre').value.trim(), printLogo: $('#s-logo').checked, aiModel: S().aiModel };
     const r = await sb.from('po_settings').update({ data, next_no: next }).eq('id', 1); if (r.error) return $('#s-err').textContent = errMsg(r.error);
     await refresh(); toast('Settings saved', 'ok');
   };
@@ -2262,7 +2306,7 @@ function viewJob(f) {
   A.subIds = sub.map(s => s.id);   // Next and Previous on a submittal follow this list
   $('#view').innerHTML = `<div class="card"><button type="button" class="sec sm" id="j-back">← All jobs</button><h1 style="margin:8px 0 0">${esc(jobLabel(f.job))}</h1>${j.active && !end ? '' : `<div class="small muted">${[j.active ? '' : 'Inactive', end ? 'Contract ends ' + mdy(end) : ''].filter(Boolean).join(' · ')}</div>`}
       <div class="tiles">${tile('On POs', money(x.spent), 'issued and closed')}${tile('Change orders approved', money(x.appr), money(x.pend) + ' pending')}${tile('Open RFIs', x.rfi.filter(rfiIsOpen).length, x.rfi.filter(rfiLate).length + ' overdue')}${tile('Submittals approved', x.ours.length ? `${x.done} of ${x.ours.length}` : '0', x.ours.filter(subOpen).length + ' waiting on an answer')}</div></div>
-    ${x.look.length ? sec('look', 'Needs a look', '#b91c1c', x.look, ['Item', 'What', 'Why'], l => tr(l[0], l[1], [`<b>${esc(l[2])}</b>`, esc(l[3] || ''), `<span class="pill ${l[5]}">${esc(l[4])}</span>`])) : ''}
+    ${x.look.length ? sec('look', 'Needs a look', '#b91c1c', x.look, ['Item', 'What', 'Why', 'Already handled?'], l => tr(l[0], l[1], [`<b>${esc(l[2])}</b>`, esc(l[3] || ''), `<span class="pill ${l[5]}">${esc(l[4])}</span>`, l[0] === 'sub' ? `<span style="white-space:nowrap"><button type="button" class="sec sm" data-lk="approved|${l[1]}">Approved</button> <button type="button" class="ghost sm" data-lk="na|${l[1]}">Not needed</button></span>` : l[0] === 'rfi' ? `<span style="white-space:nowrap"><button type="button" class="sec sm" data-lk="answered|${l[1]}">Answered</button> <button type="button" class="ghost sm" data-lk="void|${l[1]}">Not needed</button></span>` : ''])) : ''}
     ${sec('po', 'Purchase orders', '#16a34a', pos, ['PO no', 'Date', 'Vendor', 'Description', '$Total', 'Status'], p => tr('po', p.id, [`<b>${esc(p.po_no)}</b>`, mdy(p.po_date), esc(vendor(p.vendor_id).name || ''), esc(p.description || ''), [money(totals(p).revised)], pill(p)]), '', 'po')}
     ${sec('gc', 'Change orders', '#7c3aed', gc, ['CO no', 'Title', 'Date', "GC's no", '$Total', 'Status'], c => tr('gc', c.id, [`<b>${c.co_no}</b>`, esc(c.title), mdy(c.co_date), esc(c.gc_ref || ''), [money(gcTotal(c))], gcPill(c)]), '', 'gc')}
     ${sec('rfi', 'RFIs', '#0891b2', rfi, ['RFI', 'Title', 'Date', 'Respond by', "GC's no", 'Status'], r => tr('rfi', r.id, [`<b>${r.rfi_no == null ? "GC's" : r.rfi_no}</b>`, esc(r.title), mdy(r.rfi_date), mdy(r.due_date), esc(r.gc_ref || ''), rfiPill(r)]), '', 'rfi')}
@@ -2271,6 +2315,11 @@ function viewJob(f) {
   if (D.dbv >= 57) phqFill(f);
   $('#j-back').onclick = () => { f.job = ''; render(); window.scrollTo(0, 0); };
   $$('[data-jmore]').forEach(b => b.onclick = () => { f.more[b.dataset.jmore] = !f.more[b.dataset.jmore]; const y = window.scrollY; render(); window.scrollTo(0, y); });
+  $$('[data-lk]').forEach(b => b.onclick = async ev => { ev.stopPropagation(); const [st, id] = b.dataset.lk.split('|'), sub = st === 'approved' || st === 'na', it = (sub ? D.sub : D.rfi).find(q => q.id === id); if (!it) return;
+    const word = { approved: 'approved', na: 'not needed', answered: 'answered', void: 'not needed' }[st], nm = sub ? `Submittal ${it.spec} · ${it.item}, ${it.title}` : `${rfiName(it)}, ${it.title}`;
+    if (!await confirmBox(`Mark as ${word}?`, `${nm}. This takes it off Needs a look. You can open it and change it back any time.`, 'Yes, mark it')) return;
+    const line = `Marked ${word} by the office ${mdy(today())} (was ${sub ? SUB_ST[it.status][0] : RFI_STATUS[it.status][0]})`, x = await sb.from(sub ? 'submittals' : 'rfis').update({ status: st, note: [it.note, line].filter(Boolean).join('\n') }).eq('id', id); if (x.error) return toast(errMsg(x.error), 'bad', 6000);
+    const y = window.scrollY; await loadAll(); render(); window.scrollTo(0, y); toast(`Marked ${word}`, 'ok'); });
   $$('[data-jopen]').forEach(t => t.onclick = () => jobOpen(t.dataset.jopen, t.dataset.id));
   $$('[data-jfull]').forEach(b => b.onclick = () => { const k = b.dataset.jfull; if (k === 'po') A.f = { q: '', status: '', job: f.job }; else if (k === 'gc') A.gf = { job: f.job, status: '' }; else if (k === 'rfi') A.rf = { job: f.job, show: '' }; else A.sf = { job: f.job, show: 'ours', q: '' }; goTab({ po: 'pos', gc: 'gc', rfi: 'rfi', sub: 'submittals' }[k]); render(); window.scrollTo(0, 0); });
 }
