@@ -3870,7 +3870,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '3.17';
+const APP_VERSION = '3.18';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -4102,7 +4102,14 @@ function employeeLinksHTML() {
       <a class="btn-link sec" href="https://watersmechanical.net/employees/onboarding/" target="_blank" rel="noopener">New hire onboarding</a>
       <a class="btn-link sec" href="forms.html" id="el-forms" hidden>Tax forms, direct deposit &amp; address</a>
       <a class="btn-link sec" href="faq.html">Questions? Read the FAQ</a>
-    </div></div>`;
+    </div>
+    <h3 style="margin:20px 0 8px;border-top:1px solid #e2e8f0;padding-top:16px">Job quick links</h3>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+      <a class="btn-link" style="background:#16a34a" href="po.html#pos">Purchase orders</a>
+      <a class="btn-link" style="background:#7c3aed" href="po.html#gc">Change orders</a>
+      <a class="btn-link" style="background:#0891b2" href="po.html#rfi">RFIs</a>
+      <a class="btn-link" style="background:#be185d" href="po.html#submittals">Submittals</a>
+    </div><p class="muted small" style="margin:8px 0 0">These need an office sign-in. Foremen: <a href="submittals.html">view submittals here</a>.</p></div>`;
 }
 // The forms page is added separately; only show its link once it exists.
 function showFormsLink() {
