@@ -115,7 +115,7 @@ function must(r) { if (r.error) throw r.error; return r.data; }
 const D = { vendors: [], jobs: [], pos: [], changes: [], lines: [], files: [], set: {}, nextNo: 1001, tickets: [], tpages: [], ai: {}, sites: [], gc: [], gcl: [], gcf: [], rfi: [], rfif: [], sub: [], subf: [], specf: [], inv: [], invBy: new Map(), dbv: 0 };
 const A = { tab: 'pos', f: { q: '', status: '', job: '' } };
 const DEF = { company: 'Waters Mechanical, Inc.\nPO Box 23\n802 Walter L Dasher Road\nGlennville, GA 30427\n(912) 654-2829', shipTo: '', terms: 'Net 30', taxPct: 9, typePo: 'P/O', typeSub: 'Sub', headerRow: false,
-  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glAccounts: '', cardVendors: 'American Express\nQueensborough', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', gcRate: 1196.59, gcJobs: {},
+  costClasses: '1 - Labor\n2 - Material\n3 - Subcontract\n4 - Equipment\n5 - Other', costCodes: '1 - General Costs', glAccounts: '', cardVendors: 'American Express\nQueensborough', sameVendors: 'Macon Supply = Southern Safety', glExport: false, printPrefix: 'WM', printLogo: true, aiModel: 'claude-sonnet-5-6', gcRate: 1196.59, gcJobs: {},
   gcClause: 'For each day beyond {date}, Waters Mechanical reserves its rights for equitable adjustment at the rate of {rate} per calendar day for general conditions.', notes: 'Please show our PO number on all invoices, packing slips and correspondence.' };
 const S = () => ({ ...DEF, ...(D.set || {}) });
 // The database hands back at most 1,000 rows at a time, so long lists are read in pages
@@ -270,7 +270,7 @@ function viewList() {
   const draw = () => {
     const q = f.q.trim().toLowerCase(); txAsk(q, draw);
     const base = D.pos.filter(p => (!f.status || p.status === f.status) && (!f.job || p.job_id === f.job)
-      && (!q || [p.po_no, vendor(p.vendor_id).name, p.description, jobLabel(p.job_id)].join(' ').toLowerCase().includes(q) || found(p.id, q))).map(p => [p, totals(p)]);
+      && (!q || [p.po_no, vendor(p.vendor_id).name, ...vendorNames(vendor(p.vendor_id).name), p.description, jobLabel(p.job_id)].join(' ').toLowerCase().includes(q) || found(p.id, q))).map(p => [p, totals(p)]);
     const hit = ([p, t], skip) => Object.entries(f.col).every(([k, set]) => k === skip || !set.size || PO_COLS[k].opts(p, t).some(o => set.has(o[0])));
     const kept = base.filter(x => hit(x)); if (f.sort) { const C = PO_COLS[f.sort[0]], d = f.sort[1], key = new Map(kept.map(x => [x, C.val(...x)])); kept.sort((a, b) => d * poCmp(key.get(a), key.get(b))); }
     const rows = kept.map(x => x[0]), T = new Map(base), on = Object.keys(f.col).filter(k => f.col[k].size);
@@ -663,7 +663,7 @@ Rules:
 - pages: the first and last page of that invoice in this file, counting from 1.
 - kind: "invoice", "credit" (credit memo or refund), "statement" (a list of open invoices), "estimate" (estimate, quote, proposal or order confirmation), "proforma", "packing" (packing slip or delivery ticket) or "other". Go by what is printed on it, not by the file name.
 - vendor: the company that is billing. It is never Waters Mechanical.
-- invoice_no: the vendor's invoice number, exactly as printed, with any dash and ending. Not the order, account, ticket or customer number.
+- invoice_no: the vendor's invoice number, exactly as printed, with any dash and ending. A leading letter S can look like a $ sign (S2203042.001). Not the order, account, ticket or customer number.
 - date: the invoice date, YYYY-MM-DD.
 - po_numbers: every value printed or handwritten as the CUSTOMER'S purchase order number (labels such as PO, P.O. No, Cust PO, Customer Order Number, Your Order). Waters Mechanical PO numbers usually start with WM and have 5 digits. Copy each one exactly as written. Use an empty list if there is none or you are not sure.
 - total: the full amount of this one invoice, with tax and freight, before any early payment discount and without earlier balances. A plain number: no $ sign, no commas. Negative for a credit.
@@ -672,7 +672,7 @@ Rules:
 - If something is not printed use null. Never guess. If you cannot read the file, set readable to false and say why in problem.`;
 const INV_KIND = { statement: 'This is a statement, not an invoice.', estimate: 'This is an estimate or quote, not a bill.', proforma: 'This says pro forma, so it is not the final invoice.', packing: 'This looks like a packing slip, not a bill.', other: 'This may not be an invoice.' };
 const invNo = v => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '').replace(/^0+(?=.)/, '');
-const sameVendor = (a, b) => { const x = vnorm(a), y = vnorm(b); return !!x && !!y && (x === y || x.startsWith(y + ' ') || y.startsWith(x + ' ') || (x.split(' ')[0] === y.split(' ')[0] && x.split(' ')[0].length >= 4)); };
+const sameVendor = (a, b) => { const x = vnorm(a), y = vnorm(b), k = vendorNames(a); if (k.length && k.join() === vendorNames(b).join()) return true; return !!x && !!y && (x === y || x.startsWith(y + ' ') || y.startsWith(x + ' ') || (x.split(' ')[0] === y.split(' ')[0] && x.split(' ')[0].length >= 4)); };
 const invAmt = r => { const t = String(r.amount == null ? '' : r.amount).replace(/[$,\s]/g, '').replace(/^\((.*)\)$/, '-$1'); return t === '' || !isFinite(Number(t)) ? null : r2(Number(t)); };
 const invQ = () => A.invq || (A.invq = []);
 window.addEventListener('beforeunload', ev => { if (invQ().some(r => !r.out)) { ev.preventDefault(); ev.returnValue = ''; } });
@@ -884,9 +884,13 @@ Rules:
 const digits = s => String(s || '').replace(/\D/g, '');
 const vnorm = s => String(s || '').toLowerCase().replace(/&/g, ' and ').replace(/[^a-z0-9 ]+/g, ' ').replace(/\b(inc|incorporated|llc|co|corp|corporation|company|ltd|the|of|and)\b/g, ' ').replace(/\s+/g, ' ').trim();
 // Finds the one vendor on our list that the quote is from. Returns null when there is none or it is not clear which.
+// One company that goes by more than one name (Settings). Spaces don't count, so SouthernSafety.net is Southern Safety.
+const vflat = v => vnorm(v).replace(/ /g, '');
+const vendorNames = name => { const n = vflat(name); if (!n) return []; for (const l of S().sameVendors.split('\n')) { const a = l.split('=').map(x => x.trim()).filter(x => vflat(x).length >= 4); if (a.length > 1 && a.some(x => n.includes(vflat(x)))) return a; } return []; };
 function matchVendor(qv) {
   const n = vnorm(qv && qv.name); if (!n) return null;
   const one = list => { const act = list.filter(v => v.active); return list.length === 1 ? list[0] : act.length === 1 ? act[0] : null; };
+  const aka = vendorNames(qv.name); if (aka.length) { const h = one(D.vendors.filter(v => aka.some(x => vflat(v.name).includes(vflat(x))))); if (h) return h; }
   let hit = one(D.vendors.filter(v => vnorm(v.name) === n)); if (hit) return hit;
   const ph = digits(qv.phone).slice(-10);
   if (ph.length === 10) { hit = one(D.vendors.filter(v => digits(v.phone).slice(-10) === ph)); if (hit) return hit; }
@@ -1094,7 +1098,7 @@ function viewVendors() {
   $('#view').innerHTML = `<div class="card"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Vendors</h2><select id="v-f" style="width:auto"><option value="active">Active (${D.vendors.filter(v => v.active).length})</option><option value="inactive" ${A.vf === 'inactive' ? 'selected' : ''}>Inactive (${D.vendors.filter(v => !v.active).length})</option><option value="all" ${A.vf === 'all' ? 'selected' : ''}>All (${D.vendors.length})</option></select><input id="v-q" placeholder="Search" style="width:200px" value="${esc(A.vq || '')}"><button type="button" class="sec" id="v-imp">Import a list…</button><button type="button" id="v-add">+ Add vendor</button></div>
     <p class="small muted">The vendor number has to match the vendor number in Foundation, or the PO won't import. Vendors you no longer use can be made inactive: they drop off this list and off the vendor list on new POs, and their old POs are kept.</p><div class="tablewrap" id="v-list"></div></div>`;
   const draw = () => { const q = $('#v-q').value.trim().toLowerCase(); const f = $('#v-f').value; A.vf = f; A.vq = $('#v-q').value;
-    const rows = D.vendors.filter(v => (f === 'all' || (f === 'active') === !!v.active) && (!q || (v.name + ' ' + v.vendor_no).toLowerCase().includes(q)));
+    const rows = D.vendors.filter(v => (f === 'all' || (f === 'active') === !!v.active) && (!q || [v.name, v.vendor_no, ...vendorNames(v.name)].join(' ').toLowerCase().includes(q)));
     $('#v-list').innerHTML = rows.length ? `<table><tr><th>Vendor no</th><th>Name</th><th>City</th><th>Phone</th><th>Defaults</th><th></th></tr>${rows.map(v => `<tr class="click" data-v="${v.id}"><td><b>${esc(v.vendor_no)}</b></td><td>${esc(v.name)}</td><td>${esc([v.city, v.state].filter(Boolean).join(', '))}</td><td>${esc(v.phone || '')}</td><td class="small muted">${esc([v.gl_account && 'G/L ' + v.gl_account, v.cost_code && 'code ' + v.cost_code, v.cost_class && 'class ' + v.cost_class].filter(Boolean).join(' · '))}</td><td class="num">${v.active ? '' : '<span class="pill">Inactive</span> '}<button type="button" class="ghost sm" data-act="${v.id}">${v.active ? 'Make inactive' : 'Make active'}</button></td></tr>`).join('')}</table>` : `<p class="muted">${D.vendors.length ? 'No vendors match.' : 'No vendors yet. Add them one at a time, or import your Foundation vendor list.'}</p>`;
     $$('[data-v]').forEach(tr => tr.onclick = () => vendorForm(D.vendors.find(v => v.id === tr.dataset.v)));
     $$('[data-act]').forEach(b => b.onclick = async ev => { ev.stopPropagation(); const v = D.vendors.find(x => x.id === b.dataset.act); b.disabled = true;
@@ -1251,7 +1255,8 @@ function viewSettings() {
       <div><label>Cost classes (one per line: number - name)</label><textarea id="s-cc" rows="5">${esc(s.costClasses)}</textarea></div>
       <div><label>Cost codes (one per line: number - description)</label><textarea id="s-codes" rows="5">${esc(s.costCodes)}</textarea></div>
       <div><label>G/L accounts to pick from (one per line: number - name)</label><textarea id="s-gls" rows="5" placeholder="e.g. 6500 - Shop supplies">${esc(s.glAccounts)}</textarea><div class="small muted">Used on POs with no job. You can still type any account on a PO.</div></div>
-      <div><label>Credit card vendors (one per line, part of the name is enough)</label><textarea id="s-cards" rows="3">${esc(s.cardVendors)}</textarea><div class="small muted">A PO on one of these asks who it was purchased from, and puts that at the front of the description.</div></div></div>
+      <div><label>Credit card vendors (one per line, part of the name is enough)</label><textarea id="s-cards" rows="3">${esc(s.cardVendors)}</textarea><div class="small muted">A PO on one of these asks who it was purchased from, and puts that at the front of the description.</div></div>
+      <div><label>Same company, different names (one per line, with = between them)</label><textarea id="s-same" rows="3" placeholder="Macon Supply = Southern Safety">${esc(s.sameVendors)}</textarea><div class="small muted">Invoices, quotes and searches treat these as one vendor. Part of the name is enough.</div></div></div>
     <label>Note printed at the bottom of every PO</label><textarea id="s-notes" rows="2">${esc(s.notes)}</textarea>
     <h3>Foundation files</h3>
     <div class="grid"><div><label>Type value for a purchase order</label><input id="s-tp" value="${esc(s.typePo)}"></div><div><label>Type value for a subcontract</label><input id="s-ts" value="${esc(s.typeSub)}"></div>
@@ -1288,7 +1293,7 @@ function viewSettings() {
     const r = await sb.rpc('po_ai_set_key', { p_key: '' }); if (r.error) return aiErr(errMsg(r.error)); await refresh(); toast('Key removed', 'ok'); };
   $('#s-save').onclick = async () => {
     const next = Math.floor(num($('#s-next').value)); if (!(next > 0)) return $('#s-err').textContent = 'Check the next PO number.';
-    const data = { ...D.set, company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), costCodes: $('#s-codes').value.trim(), glAccounts: $('#s-gls').value.trim(), cardVendors: $('#s-cards').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked, glExport: $('#s-gl').checked, printPrefix: $('#s-pre').value.trim(), printLogo: $('#s-logo').checked, aiModel: S().aiModel };
+    const data = { ...D.set, company: $('#s-co').value.trim() || DEF.company, shipTo: $('#s-ship').value.trim(), terms: $('#s-terms').value.trim(), taxPct: num($('#s-tax').value), costClasses: $('#s-cc').value.trim(), costCodes: $('#s-codes').value.trim(), glAccounts: $('#s-gls').value.trim(), sameVendors: $('#s-same').value.trim(), cardVendors: $('#s-cards').value.trim(), notes: $('#s-notes').value.trim(), typePo: $('#s-tp').value.trim(), typeSub: $('#s-ts').value.trim(), headerRow: $('#s-hdr').checked, glExport: $('#s-gl').checked, printPrefix: $('#s-pre').value.trim(), printLogo: $('#s-logo').checked, aiModel: S().aiModel };
     const r = await sb.from('po_settings').update({ data, next_no: next }).eq('id', 1); if (r.error) return $('#s-err').textContent = errMsg(r.error);
     await refresh(); toast('Settings saved', 'ok');
   };
