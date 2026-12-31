@@ -55,6 +55,16 @@
   .modal { background:#fff; border-radius:14px; padding:18px; width:100%; max-width:560px; }
   button.colb { background:none; color:var(--muted); padding:3px 5px; margin:-3px -5px; font-size:12px; text-transform:uppercase; letter-spacing:.03em; white-space:nowrap; border-radius:6px; } button.colb:hover { background:#e2e8f0; } button.colb.on { background:var(--brand); color:#fff; margin:-3px 0; }
   #colmenu { position:absolute; z-index:30; width:300px; max-width:calc(100vw - 16px); background:#fff; border:1px solid #cbd5e1; border-radius:12px; box-shadow:0 12px 32px rgba(15,23,42,.25); padding:12px; } #cm-list { max-height:300px; overflow:auto; margin-top:8px; } #cm-list label { display:flex; gap:8px; align-items:flex-start; font-weight:400; margin:0; padding:6px 4px; border-radius:6px; cursor:pointer; } #cm-list label:hover { background:#f1f5f9; } #cm-list label > :nth-child(2) { flex:1; overflow-wrap:anywhere; } #cm-list input { margin-top:3px; }
+  .vp { position:relative; } .vp-list { position:absolute; left:0; right:0; top:100%; z-index:35; margin-top:4px; max-height:min(300px,45vh); overflow-y:auto; -webkit-overflow-scrolling:touch; overscroll-behavior:contain; background:#fff; border:1px solid #cbd5e1; border-radius:10px; box-shadow:0 12px 32px rgba(15,23,42,.25); }
+  .vp-list button { display:block; width:100%; text-align:left; background:#fff; color:var(--ink); font-weight:500; border-radius:0; border-bottom:1px solid var(--line); padding:11px 12px; } .vp-list button.hi, .vp-list button:hover { background:#eff6ff; } .vp-list button.add { color:var(--brand); font-weight:700; } .vp-list p { margin:0; padding:10px 12px; }
+  @media (max-width:640px) {
+    input:not([type=checkbox]), select, textarea { font-size:16px; } .card { padding:14px; }
+    table.stack, table.stack tbody { display:block; } table.stack tr:first-child { display:none; }
+    table.stack tr { display:grid; grid-template-columns:repeat(6,1fr); gap:6px 8px; border:1px solid var(--line); border-radius:12px; padding:10px; margin-bottom:10px; position:relative; }
+    table.stack td { display:block; padding:0; grid-column:span 2; min-width:0; } table.stack td::before { content:attr(data-l); display:block; font-size:12px; font-weight:600; color:var(--muted); text-align:left; }
+    table.stack .n { display:none; } table.stack td:first-child { grid-column:1/-1; font-weight:700; } table.stack td.w6 { grid-column:1/-1; } table.stack td.w3 { grid-column:span 3; }
+    table.stack td:last-child { position:absolute; top:4px; right:6px; } table.stack td:last-child button { padding:8px 12px; font-size:16px; } .stack input:not([type=checkbox]) { padding:9px 8px; } .stack input[type=checkbox] { width:24px; height:24px; }
+  }
   [hidden] { display:none !important; }
 </style>
 </head>
@@ -397,19 +407,38 @@ function codeLists(jobId) {
   CAP.cost_code = codes; CAP.cost_class = new Map(classes); CAP.gl_account = new Map(glList());
   return { codes: [...codes], classes };
 }
+// Turns a vendor drop-down into a box you can type in, with a list that scrolls under it. The drop-down stays underneath and holds the answer.
+function vendorPick(sel) {
+  if (!sel || sel.disabled) return; const ids = new Set([...sel.options].map(o => o.value)), nm = v => v ? `${v.name}${noNumber(v) ? '' : ` (${v.vendor_no})`}` : '', cur = () => D.vendors.find(v => v.id === sel.value);
+  const w = document.createElement('div'); w.className = 'vp'; w.innerHTML = `<input type="text" class="vp-in" placeholder="Type a vendor name" autocomplete="off" autocapitalize="words" spellcheck="false" role="combobox" aria-expanded="false" aria-label="Vendor" value="${esc(nm(cur()))}"><div class="vp-list" hidden></div>`; sel.hidden = true; sel.after(w);
+  const inp = $('.vp-in', w), box = $('.vp-list', w); let hits = [], at = -1, typed = false;
+  const shut = () => { box.hidden = true; inp.setAttribute('aria-expanded', 'false'); at = -1; }, choose = id => { shut(); sel.value = id; inp.value = nm(cur()); typed = false; sel.dispatchEvent(new Event('change')); };
+  const add = async name => { box.innerHTML = '<p class="muted small">Adding…</p>'; try { const used = new Set(D.vendors.map(v => String(v.vendor_no).toLowerCase())); let n = 1; while (used.has('new-' + n)) n++; const v = must(await sb.from('po_vendors').insert({ vendor_no: 'NEW-' + n, name, active: true }).select('*').single()); D.vendors.push(v); sel.add(new Option(name, v.id)); toast(`${name} added. It needs its Foundation vendor number before you send the PO over.`, 'ok', 6000); choose(v.id); } catch (e) { toast(errMsg(e), 'bad', 6000); draw(); } };
+  const draw = () => { const t = typed ? inp.value.trim() : '', words = t.toLowerCase().split(/\s+/).filter(Boolean); hits = D.vendors.filter(v => ids.has(v.id) || v.active).filter(v => { const h = [v.name, v.vendor_no, ...vendorNames(v.name)].join(' ').toLowerCase(); return words.every(x => h.includes(x)); });
+    if (t) hits.sort((a, b) => Number(!a.name.toLowerCase().startsWith(t.toLowerCase())) - Number(!b.name.toLowerCase().startsWith(t.toLowerCase())));
+    const same = t && D.vendors.some(v => v.name.trim().toLowerCase() === t.toLowerCase()), off = same && !hits.some(v => v.name.trim().toLowerCase() === t.toLowerCase());
+    box.innerHTML = hits.map((v, i) => `<button type="button" data-i="${i}" class="${i === at ? 'hi' : ''}">${esc(v.name)} <span class="muted small">${noNumber(v) ? 'no Foundation number yet' : esc(v.vendor_no)}</span></button>`).join('') + (off ? '<p class="small muted">That vendor is inactive. Turn it back on under Vendors.</p>' : t.length > 1 && !same ? `<button type="button" class="add" data-add>+ Use "${esc(t)}" as a new vendor</button>` : '') || '<p class="small muted">No vendors yet. Type a name.</p>';
+    box.hidden = false; inp.setAttribute('aria-expanded', 'true'); $$('[data-i]', box).forEach(b => b.onclick = () => choose(hits[+b.dataset.i].id)); if ($('[data-add]', box)) $('[data-add]', box).onclick = () => add(t); };
+  inp.onfocus = () => { typed = false; inp.select(); draw(); box.scrollTop = 0; }; inp.oninput = () => { typed = true; at = -1; draw(); box.scrollTop = 0; };
+  inp.onkeydown = ev => { if (ev.key === 'Escape') { shut(); inp.value = nm(cur()); return; } if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') { ev.preventDefault(); if (box.hidden) draw(); at = Math.max(0, Math.min(hits.length - 1, at + (ev.key === 'ArrowDown' ? 1 : -1))); draw(); const h = $('.hi', box); if (h) h.scrollIntoView({ block: 'nearest' }); }
+    if (ev.key === 'Enter') { ev.preventDefault(); if (box.hidden) return; if (at >= 0 && hits[at]) choose(hits[at].id); else if (typed && hits.length === 1) choose(hits[0].id); } };
+  box.onmousedown = ev => ev.preventDefault();   // keeps the box open while the list is scrolled or tapped
+  inp.onblur = () => setTimeout(() => { if (!w.contains(document.activeElement)) { shut(); inp.value = nm(cur()); } }, 150);
+}
+const noNumber = v => !!v && /^(NEW|PHQ)-/i.test(String(v.vendor_no || ''));   // made here or brought in, so Foundation does not know it yet
 function linesTable(lines, locked, allowNeg) {
-  return `<div class="tablewrap"><table class="lines"><tr><th style="width:34px">#</th><th style="width:90px">Item no</th><th>Description</th><th style="width:80px">Qty</th><th style="width:70px">Unit</th><th style="width:110px">Unit cost</th><th style="width:120px" class="num">Amount</th><th style="width:92px">G/L acct</th><th style="width:120px">Cost code</th><th style="width:120px">Cost class</th><th style="width:46px" title="Sales tax applies">Tax</th><th style="width:34px"></th></tr>
-    ${lines.map((l, i) => `<tr data-i="${i}"><td class="muted">${i + 1}</td>
-      <td><input data-f="item_no" value="${esc(l.item_no || '')}" ${locked ? 'disabled' : ''}></td>
-      <td><input data-f="description" value="${esc(l.description || '')}" ${locked ? 'disabled' : ''} placeholder="${allowNeg ? 'What changed' : 'What you are buying'}"></td>
-      <td><input data-f="qty" class="num" inputmode="decimal" value="${esc(l.qty)}" ${locked ? 'disabled' : ''}></td>
-      <td><input data-f="um" value="${esc(l.um || '')}" ${locked ? 'disabled' : ''}></td>
-      <td><input data-f="unit_cost" class="num" inputmode="decimal" value="${esc(l.unit_cost)}" ${locked ? 'disabled' : ''}></td>
-      <td class="num" data-amt style="padding-top:9px">${money(Number(l.amount || 0))}</td>
-      <td><input data-f="gl_account" list="dl-gl" value="${esc(l.gl_account || '')}" ${locked ? 'disabled' : ''}><div class="small muted" data-cap="gl_account">${esc(capText('gl_account', l.gl_account))}</div></td>
-      <td><input data-f="cost_code" list="dl-codes" value="${esc(l.cost_code || '')}" ${locked ? 'disabled' : ''}><div class="small muted" data-cap="cost_code">${esc(capText('cost_code', l.cost_code))}</div></td>
-      <td><input data-f="cost_class" list="dl-classes" value="${esc(l.cost_class || '')}" ${locked ? 'disabled' : ''}><div class="small muted" data-cap="cost_class">${esc(capText('cost_class', l.cost_class))}</div></td>
-      <td style="text-align:center;padding-top:9px"><input type="checkbox" data-f="taxable" ${l.taxable ? 'checked' : ''} ${locked ? 'disabled' : ''}></td>
+  return `<div class="tablewrap"><table class="lines stack"><tr><th style="width:34px">#</th><th style="width:90px">Item no</th><th>Description</th><th style="width:80px">Qty</th><th style="width:70px">Unit</th><th style="width:110px">Unit cost</th><th style="width:120px" class="num">Amount</th><th style="width:92px">G/L acct</th><th style="width:120px">Cost code</th><th style="width:120px">Cost class</th><th style="width:46px" title="Sales tax applies">Tax</th><th style="width:34px"></th></tr>
+    ${lines.map((l, i) => `<tr data-i="${i}"><td class="muted" data-l="Item ${i + 1}"><span class="n">${i + 1}</span></td>
+      <td data-l="Item no" class="w3"><input data-f="item_no" value="${esc(l.item_no || '')}" ${locked ? 'disabled' : ''}></td>
+      <td data-l="Description" class="w6"><input data-f="description" value="${esc(l.description || '')}" ${locked ? 'disabled' : ''} placeholder="${allowNeg ? 'What changed' : 'What you are buying'}"></td>
+      <td data-l="Qty"><input data-f="qty" class="num" inputmode="decimal" value="${esc(l.qty)}" ${locked ? 'disabled' : ''}></td>
+      <td data-l="Unit"><input data-f="um" value="${esc(l.um || '')}" ${locked ? 'disabled' : ''}></td>
+      <td data-l="Unit cost"><input data-f="unit_cost" class="num" inputmode="decimal" value="${esc(l.unit_cost)}" ${locked ? 'disabled' : ''}></td>
+      <td class="num w3" data-l="Amount" data-amt style="padding-top:9px">${money(Number(l.amount || 0))}</td>
+      <td data-l="G/L account" class="w3"><input data-f="gl_account" list="dl-gl" value="${esc(l.gl_account || '')}" ${locked ? 'disabled' : ''}><div class="small muted" data-cap="gl_account">${esc(capText('gl_account', l.gl_account))}</div></td>
+      <td data-l="Cost code" class="w3"><input data-f="cost_code" list="dl-codes" value="${esc(l.cost_code || '')}" ${locked ? 'disabled' : ''}><div class="small muted" data-cap="cost_code">${esc(capText('cost_code', l.cost_code))}</div></td>
+      <td data-l="Cost class" class="w3"><input data-f="cost_class" list="dl-classes" value="${esc(l.cost_class || '')}" ${locked ? 'disabled' : ''}><div class="small muted" data-cap="cost_class">${esc(capText('cost_class', l.cost_class))}</div></td>
+      <td data-l="Taxable" class="w3" style="text-align:center;padding-top:9px"><input type="checkbox" data-f="taxable" ${l.taxable ? 'checked' : ''} ${locked ? 'disabled' : ''}></td>
       <td>${locked ? '' : `<button type="button" class="ghost sm" data-del="${i}" title="Remove line">✕</button>`}</td></tr>`).join('')}</table></div>
     ${locked ? '' : `<button type="button" class="sec sm" id="add-line" style="margin-top:6px">+ Add line</button>${allowNeg ? ' <span class="small muted">Use a minus amount (like -250) to take money off the PO.</span>' : ''}`}`;
 }
@@ -493,6 +522,7 @@ function viewEdit() {
     $('#ship-off').onclick = () => { read(); E.ship = 'office'; po.ship_to = officeShip(); render(); };
     $('#e-ship').oninput = () => { if (E.ship !== 'custom') { E.ship = 'custom'; $('#ship-job').className = 'sm sec'; $('#ship-off').className = 'sm sec'; } };
   }
+  vendorPick($('#e-vendor'));
   $('#e-vendor').onchange = () => { read(); const v = vendor(po.vendor_id); if (isCard(v) && !String(E.from || '').trim() && E.ai && E.ai.vendor && E.ai.vendor.name) E.from = E.ai.vendor.name.slice(0, 40); vendorDefaults(E.lines, v); if (v.terms && (!po.terms || po.terms === S().terms)) po.terms = v.terms; render(); };
   $('#back').onclick = () => { A.edit = null; if (!jobBack()) render(); };
   const err = t => { $('#e-err').textContent = t || ''; };
@@ -532,6 +562,8 @@ function viewEdit() {
     }
     const row = { kind: po.kind, vendor_id: po.vendor_id, job_id: po.job_id || null, po_date: po.po_date, delivery_date: po.delivery_date || null, description: (card ? cardDesc(E.from, po.description) : po.description.trim()) || null, ship_to: po.ship_to.trim() || null,
       instructions: po.instructions.trim() || null, terms: po.terms.trim() || null, retainage_pct: po.retainage_pct, tax_pct: po.tax_pct, status: issue ? 'issued' : 'draft' };
+    if (change && po.exported_at) { const a = r2(sum(lines) + sum(lines.filter(l => l.taxable)) * num(po.tax_pct) / 100), b = po.sent_amount == null ? poAmount(D.pos.find(x => x.id === po.id)) : Number(po.sent_amount);
+      if (Math.abs(a - b) >= .01 && !await confirmBox('This will not match Foundation', `Foundation has ${money(b)} for PO ${po.po_no}. You are making it ${money(a)} here. It will go on the "Change these in Foundation" list until it is fixed there.`, 'Save the change', true)) return; }
     if (change) { try { const now = must(await sb.rpc('po_revise', { p_po: po.id, p_row: row, p_lines: lines })); await loadAll(); toast(`PO ${po.po_no} is now ${money(Number(now))}${po.exported_at ? '. Change it in Foundation too.' : ''}`, 'ok', 6000); openPo(po.id); } catch (e) { err(errMsg(e)); } return; }
     try {
       let id = po.id, newNo = '';
@@ -545,7 +577,9 @@ function viewEdit() {
   };
   const setStatus = async (st, msg) => { try { must(await sb.from('pos').update({ status: st }).eq('id', po.id)); await loadAll(); toast(msg, 'ok'); openPo(po.id); } catch (e) { err(errMsg(e)); } };
   if ($('#save')) { $('#save').onclick = () => save(false); $('#issue').onclick = () => save(true); }
-  if ($('#rev')) $('#rev').onclick = () => { E.unlock = true; if (!E.lines.length) E.lines.push(blankLine(null, vendor(po.vendor_id), false)); render(); }; if ($('#rev-x')) $('#rev-x').onclick = () => openPo(po.id); if ($('#rev-save')) $('#rev-save').onclick = () => save(true, true);
+  if ($('#rev')) $('#rev').onclick = async () => {
+    if (po.exported_at && !await confirmBox('Already in Foundation', `PO ${po.po_no} was sent to Foundation on ${mdy(po.exported_at)}${po.sent_amount == null ? '' : ` for ${money(Number(po.sent_amount))}`}. Changing it here does not change it in Foundation. Someone has to fix it there by hand too.`, 'Change it anyway', true)) return;
+    E.unlock = true; if (!E.lines.length) E.lines.push(blankLine(null, vendor(po.vendor_id), false)); render(); }; if ($('#rev-x')) $('#rev-x').onclick = () => openPo(po.id); if ($('#rev-save')) $('#rev-save').onclick = () => save(true, true);
   if ($('#fixed')) $('#fixed').onclick = async () => { if (await sentNow(po)) { await loadAll(); openPo(po.id); } };
   if ($('#reopen')) $('#reopen').onclick = () => setStatus('draft', 'Reopened as a draft');
   if ($('#close')) $('#close').onclick = () => setStatus('closed', 'PO closed');
@@ -765,7 +799,7 @@ function invPo(x, done) {
       <label>Description (shows in Foundation)</label><input id="ip-d" maxlength="200" value="${esc(st.d == null ? 'Invoice ' + x.no : st.d)}">
       ${open.length ? `<div class="small" style="margin-top:10px;font-weight:600">These POs are already open with no invoice yet:</div>${open.map(p => `<div class="small" style="margin-top:4px">PO <b>${esc(p.po_no)}</b> ${money(totals(p).revised)} ${esc(p.description || '')} <button type="button" class="sec sm" data-ipu="${p.id}">Use this one</button></div>`).join('')}` : ''}
       <p class="small muted" style="margin:10px 0 0">The PO is for the full ${money(x.amt)}, with the tax already in it.</p>`;
-    $('#ip-v', el).onchange = () => { read(); st.code = st.cls = st.gl = ''; draw(); }; $('#ip-j', el).onchange = () => { read(); draw(); }; $$('[data-ipu]', el).forEach(b => b.onclick = () => { M.close(); done(D.pos.find(p => p.id === b.dataset.ipu), false); });
+    vendorPick($('#ip-v', el)); $('#ip-v', el).onchange = () => { read(); st.code = st.cls = st.gl = ''; draw(); }; $('#ip-j', el).onchange = () => { read(); draw(); }; $$('[data-ipu]', el).forEach(b => b.onclick = () => { M.close(); done(D.pos.find(p => p.id === b.dataset.ipu), false); });
     if ($('#ip-av', el)) $('#ip-av', el).onclick = () => { read(); vendorForm(null, { name: x.vendor }, id => { st.v = id; draw(); }); }; };
   draw(); $('#ip-x', el).onclick = () => M.close();
   $('#ip-ok', el).onclick = async ev => { read(); const err = t => { $('#ip-err', el).textContent = t || ''; }, job = st.j && st.j !== 'none', btn = ev.currentTarget; err();
@@ -1298,7 +1332,8 @@ function viewExport() {
   const warn = [];
   for (const p of pos) if (!vendor(p.vendor_id).vendor_no) warn.push(`PO ${p.po_no} has no vendor number.`);
   const noGl = [...pos.map(p => [p, 0]), ...cos.map(c => [D.pos.find(x => x.id === c.po_id), c.co_no])].filter(([p, co]) => p && !p.job_id && linesOf(p.id, co).some(l => !l.gl_account));
-  const stop = noGl.length ? `PO ${[...new Set(noGl.map(([p]) => p.po_no))].join(', ')} has no job and no G/L account. Type the G/L account in the list above first.`
+  const noNo = [...new Set([...pos, ...cos.map(c => D.pos.find(x => x.id === c.po_id))].filter(p => p && noNumber(vendor(p.vendor_id))).map(p => vendor(p.vendor_id).name))];
+  const stop = noNo.length ? `${noNo.join(', ')} ${noNo.length === 1 ? 'has' : 'have'} no Foundation vendor number yet. Type it in under Vendors first.` : noGl.length ? `PO ${[...new Set(noGl.map(([p]) => p.po_no))].join(', ')} has no job and no G/L account. Type the G/L account in the list above first.`
     : needGl(pos, cos) && !S().glExport ? 'A PO in this list has no job, so Foundation needs its G/L account. In Settings, tick "Add the G/L account as a last column in both files", and add that column to the end of both import layouts in Foundation.' : '';
   if (warn.length || stop) $('#x-err').textContent = [stop].concat(warn).filter(Boolean).join(' ');
   if (stop && $('#x-go')) $('#x-go').disabled = true;
