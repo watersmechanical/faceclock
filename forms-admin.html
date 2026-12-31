@@ -348,7 +348,8 @@ async function buildPdf(r) {
     page1.drawText('Base access documents', { x: 50, y: 730, size: 20, font: bold });
     page1.drawText(`Employee: ${name}`, { x: 50, y: 700, size: 12, font });
     page1.drawText(`Uploaded: ${new Date(r.signed_at).toLocaleString('en-US')}`, { x: 50, y: 682, size: 12, font });
-    let yy = 650;
+    if (d.warner_robins) page1.drawText(`Working in Warner Robins: ${d.warner_robins === 'yes' ? 'Yes' : 'No'}`, { x: 50, y: 664, size: 12, font });
+    let yy = d.warner_robins ? 636 : 650;
     (r.attachments || []).forEach((a, i) => { page1.drawText(`${i + 1}. ${a.label}`, { x: 60, y: yy, size: 12, font }); yy -= 18; });
     page1.drawText('Each document is on its own page after the signature record.', { x: 50, y: yy - 12, size: 10, font, color: rgb(0.3, 0.35, 0.45) });
   } else if (r.kind === 'i9') {
