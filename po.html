@@ -265,7 +265,7 @@ function viewList() {
       <div class="grow"><label>Search</label><input id="f-q" placeholder="PO, vendor, or any number on an invoice" value="${esc(f.q)}"></div>
       <div><label>Status</label><select id="f-st"><option value="">All</option>${Object.entries(STATUS).map(([k, v]) => `<option value="${k}" ${f.status === k ? 'selected' : ''}>${v[0]}</option>`).join('')}</select></div>
       <div><label>Job</label><select id="f-job"><option value="">All jobs</option>${D.jobs.map(j => `<option value="${j.id}" ${f.job === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select></div>
-      <button type="button" id="new-po">+ New PO</button><button type="button" class="sec" id="new-sub">+ New subcontract</button>${D.dbv >= 45 ? '<input type="file" id="po-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="po-imp" title="Brings in POs from a Project HQ file, keeping their numbers">Import…</button>' : ''}
+      <button type="button" id="new-po">+ New PO</button><button type="button" class="sec" id="new-sub">+ New subcontract</button>${impBtn()}
     </div>${D.pos.length && !D.inv.length ? `<div class="ai w" id="inv-hint" style="margin-top:12px"><b>Invoices:</b> ${esc(invHint())}</div>` : ''}</div><div class="card"><div class="tablewrap" id="list"></div></div>`;
   const draw = () => {
     const q = f.q.trim().toLowerCase(); txAsk(q, draw);
@@ -290,10 +290,25 @@ function viewList() {
   };
   $('#f-q').oninput = () => { A.listN = 0; f.q = $('#f-q').value; draw(); };
   $('#f-st').onchange = () => { f.status = $('#f-st').value; draw(); }; $('#f-job').onchange = () => { f.job = $('#f-job').value; draw(); };
-  if ($('#po-imp')) { $('#po-imp').onclick = () => $('#po-imp-file').click();
-    $('#po-imp-file').onchange = async ev => { const fl = ev.target.files[0]; ev.target.value = ''; if (!fl) return; let x; try { x = JSON.parse(await fl.text()); if (x.type === 'phq-files' && Array.isArray(x.files)) return phqImport(x.files); if (x.type === 'po-text' && Array.isArray(x.pages)) return txImport(x.pages); if (x.type === 'po-invoices' && Array.isArray(x.invoices) && x.invoices.length) return invImport(x.invoices, x.remove); if (x.type !== 'phq-pos' || !Array.isArray(x.pos) || !x.pos.length) throw 0; } catch (e) { return toast('That file is not a PO import file.', 'bad', 5000); } poImport(x.pos); }; }
   $('#new-po').onclick = () => newPo('po'); $('#new-sub').onclick = () => newPo('sub');
   draw();
+}
+
+/* ---------- Import: the same button on every page, and the file itself says what it is ---------- */
+const impBtn = () => '<button type="button" class="sec" data-import title="Brings in a file made for this program. Any import file works from any page.">Import…</button>';
+document.addEventListener('click', ev => { const b = ev.target.closest && ev.target.closest('[data-import]'); if (!b) return; const i = document.createElement('input'); i.type = 'file'; i.accept = '.json,application/json'; i.id = 'imp-file'; i.hidden = true; const old = $('#imp-file'); if (old) old.remove(); document.body.append(i); i.onchange = () => { const f = i.files[0]; i.remove(); if (f) importFile(f); }; i.click(); });
+async function importFile(f) {
+  let x; try { x = JSON.parse((await f.text()).replace(/^\uFEFF/, '')); } catch (e) { return toast('That is not an import file. Import files end in .json.', 'bad', 6000); }
+  const full = a => Array.isArray(a) && a.length > 0, all = fn => full(x) && x.every(r => r && typeof r === 'object' && fn(r));
+  if (D.dbv < 45) return toast('Tap the yellow bar at the top of this page first.', 'bad', 6000);
+  if (x && x.type === 'phq-files' && full(x.files)) return phqImport(x.files);
+  if (x && x.type === 'po-text' && full(x.pages)) return txImport(x.pages);
+  if (x && x.type === 'po-invoices' && (full(x.invoices) || full(x.remove))) return invImport(x.invoices || [], x.remove);
+  if (x && x.type === 'phq-pos' && full(x.pos)) return poImport(x.pos);
+  if (all(r => r.spec && r.item != null && r.title)) return subImport(x);
+  if (all(r => r.co_no != null)) return gcImport(x);
+  if (all(r => r.rfi_no != null || (r.gc_ref && r.question !== undefined))) return rfiImport(x);
+  toast('This program does not know that file. Nothing was brought in.', 'bad', 6000);
 }
 
 /* ---------- bring in POs from Project HQ ---------- */
@@ -672,7 +687,7 @@ Rules:
 - If something is not printed use null. Never guess. If you cannot read the file, set readable to false and say why in problem.`;
 const INV_KIND = { statement: 'This is a statement, not an invoice.', estimate: 'This is an estimate or quote, not a bill.', proforma: 'This says pro forma, so it is not the final invoice.', packing: 'This looks like a packing slip, not a bill.', other: 'This may not be an invoice.' };
 const invNo = v => String(v || '').toLowerCase().replace(/[^a-z0-9]/g, '').replace(/^0+(?=.)/, '');
-const sameVendor = (a, b) => { const x = vnorm(a), y = vnorm(b), k = vendorNames(a); if (k.length && k.join() === vendorNames(b).join()) return true; return !!x && !!y && (x === y || x.startsWith(y + ' ') || y.startsWith(x + ' ') || (x.split(' ')[0] === y.split(' ')[0] && x.split(' ')[0].length >= 4)); };
+const sameVendor = (a, b) => { const x = vnorm(a), y = vnorm(b), k = vendorNames(a); if (k.length && k.join() === vendorNames(b).join()) return true; return !!x && !!y && (x === y || x.startsWith(y + ' ') || y.startsWith(x + ' ') || (x.split(' ')[0] === y.split(' ')[0] && x.split(' ')[0].length >= 4 && !/^(southern|macon|savannah|georgia|american|united|national|general|central|coastal|atlantic|standard|industrial|supply|first|north|south|east|west)$/.test(x.split(' ')[0]))); };
 const invAmt = r => { const t = String(r.amount == null ? '' : r.amount).replace(/[$,\s]/g, '').replace(/^\((.*)\)$/, '-$1'); return t === '' || !isFinite(Number(t)) ? null : r2(Number(t)); };
 const invQ = () => A.invq || (A.invq = []);
 window.addEventListener('beforeunload', ev => { if (invQ().some(r => !r.out)) { ev.preventDefault(); ev.returnValue = ''; } });
@@ -785,7 +800,7 @@ function viewInvoices() {
   const need = invNeed(), f = A.iv || (A.iv = { show: '', q: '' }); if (!f.show || (f.show === 'need' && !need.length)) f.show = need.length ? 'need' : 'new';
   const pn = x => (D.pos.find(p => p.id === x.po_id) || {}).po_no || '', t = f.q.toLowerCase().trim(), base = f.show === 'need' ? need : f.show === 'new' ? D.inv.filter(x => x.file_path) : D.inv;
   const rows = base.filter(x => !t || [x.invoice_no, invName(x), pn(x), Number(x.amount || 0).toFixed(2)].join(' ').toLowerCase().includes(t) || (invNo(t) && invNo(x.invoice_no).includes(invNo(t)))).sort((a, b) => f.show === 'all' ? String(b.inv_date || '').localeCompare(String(a.inv_date || '')) : String(b.created_at).localeCompare(String(a.created_at)));
-  $('#view').innerHTML = `<div class="card"><h2 style="margin:0 0 6px">Invoices</h2>
+  $('#view').innerHTML = `<div class="card"><div class="row" style="align-items:center;margin-bottom:6px"><h2 style="margin:0" class="grow">Invoices</h2>${impBtn()}</div>
       <p class="small muted" style="margin:0 0 10px">Drop in vendor invoices. ${D.ai.has_key ? 'The reader finds the PO number and amount, and you check them before anything is saved.' : 'Type in the PO and amount, then save.'} It tells you if you already have one or if it goes over the PO.</p>
       ${invDrop('iq-drop')}<div id="iq"></div></div>
     <div class="card"><div class="row" style="align-items:center"><select id="iv-show" style="width:auto"><option value="need" ${f.show === 'need' ? 'selected' : ''}>Need a PO (${need.length})</option><option value="new" ${f.show === 'new' ? 'selected' : ''}>Added here</option><option value="all" ${f.show === 'all' ? 'selected' : ''}>All invoices (${D.inv.length.toLocaleString()})</option></select><input id="iv-q" class="grow" placeholder="Search invoice, vendor, PO or amount" value="${esc(f.q)}"></div>
@@ -1537,7 +1552,7 @@ function viewGc() {
   const sumOf = (list, st) => r2(list.filter(is(st)).reduce((a, c) => a + gcTotal(c), 0)), dollars = st => list => money(sumOf(list, st));
   $('#view').innerHTML = `<div class="card"><div class="row">
       ${all ? '<div><h1 style="margin:0">Change orders by job</h1><div class="small muted">Click a job to see its change orders.</div></div>' : `<div><button type="button" class="sec sm" id="g-jobs">← All jobs</button><h1 style="margin:8px 0 0">${f.job === 'all' ? 'Every job' : esc(jobLabel(f.job))}</h1></div>`}
-      <span class="grow"></span><input type="file" id="g-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="g-imp" title="Brings in change orders from a file, keeping their numbers">Import…</button><button type="button" class="sec" id="g-dates" title="The contract end date for each job, printed on every change order request">Contract end dates</button><button type="button" class="sec" id="g-csv">Download log (CSV)</button><button type="button" class="sec" id="g-print">Print log</button><button type="button" id="g-new">+ New change order</button></div>
+      <span class="grow"></span>${impBtn()}<button type="button" class="sec" id="g-dates" title="The contract end date for each job, printed on every change order request">Contract end dates</button><button type="button" class="sec" id="g-csv">Download log (CSV)</button><button type="button" class="sec" id="g-print">Print log</button><button type="button" id="g-new">+ New change order</button></div>
       ${all ? '' : `<div class="row" style="gap:6px;margin-top:12px">${Object.entries(shows).map(([k, v]) => `<button type="button" class="${f.status === k ? '' : 'sec'} sm" data-gshow="${k}">${v[0]} (${inJob.filter(v[1]).length})</button>`).join('')}</div>`}</div>
     <div class="card">${all && D.gc.length ? jobTable(jobsWith, [['Change orders', () => true], ['Approved', is('approved'), 'ok'], ['Pending', is('pending'), 'warn'], ['Estimates', is('estimate'), 'blue'], ['Rejected', is('rejected'), 'bad'], ['Approved $', dollars('approved')], ['Pending $', dollars('pending')]], D.gc)
       : `${all ? '' : `<div class="row" style="gap:24px;margin-bottom:8px">${[['Approved', 'approved'], ['Pending', 'pending'], ['Estimates', 'estimate'], ['Rejected', 'rejected']].map(([l, k]) => `<div><div class="small muted">${l}</div><b>${money(sumOf(inJob, k))}</b></div>`).join('')}</div>`}
@@ -1549,8 +1564,6 @@ function viewGc() {
   const logRows = () => [['Job', 'CO no', 'Title', 'Date', 'Status', "GC's no", 'Reason', 'Schedule days', 'Price subtotal', 'Overhead', 'Total price', 'Our cost', 'Profit']].concat(rows.map(c => { const t = gcTotals(gcLines(c.id), c.overhead_pct);
     return [jobLabel(c.job_id), c.co_no, c.title, mdy(c.co_date), GC_STATUS[c.status][0], c.gc_ref || '', c.reason || '', c.sched_days || '', t.price.toFixed(2), t.oh.toFixed(2), t.total.toFixed(2), t.cost.toFixed(2), t.profit.toFixed(2)]; }));
   $('#g-csv').onclick = () => download(`change-order-log-${today()}.csv`, csvText(logRows())); $('#g-dates').onclick = () => gcDates();
-  $('#g-imp').onclick = () => { $('#g-imp-file').value = ''; $('#g-imp-file').click(); };
-  $('#g-imp-file').onchange = async ev => { const fl = ev.target.files[0]; if (!fl) return; let list; try { list = JSON.parse(await fl.text()); if (!Array.isArray(list)) throw 0; } catch (e) { return toast('That file is not a change order import file.', 'bad', 5000); } gcImport(list); };
   $('#g-print').onclick = () => { const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad', 5000); const lr = logRows();
     w.document.write(`<!DOCTYPE html><html><head><title>Change order log</title><style>body{font-family:Arial,Helvetica,sans-serif;font-size:12px;margin:24px}table{border-collapse:collapse;width:100%}th,td{border-bottom:1px solid #ccc;padding:5px 6px;text-align:left}th{background:#1A4780;color:#fff}.r{text-align:right}</style></head><body>
       <h2 style="color:#1A4780;margin:0 0 4px">Change order log</h2><div>${esc(S().company.split('\n')[0])} · ${job(f.job).id ? 'Job ' + esc(jobLabel(f.job)) : 'All jobs'}${f.status ? ' · ' + GC_STATUS[f.status][0] : ''} · ${mdy(today())}</div>
@@ -1743,7 +1756,7 @@ function viewSub() {
   let last = '';
   $('#view').innerHTML = `<div class="card"><div class="row">
       ${all ? '<div class="grow"><h1 style="margin:0">Submittals by job</h1><div class="small muted">Click a job to see its submittals.</div></div>' : `<div><button type="button" class="sec sm" id="s-jobs">← All jobs</button><h1 style="margin:8px 0 0">${f.job === 'all' ? 'Every job' : esc(jobLabel(f.job))}</h1></div><div class="grow"><label>Search</label><input id="s-q" placeholder="Item, spec section, GC or govt number, vendor" value="${esc(f.q)}"></div>`}
-      ${!all && f.job !== 'all' && D.dbv >= 52 ? '<button type="button" class="sec" id="s-fpdf" title="Copies of the specs and approved submittals that foremen can open on their phone">PDFs for foremen…</button>' : ''}<input type="file" id="s-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="s-imp" title="Brings in a job's submittal list from a file">Import…</button><button type="button" class="sec" id="s-csv">Download log (CSV)</button><button type="button" class="sec" id="s-print">Print log</button><button type="button" id="s-new">+ New submittal</button></div>
+      ${!all && f.job !== 'all' && D.dbv >= 52 ? '<button type="button" class="sec" id="s-fpdf" title="Copies of the specs and approved submittals that foremen can open on their phone">PDFs for foremen…</button>' : ''}${impBtn()}<button type="button" class="sec" id="s-csv">Download log (CSV)</button><button type="button" class="sec" id="s-print">Print log</button><button type="button" id="s-new">+ New submittal</button></div>
       ${all && D.dbv >= 51 ? `<p class="small" style="margin:10px 0 0">Foremen can look, but not change anything, at <b>${esc(location.origin + location.pathname.replace(/[^/]*$/, ''))}submittals</b> <button type="button" class="sec sm" id="s-flink">Copy link</button> <span class="muted">They sign in with the last 4 of their SSN and their PIN, and must be ticked as Foreman in the employee list.</span></p>` : ''}
       ${!all && inJob.length ? `<div class="row" style="gap:6px;margin-top:12px">${Object.entries(shows).map(([k, v]) => chip(k, v[0], inJob.filter(v[1]).length)).join('')}</div><div class="row" style="gap:6px;margin-top:8px">${Object.entries(SUB_ST).filter(([k]) => by(k)).map(([k, v]) => chip(k, v[0], by(k), v)).join('')}</div>
       <div class="small muted" style="margin-top:10px"><b>${done} of ${mine.length}</b> of ours approved</div><div style="height:10px;border-radius:9px;overflow:hidden;display:flex;background:#e2e8f0;margin-top:3px">${['approved', 'resubmit', 'submitted', 'with_gc', 'disapproved'].map(k => `<span style="width:${mine.length ? 100 * by(k) / mine.length : 0}%;background:${SUB_ST[k][1]}" title="${SUB_ST[k][0]}: ${by(k)}"></span>`).join('')}</div>` : ''}
@@ -1764,8 +1777,6 @@ function viewSub() {
       <script>setTimeout(function(){print()},300)<\/script></body></html>`); w.document.close(); };
   if ($('#s-fpdf')) $('#s-fpdf').onclick = () => foremanPdfs(f.job);
   if ($('#s-flink')) $('#s-flink').onclick = async () => { try { await navigator.clipboard.writeText(location.origin + location.pathname.replace(/[^/]*$/, '') + 'submittals'); toast('Link copied', 'ok'); } catch (e) { toast('Could not copy. Select the link and copy it.', 'bad', 5000); } };
-  $('#s-imp').onclick = () => { $('#s-imp-file').value = ''; $('#s-imp-file').click(); };
-  $('#s-imp-file').onchange = async ev => { const fl = ev.target.files[0]; if (!fl) return; let list; try { list = JSON.parse(await fl.text()); if (!Array.isArray(list) || !list.length || list.some(x => !x || !x.spec || x.item == null || !x.title)) throw 0; } catch (e) { return toast('That file is not a submittal import file.', 'bad', 5000); } subImport(list); };
   if ($('#s-load')) $('#s-load').onclick = () => subLoad(miss);
   $('#s-new').onclick = () => subNew(f.job === 'all' ? '' : f.job);
 }
@@ -2000,7 +2011,7 @@ function viewRfi() {
   const rows = inJob.filter(shows[f.show][1]).sort((a, b) => (job(a.job_id).code || '').localeCompare(job(b.job_id).code || '', undefined, { numeric: true }) || rfiSort(a, b)), jobsWith = [...new Set(D.rfi.map(r => r.job_id))];
   $('#view').innerHTML = `<div class="card"><div class="row">
       ${all ? '<div><h1 style="margin:0">RFIs by job</h1><div class="small muted">Click a job to see its RFIs.</div></div>' : `<div><button type="button" class="sec sm" id="r-jobs">← All jobs</button><h1 style="margin:8px 0 0">${f.job === 'all' ? 'Every job' : esc(jobLabel(f.job))}</h1></div>`}
-      <span class="grow"></span><input type="file" id="r-imp-file" accept=".json,application/json" hidden><button type="button" class="sec" id="r-imp" title="Brings in RFIs from a file, keeping their numbers">Import…</button><button type="button" class="sec" id="r-csv">Download log (CSV)</button><button type="button" class="sec" id="r-print">Print log</button><button type="button" id="r-new">+ New RFI</button></div>
+      <span class="grow"></span>${impBtn()}<button type="button" class="sec" id="r-csv">Download log (CSV)</button><button type="button" class="sec" id="r-print">Print log</button><button type="button" id="r-new">+ New RFI</button></div>
       ${all ? '' : `<div class="row" style="gap:6px;margin-top:12px">${Object.entries(shows).map(([k, v]) => `<button type="button" class="${f.show === k ? '' : 'sec'} sm" data-show="${k}">${v[0]} (${inJob.filter(v[1]).length})</button>`).join('')}</div>`}</div>
     <div class="card">${all && D.rfi.length ? jobTable(jobsWith, [['RFIs', () => true], ['Open', rfiIsOpen, 'blue'], ['Overdue', rfiLate, 'bad'], ['Answered', r => r.status === 'answered', 'ok'], ['Drafts', r => r.status === 'draft', 'warn']], D.rfi) : rows.length ? `<div class="tablewrap"><table><tr>${f.job === 'all' ? '<th>Job</th>' : ''}<th>RFI no</th><th>Title</th><th>Date</th><th>Respond by</th><th>GC's no</th><th>From</th><th>Status</th></tr>
         ${rows.map(r => `<tr class="click" data-rfi="${r.id}">${f.job === 'all' ? `<td>${esc(jobLabel(r.job_id))}</td>` : ''}<td>${r.rfi_no == null ? '<span class="small muted" title="The GC wrote this one, so it has only their number">GC\'s</span>' : `<b>${r.rfi_no}</b>`}</td><td>${esc(r.title)}${D.rfif.some(x => x.rfi_id === r.id) ? ' <span title="Has documents">📎</span>' : ''}</td><td>${mdy(r.rfi_date)}</td><td>${mdy(r.due_date)}</td><td>${esc(r.gc_ref || '')}</td><td>${esc(r.sent_from || '')}</td><td>${rfiPill(r)}</td></tr>`).join('')}</table></div>`
@@ -2015,8 +2026,6 @@ function viewRfi() {
       <h2 style="color:#1A4780;margin:0 0 4px">RFI log</h2><div>${esc(S().company.split('\n')[0])} · ${job(f.job).id ? 'Job ' + esc(jobLabel(f.job)) : 'All jobs'}${f.show ? ' · ' + shows[f.show][0] : ''} · ${mdy(today())}</div>
       <table style="margin-top:10px"><tr>${lr[0].slice(0, 9).map(h => `<th>${esc(h)}</th>`).join('')}</tr>${lr.slice(1).map(r => `<tr>${r.slice(0, 9).map(v => `<td>${esc(v)}</td>`).join('')}</tr>`).join('')}</table>
       <script>setTimeout(function(){print()},300)<\/script></body></html>`); w.document.close(); };
-  $('#r-imp').onclick = () => { $('#r-imp-file').value = ''; $('#r-imp-file').click(); };
-  $('#r-imp-file').onchange = async ev => { const fl = ev.target.files[0]; if (!fl) return; let list; try { list = JSON.parse(await fl.text()); if (!Array.isArray(list) || !list.length || list.some(x => x == null || (x.rfi_no == null && !x.gc_ref))) throw 0; } catch (e) { return toast('That file is not an RFI import file.', 'bad', 5000); } rfiImport(list); };
   $('#r-new').onclick = () => { const m = modal(`<h2>New RFI</h2><label>Job</label><select id="rn-job"><option value="">Choose the job</option>${D.jobs.filter(j => j.active).map(j => `<option value="${j.id}" ${f.job === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select>
       <label>Title</label><input id="rn-title" maxlength="200" placeholder="e.g. Louver sizes on MD401"><div class="small muted" id="rn-no"></div><div class="err" id="rn-err"></div>
       <div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button><button type="button" id="rn-go">Create</button></div>`);
@@ -2178,7 +2187,7 @@ function viewJobs() {
   if (f.job && job(f.job).id) return viewJob(f);
   const list = D.jobs.map(j => ({ j, x: jobStuff(j.id) })).filter(r => r.x.any), old = list.filter(r => !r.j.active).length;
   const rows = list.filter(r => r.j.active || f.old).sort((a, b) => (b.j.active ? 1 : 0) - (a.j.active ? 1 : 0) || String(a.j.code).localeCompare(String(b.j.code), undefined, { numeric: true })), n = v => v || '<span class="muted">0</span>';
-  $('#view').innerHTML = `<div class="card"><div class="row"><div class="grow"><h1 style="margin:0">Jobs</h1><div class="small muted">Click a job to see its POs, change orders, RFIs, submittals and invoices together.</div></div>${old ? `<label style="font-weight:400;margin:0"><input type="checkbox" id="j-old" ${f.old ? 'checked' : ''}> Show inactive jobs (${old})</label>` : ''}</div></div>
+  $('#view').innerHTML = `<div class="card"><div class="row"><div class="grow"><h1 style="margin:0">Jobs</h1><div class="small muted">Click a job to see its POs, change orders, RFIs, submittals and invoices together.</div></div>${impBtn()}${old ? `<label style="font-weight:400;margin:0"><input type="checkbox" id="j-old" ${f.old ? 'checked' : ''}> Show inactive jobs (${old})</label>` : ''}</div></div>
     <div class="card">${rows.length ? `<div class="tablewrap"><table><tr><th>Job</th><th class="num">Needs a look</th><th class="num">POs</th><th class="num">On POs $</th><th class="num">COs approved $</th><th class="num">COs pending $</th><th class="num">Open RFIs</th><th class="num">Submittals approved</th><th></th></tr>
       ${rows.map(({ j, x }) => `<tr class="click" data-job="${j.id}"><td><b style="color:var(--brand)">${esc(jobLabel(j.id))}</b>${j.active ? '' : ' <span class="small muted">(inactive)</span>'}</td><td class="num">${x.look.length ? `<span class="pill ${x.look.some(l => l[5] === 'bad') ? 'bad' : 'warn'}">${x.look.length}</span>` : n(0)}</td><td class="num">${n(x.pos.length)}</td><td class="num">${money(x.spent)}</td><td class="num">${money(x.appr)}</td><td class="num">${money(x.pend)}</td><td class="num">${n(x.rfi.filter(rfiIsOpen).length)}</td><td class="num" style="white-space:nowrap">${x.ours.length ? `${x.done} of ${x.ours.length}` : ''}</td><td class="num muted">›</td></tr>`).join('')}</table></div>` : '<p class="muted">Nothing on any active job yet.</p>'}</div>`;
   if ($('#j-old')) $('#j-old').onchange = () => { f.old = $('#j-old').checked; render(); };
