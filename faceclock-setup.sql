@@ -3665,8 +3665,41 @@ end $$;
 revoke all on function public.po_text_find(text) from public, anon;
 grant execute on function public.po_text_find(text) to authenticated;
 
+-- ===== Version 3.13: files copied from Project HQ, as links to the shared drive =====
+create table if not exists public.phq_files (
+  id uuid primary key default gen_random_uuid(),
+  job_id uuid not null references public.jobs(id) on delete cascade,
+  po_id uuid references public.pos(id) on delete set null,
+  kind text not null,
+  sort int not null default 0,
+  folder text, title text, doc_date date, who text, notes text, name text,
+  url text check (url is null or url ~* '^https://'),
+  size bigint
+);
+create index if not exists phq_files_job on public.phq_files (job_id);
+create index if not exists phq_files_po on public.phq_files (po_id) where po_id is not null;
+alter table public.phq_files enable row level security;
+drop policy if exists fc_admin_all on public.phq_files;
+create policy fc_admin_all on public.phq_files for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin());
+revoke all on public.phq_files from anon;
+grant select, insert, update, delete on public.phq_files to authenticated;
+
+create or replace function public.phq_find(p_q text) returns setof public.phq_files
+language plpgsql stable security definer set search_path = public as $$
+declare v_q text := lower(trim(left(coalesce(p_q, ''), 80))); v_n text := regexp_replace(lower(left(coalesce(p_q, ''), 80)), '[^a-z0-9]', '', 'g');
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  if length(v_q) < 3 then return; end if;
+  return query select f.* from public.phq_files f
+    where position(v_q in lower(concat_ws(' ', f.name, f.title, f.notes, f.who))) > 0
+       or (length(v_n) >= 4 and v_n ~ '[0-9]' and position(v_n in regexp_replace(lower(coalesce(f.name, '')), '[^a-z0-9]', '', 'g')) > 0)
+    order by f.sort limit 200;
+end $$;
+revoke all on function public.phq_find(text) from public, anon;
+grant execute on function public.phq_find(text) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 56 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 57 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.

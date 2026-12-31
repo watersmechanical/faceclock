@@ -291,7 +291,7 @@ function viewList() {
   $('#f-q').oninput = () => { A.listN = 0; f.q = $('#f-q').value; draw(); };
   $('#f-st').onchange = () => { f.status = $('#f-st').value; draw(); }; $('#f-job').onchange = () => { f.job = $('#f-job').value; draw(); };
   if ($('#po-imp')) { $('#po-imp').onclick = () => $('#po-imp-file').click();
-    $('#po-imp-file').onchange = async ev => { const fl = ev.target.files[0]; ev.target.value = ''; if (!fl) return; let x; try { x = JSON.parse(await fl.text()); if (x.type === 'po-text' && Array.isArray(x.pages)) return txImport(x.pages); if (x.type === 'po-invoices' && Array.isArray(x.invoices) && x.invoices.length) return invImport(x.invoices, x.remove); if (x.type !== 'phq-pos' || !Array.isArray(x.pos) || !x.pos.length) throw 0; } catch (e) { return toast('That file is not a PO import file.', 'bad', 5000); } poImport(x.pos); }; }
+    $('#po-imp-file').onchange = async ev => { const fl = ev.target.files[0]; ev.target.value = ''; if (!fl) return; let x; try { x = JSON.parse(await fl.text()); if (x.type === 'phq-files' && Array.isArray(x.files)) return phqImport(x.files); if (x.type === 'po-text' && Array.isArray(x.pages)) return txImport(x.pages); if (x.type === 'po-invoices' && Array.isArray(x.invoices) && x.invoices.length) return invImport(x.invoices, x.remove); if (x.type !== 'phq-pos' || !Array.isArray(x.pos) || !x.pos.length) throw 0; } catch (e) { return toast('That file is not a PO import file.', 'bad', 5000); } poImport(x.pos); }; }
   $('#new-po').onclick = () => newPo('po'); $('#new-sub').onclick = () => newPo('sub');
   draw();
 }
@@ -827,10 +827,11 @@ function docsCard(po, coNo) {
     <div class="row" style="gap:10px;margin-bottom:10px"><button type="button" class="drop grow" id="doc-drop"><b>Drag documents here</b><br><span class="small">or click to choose</span></button>${coNo === 0 ? '<button type="button" class="drop grow" id="doc-tk"><b>Drag delivery tickets here</b><br><span class="small">or click to choose</span></button>' : ''}</div>
     ${files.length ? `<table>${files.map(f => `<tr><td><a href="#" data-open="${f.id}"><b>${esc(f.name)}</b></a></td><td class="small muted">${fileSize(f.size)}</td><td class="small muted">${esc(String(f.uploaded_by || '').split('@')[0])} ${mdy(f.uploaded_at)}</td><td class="num"><button type="button" class="ghost sm" data-rm="${f.id}">Remove</button></td></tr>`).join('')}</table>` : '<p class="muted" style="margin:0">Nothing attached yet.</p>'}
     ${coNo === 0 && ticketsOf(po.id).length ? `<h3>Delivery tickets</h3>${ticketsOf(po.id).map(t => `<div class="small" style="margin:4px 0">${esc(stamp(t.created_at))} · ${esc(t.employee_name || '')} · ${t.problem ? '<span class="pill warn">Missing or damaged</span>' : 'Everything arrived'}${t.note ? ' · ' + esc(t.note) : ''} · <a href="#" data-tkv="${t.id}">View</a></div>`).join('')}` : ''}
-    <div class="err" id="doc-err"></div></div>`;
+    ${coNo === 0 ? '<div id="phq-po"></div>' : ''}<div class="err" id="doc-err"></div></div>`;
 }
 function wireDocs(po, coNo) {
   if (!$('#docs')) return;
+  if (coNo === 0) phqPo(po.id);
   const err = t => { $('#doc-err').textContent = t || ''; };
   $('#doc-add').onclick = () => $('#doc-file').click();
   $$('[data-tkv]').forEach(a => a.onclick = ev => { ev.preventDefault(); viewTicket(D.tickets.find(t => t.id === a.dataset.tkv)); });
@@ -2176,8 +2177,46 @@ function viewJobs() {
     <div class="card">${rows.length ? `<div class="tablewrap"><table><tr><th>Job</th><th class="num">Needs a look</th><th class="num">POs</th><th class="num">On POs $</th><th class="num">COs approved $</th><th class="num">COs pending $</th><th class="num">Open RFIs</th><th class="num">Submittals approved</th><th></th></tr>
       ${rows.map(({ j, x }) => `<tr class="click" data-job="${j.id}"><td><b style="color:var(--brand)">${esc(jobLabel(j.id))}</b>${j.active ? '' : ' <span class="small muted">(inactive)</span>'}</td><td class="num">${x.look.length ? `<span class="pill ${x.look.some(l => l[5] === 'bad') ? 'bad' : 'warn'}">${x.look.length}</span>` : n(0)}</td><td class="num">${n(x.pos.length)}</td><td class="num">${money(x.spent)}</td><td class="num">${money(x.appr)}</td><td class="num">${money(x.pend)}</td><td class="num">${n(x.rfi.filter(rfiIsOpen).length)}</td><td class="num" style="white-space:nowrap">${x.ours.length ? `${x.done} of ${x.ours.length}` : ''}</td><td class="num muted">›</td></tr>`).join('')}</table></div>` : '<p class="muted">Nothing on any active job yet.</p>'}</div>`;
   if ($('#j-old')) $('#j-old').onchange = () => { f.old = $('#j-old').checked; render(); };
+  if (D.dbv >= 57) { $('#view').insertAdjacentHTML('beforeend', '<div class="card"><h2 style="margin:0 0 6px">Find a Project HQ file</h2><input id="phq-aq" placeholder="Invoice number, file name, or words from a daily report"><div id="phq-ar" style="margin-top:8px"></div></div>'); phqAll(); }
   $$('[data-job]').forEach(tr => tr.onclick = () => { f.job = tr.dataset.job; f.more = {}; render(); window.scrollTo(0, 0); });
 }
+/* ---------- files copied from Project HQ: links to the shared drive, read only when a job or PO is opened ---------- */
+const PHQ_KIND = [['daily', 'Daily reports'], ['po', 'PO attachments'], ['invoice', 'Supplier invoices'], ['submittal', 'Submittals'], ['drawing', 'Drawings and specs'], ['co', 'Change orders'], ['rfi', 'RFIs'], ['photo', 'Photos'], ['email', 'Email attachments'], ['other', 'Other']];
+const phqName = k => (PHQ_KIND.find(x => x[0] === k) || ['', 'Other'])[1];
+const PHQ = { jobs: new Map() };
+async function phqLoad(job) { if (!PHQ.jobs.has(job)) { const r = await pages(() => sb.from('phq_files').select('*').eq('job_id', job).order('kind').order('sort').order('id')); if (r.error) throw r.error; PHQ.jobs.set(job, r.data); } return PHQ.jobs.get(job); }
+const phqLink = x => invLink(x.url) ? `<a href="${esc(invLink(x.url))}" target="_blank" rel="noopener">${esc(x.name)}</a>` : esc(x.name || '');
+function phqFill(f) {
+  const box = $('#j-phq'); if (!box) return; const job = f.job;
+  phqLoad(job).then(all => { if (!$('#j-phq') || f.job !== job) return; if (!all.length) { box.innerHTML = ''; return; } phqDraw(box, all, f); }, e => { if ($('#j-phq')) box.innerHTML = `<div class="card"><h2 style="margin:0">Files from Project HQ</h2><div class="err">${esc(errMsg(e))}</div></div>`; });
+}
+function phqDraw(box, all, f) {
+  const g = f.phq && f.phq.job === f.job ? f.phq : (f.phq = { job: f.job, kind: '', q: '', n: 20 }), cnt = groupBy(all.filter(x => x.name), 'kind'), kinds = PHQ_KIND.filter(k => cnt.has(k[0]) || all.some(x => x.kind === k[0])); if (!kinds.some(k => k[0] === g.kind)) g.kind = kinds[0][0];
+  box.innerHTML = `<div class="card jsec" style="--c:#475569"><div class="row" style="align-items:center"><h2 style="margin:0">Files from Project HQ (${all.filter(x => x.name).length.toLocaleString()})</h2><span class="small muted grow">These open from the shared drive. Sign in to the company's Microsoft account to see them.</span></div>
+    <div class="row" style="gap:6px;margin:10px 0">${kinds.map(k => `<button type="button" class="${g.kind === k[0] && !g.q ? '' : 'sec '}sm" data-phk="${k[0]}">${k[1]} (${(cnt.get(k[0]) || []).length.toLocaleString()})</button>`).join('')}</div>
+    <input id="phq-q" placeholder="Search this job's files, titles and daily report notes" value="${esc(g.q)}"><div id="phq-list" style="margin-top:8px"></div></div>`;
+  const list = () => { const q = g.q.trim().toLowerCase(), nq = invNo(q), rows = all.filter(x => q ? [x.name, x.title, x.notes, x.who, x.folder].some(v => String(v || '').toLowerCase().includes(q)) || (nq.length >= 4 && invNo(x.name).includes(nq)) : x.kind === g.kind), by = [...groupBy(rows.map(x => ({ ...x, _k: x.kind + '|' + x.folder })), '_k').values()], show = by.slice(0, g.n);
+    $('#phq-list').innerHTML = rows.length ? show.map(a => { const h = a[0], files = a.filter(x => x.name), many = files.length > 12 && !q; return `<div style="border-top:1px solid var(--line);padding:8px 0"><div><b>${esc(q ? phqName(h.kind) + ' ' : '')}${esc(h.folder || 'Files')}</b>${h.doc_date ? ` · ${mdy(h.doc_date)}` : ''}${h.title ? ` · ${esc(h.title)}` : ''}${h.who ? ` <span class="small muted">${esc(h.who)}</span>` : ''}</div>${h.notes ? `<div class="small" style="white-space:pre-line;margin:2px 0">${esc(h.notes)}</div>` : ''}${many ? `<details><summary class="small">${files.length} files</summary>` : ''}<div class="small" style="line-height:1.8;overflow-wrap:anywhere">${files.map(phqLink).join(' · ') || '<span class="muted">No files, just the note.</span>'}</div>${many ? '</details>' : ''}</div>`; }).join('') + (by.length > show.length ? `<button type="button" class="ghost" id="phq-more">Show more (${(by.length - show.length).toLocaleString()} left)</button>` : '') : '<p class="muted small">Nothing matches that.</p>';
+    if ($('#phq-more')) $('#phq-more').onclick = () => { g.n += 50; list(); }; };
+  list(); $('#phq-q').oninput = () => { g.q = $('#phq-q').value; g.n = 20; list(); }; $$('[data-phk]', box).forEach(b => b.onclick = () => { g.kind = b.dataset.phk; g.q = ''; g.n = 20; phqDraw(box, all, f); });
+}
+async function phqPo(id) { const h = $('#phq-po'); if (!h || D.dbv < 57) return; const r = await sb.from('phq_files').select('*').eq('po_id', id).order('sort').order('id'); const b = $('#phq-po'); if (!b || r.error || !r.data.length) return; b.innerHTML = `<h3>From Project HQ</h3><div class="small" style="line-height:1.9;overflow-wrap:anywhere">${r.data.map(phqLink).join('<br>')}</div>`; }
+// Every job at once, from the Jobs page
+function phqAll() {
+  const q0 = $('#phq-aq'); if (!q0) return; let t, last = '';
+  q0.oninput = () => { clearTimeout(t); t = setTimeout(async () => { const q = q0.value.trim(), out = $('#phq-ar'); last = q; if (q.length < 3) { out.innerHTML = ''; return; } out.innerHTML = '<p class="muted small">Looking…</p>';
+    const r = await sb.rpc('phq_find', { p_q: q }); if (last !== q || !$('#phq-ar')) return; if (r.error) { out.innerHTML = `<div class="err">${esc(errMsg(r.error))}</div>`; return; }
+    out.innerHTML = r.data.length ? `<div class="tablewrap"><table><tr><th>File</th><th>Job</th><th>Where</th><th>Date</th></tr>${r.data.map(x => `<tr><td>${phqLink(x)}${x.title ? `<div class="small muted">${esc(x.title)}</div>` : ''}</td><td>${esc(jobLabel(x.job_id))}</td><td>${esc(phqName(x.kind))} ${esc(x.folder || '')}</td><td>${mdy(x.doc_date)}</td></tr>`).join('')}</table></div>${r.data.length >= 200 ? '<p class="small muted">Showing the first 200. Type more to narrow it down.</p>' : ''}` : '<p class="muted small">Nothing matches that.</p>'; }, 350); };
+}
+function phqImport(list) {
+  if (D.dbv < 57) return toast('Tap the yellow bar at the top of this page first.', 'bad', 6000);
+  const jb = new Map(D.jobs.map(j => [String(j.code).trim(), j.id])), pb = new Map(D.pos.map(p => [String(p.po_no).trim(), p.id])), rows = list.filter(x => x && jb.has(String(x.job)) && (!x.url || invLink(x.url))).map((x, i) => ({ job_id: jb.get(String(x.job)), po_id: x.po && pb.get(String(x.po)) || null, kind: PHQ_KIND.some(k => k[0] === x.kind) ? x.kind : 'other', sort: i, folder: x.folder || null, title: x.title || null, doc_date: x.date || null, who: x.who || null, notes: x.notes || null, name: x.name || null, url: x.url || null, size: x.size || null })), no = [...new Set(list.filter(x => x && !jb.has(String(x.job))).map(x => x.job))], pn = rows.filter(x => x.po_id).length;
+  const m = modal(`<h2>Bring in the Project HQ files</h2><p>This adds links to <b>${rows.filter(x => x.name).length.toLocaleString()}</b> files on <b>${new Set(rows.map(x => x.job_id)).size}</b> jobs. <b>${pn.toLocaleString()}</b> of them also show on their POs. The files stay on the shared drive, so this uses almost none of your storage.</p>${no.length ? `<p class="small" style="color:var(--warn)">Left out because these jobs are not in the program: ${esc(no.join(', '))}.</p>` : ''}<div class="err" id="ph-err"></div><div class="row" style="justify-content:flex-end"><button type="button" class="sec" data-close>Cancel</button>${rows.length ? '<button type="button" id="ph-go">Add them</button>' : ''}</div>`);
+  if (rows.length) $('#ph-go', m.el).onclick = async () => { const b = $('#ph-go', m.el); b.disabled = true;
+    try { if (!phqImport.at) must(await sb.from('phq_files').delete().gte('sort', 0)); for (let i = phqImport.at || 0; i < rows.length; i += 200) { b.textContent = `Adding ${Math.min(i + 200, rows.length).toLocaleString()} of ${rows.length.toLocaleString()}…`; must(await sb.from('phq_files').insert(rows.slice(i, i + 200))); phqImport.at = i + 200; }
+      phqImport.at = 0; PHQ.jobs.clear(); m.close(); render(); toast('The Project HQ files are in. Open a job to see them.', 'ok', 6000); } catch (e) { $('#ph-err', m.el).textContent = errMsg(e); b.disabled = false; b.textContent = 'Try the rest again'; } };
+}
+
 function viewJob(f) {
   const x = jobStuff(f.job), j = job(f.job), LIM = 8, end = gcDate(f.job);
   const tile = (l, v, s) => `<div class="tile"><div class="small muted">${l}</div><b>${v}</b><div class="small muted">${s || '&nbsp;'}</div></div>`;
@@ -2195,7 +2234,8 @@ function viewJob(f) {
     ${sec('gc', 'Change orders', '#7c3aed', gc, ['CO no', 'Title', 'Date', "GC's no", '$Total', 'Status'], c => tr('gc', c.id, [`<b>${c.co_no}</b>`, esc(c.title), mdy(c.co_date), esc(c.gc_ref || ''), [money(gcTotal(c))], gcPill(c)]), '', 'gc')}
     ${sec('rfi', 'RFIs', '#0891b2', rfi, ['RFI', 'Title', 'Date', 'Respond by', "GC's no", 'Status'], r => tr('rfi', r.id, [`<b>${r.rfi_no == null ? "GC's" : r.rfi_no}</b>`, esc(r.title), mdy(r.rfi_date), mdy(r.due_date), esc(r.gc_ref || ''), rfiPill(r)]), '', 'rfi')}
     ${sec('sub', 'Submittals', '#be185d', sub, ['Spec', 'Item', 'Submittal', 'Sent', 'Due back', 'Status'], s => tr('sub', s.id, [`<b style="white-space:nowrap">${esc(s.spec)}</b>`, esc(s.item), esc(s.title), mdy(s.sent_on), subOpen(s) ? mdy(s.due_on) : '', subPill(s)]), x.sub.length > x.ours.length ? `${x.sub.length - x.ours.length} not ours or not applicable left out` : '', 'sub')}
-    ${sec('inv', 'Invoices', '#d97706', inv, ['Invoice', 'Date', 'Vendor', 'PO no', '$Amount', ''], v => { const p = x.pos.find(q => q.id === v.po_id); return `<tr><td><b>${esc(v.invoice_no)}</b></td><td>${mdy(v.inv_date)}</td><td>${esc(v.vendor || vendor(p.vendor_id).name || '')}</td><td>${esc(p.po_no)}</td><td class="num">${v.amount == null ? '' : money(Number(v.amount))}</td><td>${v.file_path || invLink(v.url) ? invOpen(v, `Open${v.page_no > 1 ? ` (page ${v.page_no})` : ''}`) : ''}</td></tr>`; }, 'matched to this job’s POs')}`;
+    ${sec('inv', 'Invoices', '#d97706', inv, ['Invoice', 'Date', 'Vendor', 'PO no', '$Amount', ''], v => { const p = x.pos.find(q => q.id === v.po_id); return `<tr><td><b>${esc(v.invoice_no)}</b></td><td>${mdy(v.inv_date)}</td><td>${esc(v.vendor || vendor(p.vendor_id).name || '')}</td><td>${esc(p.po_no)}</td><td class="num">${v.amount == null ? '' : money(Number(v.amount))}</td><td>${v.file_path || invLink(v.url) ? invOpen(v, `Open${v.page_no > 1 ? ` (page ${v.page_no})` : ''}`) : ''}</td></tr>`; }, 'matched to this job’s POs')}<div id="j-phq"></div>`;
+  if (D.dbv >= 57) phqFill(f);
   $('#j-back').onclick = () => { f.job = ''; render(); window.scrollTo(0, 0); };
   $$('[data-jmore]').forEach(b => b.onclick = () => { f.more[b.dataset.jmore] = !f.more[b.dataset.jmore]; const y = window.scrollY; render(); window.scrollTo(0, y); });
   $$('[data-jopen]').forEach(t => t.onclick = () => jobOpen(t.dataset.jopen, t.dataset.id));
