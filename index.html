@@ -3807,8 +3807,61 @@ end $$;
 revoke all on function public.phq_find(text) from public, anon;
 grant execute on function public.phq_find(text) to authenticated;
 
+-- ===== Version 3.15: change a PO after it is issued or sent, and keep track of what Foundation was sent =====
+do $$ begin
+  if not exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'pos' and column_name = 'sent_amount') then
+    alter table public.pos add column sent_amount numeric(14,2);
+    -- Until now POs went to Foundation without their sales tax, so that is what Foundation has.
+    update public.pos p set sent_amount = (select coalesce(round(sum(l.amount), 2), 0) from public.po_lines l where l.po_id = p.id and l.co_no = 0)
+      where p.exported_at is not null and not p.imported;
+  end if;
+end $$;
+alter table public.pos add column if not exists amount_log jsonb not null default '[]'::jsonb;
+
+create or replace function public.po_amount(p_po uuid) returns numeric language sql stable security definer set search_path = public as $$
+  select coalesce(round(sum(l.amount), 2), 0) + coalesce(round(sum(l.amount) filter (where l.taxable) * max(p.tax_pct) / 100, 2), 0)
+  from public.pos p left join public.po_lines l on l.po_id = p.id and l.co_no = 0 where p.id = p_po
+$$;
+revoke all on function public.po_amount(uuid) from public, anon;
+
+create or replace function public.po_revise(p_po uuid, p_row jsonb, p_lines jsonb) returns numeric
+language plpgsql security definer set search_path = public as $$
+declare v public.pos; v_old numeric; v_new numeric;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  select * into v from public.pos where id = p_po for update;
+  if v.id is null then raise exception 'That PO was not found.'; end if;
+  if v.status not in ('issued', 'closed') then raise exception 'Only an issued or closed PO can be changed this way.'; end if;
+  if not exists (select 1 from jsonb_array_elements(coalesce(p_lines, '[]'::jsonb)) x where coalesce(trim(x ->> 'description'), '') <> '') then raise exception 'Add at least one item with a description.'; end if;
+  v_old := public.po_amount(p_po);
+  delete from public.po_lines where po_id = p_po and co_no = 0;
+  insert into public.po_lines (po_id, co_no, line_no, item_no, description, qty, um, unit_cost, amount, job_id, phase, cost_code, cost_class, taxable, gl_account)
+  select p_po, 0, row_number() over (order by a.ord), nullif(trim(x.item_no), ''), x.description, coalesce(x.qty, 1), nullif(trim(x.um), ''),
+         coalesce(x.unit_cost, 0), round(coalesce(x.amount, coalesce(x.qty, 1) * coalesce(x.unit_cost, 0)), 2),
+         x.job_id, nullif(trim(x.phase), ''), nullif(trim(x.cost_code), ''), nullif(trim(x.cost_class), ''), coalesce(x.taxable, false), nullif(trim(x.gl_account), '')
+  from jsonb_array_elements(p_lines) with ordinality as a(el, ord)
+       cross join lateral jsonb_to_record(a.el)
+         as x(item_no text, description text, qty numeric, um text, unit_cost numeric, amount numeric, job_id uuid, phase text, cost_code text, cost_class text, taxable boolean, gl_account text)
+  where coalesce(trim(x.description), '') <> '';
+  update public.pos set
+    tax_pct = coalesce((p_row ->> 'tax_pct')::numeric, 0), retainage_pct = coalesce((p_row ->> 'retainage_pct')::numeric, 0),
+    po_date = coalesce((p_row ->> 'po_date')::date, po_date), delivery_date = (p_row ->> 'delivery_date')::date,
+    description = p_row ->> 'description', ship_to = p_row ->> 'ship_to', instructions = p_row ->> 'instructions', terms = p_row ->> 'terms',
+    vendor_id = case when v.exported_at is null then coalesce((p_row ->> 'vendor_id')::uuid, vendor_id) else vendor_id end,
+    job_id = case when v.exported_at is null then (p_row ->> 'job_id')::uuid else job_id end
+  where id = p_po;
+  v_new := public.po_amount(p_po);
+  update public.pos set
+    sent_amount = case when v.exported_at is not null then coalesce(sent_amount, v_old) end,
+    amount_log = amount_log || jsonb_build_object('at', now(), 'by', coalesce(auth.jwt() ->> 'email', ''), 'from', v_old, 'to', v_new)
+  where id = p_po;
+  return v_new;
+end $$;
+revoke all on function public.po_revise(uuid, jsonb, jsonb) from public, anon;
+grant execute on function public.po_revise(uuid, jsonb, jsonb) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 57 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 58 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -3817,7 +3870,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '3.14';
+const APP_VERSION = '3.15';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5773,7 +5826,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday', smwdp: 'SMWDP' };   // employees can only ask for Sick; the office adds the others
-const SCHEMA_VERSION = 57;
+const SCHEMA_VERSION = 58;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);

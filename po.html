@@ -131,6 +131,7 @@ async function loadPos() {
     pages(() => { let q = sb.from('pos').select('*').eq('imported', true); if (!first) q = q.gt('updated_at', HIST.since); return q.order('id'); }), first ? lq(true) : { data: [] }]);
   const live = must(p), lines = strip(must(l)), hist = must(hp);
   if (first) HIST.lines = groupBy(strip(must(hl)).filter(x => x.co_no === 0), 'po_id');
+  if (!first && hist.length) for (let i = 0; i < hist.length; i += 100) { const ids = hist.slice(i, i + 100).map(x => x.id), g = must(await pages(() => sb.from('po_lines').select('*').in('po_id', ids).eq('co_no', 0).order('line_no').order('id'))), by = groupBy(g, 'po_id'); for (const id of ids) HIST.lines.set(id, by.get(id) || []); }
   for (const x of hist) { HIST.pos.set(x.id, x); if (x.updated_at > HIST.since) HIST.since = x.updated_at; }
   for (const x of live) if (HIST.pos.delete(x.id)) HIST.lines.delete(x.id);   // put back in the "Ready to send" list
   const old = [...HIST.pos.values()].sort((a, b) => String(b.po_no).localeCompare(String(a.po_no), undefined, { numeric: true }));
@@ -192,9 +193,19 @@ const jobLabel = id => { const j = job(id); return j.code ? j.code + (j.name ? '
 const allLines = poId => (D.byPo && D.byPo.get(poId)) || [];
 const linesOf = (poId, co) => allLines(poId).filter(l => l.co_no === co).sort((a, b) => a.line_no - b.line_no);
 const sum = a => r2(a.reduce((t, l) => t + Number(l.amount || 0), 0));
+// Sales tax on the PO itself: the marked lines at the PO's rate. Change orders carry their own amounts.
+const poTax = po => r2(sum(linesOf(po.id, 0).filter(l => l.taxable)) * Number(po.tax_pct || 0) / 100);
+const poAmount = po => r2(sum(linesOf(po.id, 0)) + poTax(po));
+// The tax split over the job, phase, cost code, cost class and G/L of the lines it belongs to, adding up to the penny
+function taxParts(po) {
+  const tax = poTax(po); if (!tax) return []; const g = [...groupBy(linesOf(po.id, 0).filter(l => l.taxable && Number(l.amount)).map(l => ({ ...l, _k: [l.job_id, l.phase, l.cost_code, l.cost_class, l.gl_account].join('|') })), '_k').values()], base = sum(g.flat()); let left = tax;
+  return g.map((a, i) => { const amount = i === g.length - 1 ? r2(left) : r2(tax * sum(a) / base); left = r2(left - amount); return { ...a[0], item_no: '', description: `Sales tax (${Number(po.tax_pct)}%)`, qty: 1, um: 'EA', unit_cost: amount, amount }; }).filter(x => x.amount);
+}
+// What Foundation was sent, when that is no longer what the PO says
+const sentOff = po => po.exported_at && po.sent_amount != null && po.status !== 'void' && Math.abs(Number(po.sent_amount) - poAmount(po)) > .005;
 function totals(po) {
   const cos = D.changes.filter(c => c.po_id === po.id);
-  const orig = sum(linesOf(po.id, 0));
+  const orig = poAmount(po);
   const appr = r2(cos.filter(c => c.status === 'approved').reduce((t, c) => t + sum(linesOf(po.id, c.co_no)), 0));
   const pend = r2(cos.filter(c => c.status === 'pending').reduce((t, c) => t + sum(linesOf(po.id, c.co_no)), 0));
   return { orig, appr, pend, revised: r2(orig + appr), cos };
@@ -212,8 +223,8 @@ function render() {
   $('#nav-jobs').hidden = jb; $('#nav-po').hidden = !own; $('#nav-co').hidden = gc; $('#nav-rfi').hidden = rf; $('#nav-sub').hidden = su; $('#tabs').hidden = own;
   if (!A.edit && !A.gc && !A.rfi && !A.sub) A.back = null;   // only an item opened from a job page goes back to that job
   if (jb) return viewJobs(); if (gc) return viewGc(); if (rf) return viewRfi(); if (su) return viewSub();
-  const ready = exportReady();
-  $('#tabs').innerHTML = TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${A.tab === k ? 'on' : ''}">${l}${k === 'export' && (ready.pos.length + ready.cos.length) ? ` <span class="pill warn">${ready.pos.length + ready.cos.length}</span>` : ''}${k === 'tickets' && needPo().length ? ` <span class="pill warn">${needPo().length}</span>` : ''}${k === 'invoices' && invNeed().length ? ` <span class="pill warn">${invNeed().length}</span>` : ''}</button>`).join('');
+  const ready = exportReady(), offs = D.pos.filter(sentOff).length;
+  $('#tabs').innerHTML = TABS.map(([k, l]) => `<button type="button" data-tab="${k}" class="${A.tab === k ? 'on' : ''}">${l}${k === 'export' && (ready.pos.length + ready.cos.length + offs) ? ` <span class="pill warn">${ready.pos.length + ready.cos.length + offs}</span>` : ''}${k === 'tickets' && needPo().length ? ` <span class="pill warn">${needPo().length}</span>` : ''}${k === 'invoices' && invNeed().length ? ` <span class="pill warn">${invNeed().length}</span>` : ''}</button>`).join('');
   $$('[data-tab]').forEach(b => b.onclick = () => { A.tab = b.dataset.tab; A.edit = null; A.gc = null; A.rfi = null; A.sub = null; A.back = null; try { history.replaceState(null, '', '#' + A.tab); } catch (e) { } render(); });
   if (A.edit) return viewEdit();
   ({ pos: viewList, tickets: viewTickets, invoices: viewInvoices, vendors: viewVendors, reports: viewReports, export: viewExport, settings: viewSettings })[A.tab]();
@@ -416,18 +427,19 @@ const cleanLines = lines => lines.filter(l => String(l.description || '').trim()
 function viewEdit() {
   if (A.edit.co) return viewCo();
   const E = A.edit, po = E.po, isNew = !po.id;
-  const locked = po.status !== 'draft';
+  const rev = !!E.unlock && po.status !== 'draft', locked = po.status !== 'draft' && !rev, canRev = D.dbv >= 58 && (po.status === 'issued' || po.status === 'closed');
   const lists = codeLists(po.job_id);
   const t = isNew ? null : totals(po);
   $('#view').innerHTML = `<div class="card">
     <div class="row" style="align-items:center"><button type="button" class="sec sm" id="back">← All POs</button><h1 style="margin:0">${po.kind === 'sub' ? 'Subcontract' : 'Purchase order'} ${isNew ? '(new)' : '· PO no. ' + esc(po.po_no)}</h1>${isNew ? '<span class="small muted">The PO number is given when you click Save.</span>' : S().printPrefix ? `<span class="small muted">Prints as ${esc(S().printPrefix + po.po_no)}</span>` : ''}${isNew ? '' : pill(po)}<span class="grow"></span>
-      ${locked ? '' : '<button type="button" class="sm" id="ai-read" title="Reads a quote (PDF, scan or photo) and fills in this PO for you to check">Fill in from a quote</button><input type="file" id="ai-file" accept="application/pdf,image/*,.pdf" hidden>'}
+      ${locked || rev ? '' : '<button type="button" class="sm" id="ai-read" title="Reads a quote (PDF, scan or photo) and fills in this PO for you to check">Fill in from a quote</button><input type="file" id="ai-file" accept="application/pdf,image/*,.pdf" hidden>'}
       ${isNew ? '' : '<button type="button" class="sec sm" id="print">Print</button> <button type="button" class="sec sm" id="dl-pdf">Download PDF</button>'}</div>
-    <div id="ai-box">${locked ? '' : aiBanner(E)}</div>
-    ${po.exported_at ? '<p class="small muted" style="margin:8px 0 0">This PO has been sent to Foundation, so it can\'t be edited here. Use a change order to change it.</p>' : locked ? `<p class="small muted" style="margin:8px 0 0">This PO is ${STATUS[po.status][0].toLowerCase()}. Reopen it as a draft to edit it.</p>` : ''}
+    <div id="ai-box">${locked || rev ? '' : aiBanner(E)}</div>
+    ${sentOff(po) && !rev ? `<div class="ai w" style="margin-top:10px"><b>Foundation has ${money(Number(po.sent_amount))}. This PO is ${money(poAmount(po))}.</b> Change it in Foundation too, then click <button type="button" class="sec sm" id="fixed">Done in Foundation</button></div>` : ''}
+    ${rev ? `<div class="ai" style="margin-top:10px"><b>Changing this PO.</b> Fix the amounts, tax or details, then click Save changes.${po.exported_at ? ' It is already in Foundation, so change it there too. The vendor and job stay as they are.' : ''}</div>` : locked ? `<p class="small muted" style="margin:8px 0 0">${po.exported_at ? 'This PO has been sent to Foundation.' : `This PO is ${STATUS[po.status][0].toLowerCase()}.`}${canRev ? ' Click <b>Change this PO</b> to fix the amounts, or add a change order for extra work.' : po.exported_at ? ' Use a change order to change it.' : ' Reopen it as a draft to edit it.'}</p>` : ''}
     <div class="grid">
-      <div><label>Vendor</label><select id="e-vendor" ${locked ? 'disabled' : ''}><option value="">— Choose vendor —</option>${D.vendors.filter(v => v.active || v.id === po.vendor_id).map(v => `<option value="${v.id}" ${po.vendor_id === v.id ? 'selected' : ''}>${esc(v.name)} (${esc(v.vendor_no)})</option>`).join('')}</select></div>
-      <div><label>Job</label><select id="e-job" ${locked ? 'disabled' : ''}><option value="">— No job (uses G/L account) —</option>${D.jobs.filter(j => j.active || j.id === po.job_id).map(j => `<option value="${j.id}" ${po.job_id === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select></div>
+      <div><label>Vendor</label><select id="e-vendor" ${locked || (rev && po.exported_at) ? 'disabled' : ''}><option value="">— Choose vendor —</option>${D.vendors.filter(v => v.active || v.id === po.vendor_id).map(v => `<option value="${v.id}" ${po.vendor_id === v.id ? 'selected' : ''}>${esc(v.name)} (${esc(v.vendor_no)})</option>`).join('')}</select></div>
+      <div><label>Job</label><select id="e-job" ${locked || (rev && po.exported_at) ? 'disabled' : ''}><option value="">— No job (uses G/L account) —</option>${D.jobs.filter(j => j.active || j.id === po.job_id).map(j => `<option value="${j.id}" ${po.job_id === j.id ? 'selected' : ''}>${esc(jobLabel(j.id))}</option>`).join('')}</select></div>
       <div><label>Date</label><input type="date" id="e-date" value="${esc(po.po_date || '')}" ${locked ? 'disabled' : ''}></div>
       <div><label>Needed by</label><input type="date" id="e-del" value="${esc(po.delivery_date || '')}" ${locked ? 'disabled' : ''}></div>
       <div><label>Terms</label><input id="e-terms" value="${esc(po.terms || '')}" ${locked ? 'disabled' : ''}></div>
@@ -447,14 +459,15 @@ function viewEdit() {
       ${t && (t.appr || t.pend) ? `<tr><td>Approved changes</td><td class="num">${money(t.appr)}</td></tr><tr><td><b>Revised total</b></td><td class="num"><b>${money(t.revised)}</b></td></tr>${t.pend ? `<tr><td class="muted">Pending changes</td><td class="num muted">${money(t.pend)}</td></tr>` : ''}` : ''}</table>
     <div class="err" id="e-err"></div>
     <div class="row" style="margin-top:8px">
-      ${!locked ? '<button type="button" class="sec" id="save">Save draft</button><button type="button" class="ok" id="issue">Save and issue</button>' : ''}
-      ${po.status === 'issued' && !po.exported_at ? '<button type="button" class="sec" id="reopen">Reopen as draft</button>' : ''}
-      ${po.status === 'issued' ? '<button type="button" class="sec" id="close">Close PO</button>' : ''}
+      ${!locked && !rev ? '<button type="button" class="sec" id="save">Save draft</button><button type="button" class="ok" id="issue">Save and issue</button>' : ''}
+      ${rev ? '<button type="button" class="ok" id="rev-save">Save changes</button><button type="button" class="sec" id="rev-x">Cancel</button>' : canRev ? '<button type="button" id="rev">Change this PO</button>' : ''}
+      ${po.status === 'issued' && !po.exported_at && !rev ? '<button type="button" class="sec" id="reopen">Reopen as draft</button>' : ''}
+      ${po.status === 'issued' && !rev ? '<button type="button" class="sec" id="close">Close PO</button>' : ''}
       ${po.status === 'closed' ? '<button type="button" class="sec" id="unclose">Open PO again</button>' : ''}
       <span class="grow"></span>
       ${!isNew && po.status !== 'void' ? '<button type="button" class="bad" id="void">Void</button>' : ''}
       ${!isNew && po.status === 'draft' ? '<button type="button" class="bad" id="delete">Delete draft</button>' : ''}</div>
-    ${isNew ? '' : `<p class="small muted" style="margin:10px 0 0">Created by ${esc(String(po.created_by || '').split('@')[0])} ${mdy(po.created_at)}${po.exported_at ? ` · Sent to Foundation ${mdy(po.exported_at)}` : ''}</p>`}
+    ${isNew ? '' : `<p class="small muted" style="margin:10px 0 0">Created by ${esc(String(po.created_by || '').split('@')[0])} ${mdy(po.created_at)}${po.exported_at ? ` · Sent to Foundation ${mdy(po.exported_at)}` : ''}${(po.amount_log || []).slice(-5).map(l => `<br>${mdy(l.at)} ${esc(String(l.by || '').split('@')[0])} changed it${Number(l.from) === Number(l.to) ? '' : ` from ${money(Number(l.from))} to ${money(Number(l.to))}`}`).join('')}</p>`}
   </div>
   ${isNew ? '<p class="small muted">Save the PO first, then you can attach documents to it.</p>' : invCard(po) + docsCard(po, 0)}
   ${isNew || po.status === 'draft' ? '' : `<div class="card"><div class="row" style="align-items:center"><h2 style="margin:0">Change orders</h2><span class="grow"></span>${po.status === 'issued' ? '<button type="button" id="add-co">+ Add change order</button>' : ''}</div>
@@ -497,7 +510,7 @@ function viewEdit() {
     if ($('#ai-addv')) $('#ai-addv').onclick = () => { read(); vendorForm(null, E.ai.vendor, id => { if (A.edit !== E) return; po.vendor_id = id; const v = vendor(id); vendorDefaults(E.lines, v); if (v.terms && (!po.terms || po.terms === S().terms)) po.terms = v.terms;
       if (E.ai) { E.ai.vendor = null; E.ai.warn = E.ai.warn.filter(w => !/vendor/i.test(w)); E.ai.notes.unshift(`Vendor: ${v.name} (${v.vendor_no}), added from the quote.`); } render(); }); };
   }
-  const save = async issue => {
+  const save = async (issue, change) => {
     read(); err();
     if (!po.vendor_id) return err('Choose the vendor.');
     const card = isCard(vendor(po.vendor_id));
@@ -505,7 +518,7 @@ function viewEdit() {
     if (!po.po_date) return err('Enter the date.');
     const lines = cleanLines(E.lines);
     if (!lines.length) return err('Add at least one item with a description.');
-    if (issue) {
+    if (issue && !(change && po.imported)) {   // older POs never had cost codes
       // With a job, Foundation puts the cost on the job. With no job (shop, office, overhead) it needs the G/L account instead.
       const miss = lines.findIndex(l => po.job_id ? !l.cost_code || !l.cost_class : !l.gl_account);
       if (miss >= 0) return err(po.job_id ? `Line ${miss + 1} needs a cost code and a cost class before issuing.` : `This PO has no job, so line ${miss + 1} needs a G/L account before issuing. Or choose the job.`);
@@ -513,6 +526,7 @@ function viewEdit() {
     }
     const row = { kind: po.kind, vendor_id: po.vendor_id, job_id: po.job_id || null, po_date: po.po_date, delivery_date: po.delivery_date || null, description: (card ? cardDesc(E.from, po.description) : po.description.trim()) || null, ship_to: po.ship_to.trim() || null,
       instructions: po.instructions.trim() || null, terms: po.terms.trim() || null, retainage_pct: po.retainage_pct, tax_pct: po.tax_pct, status: issue ? 'issued' : 'draft' };
+    if (change) { try { const now = must(await sb.rpc('po_revise', { p_po: po.id, p_row: row, p_lines: lines })); await loadAll(); toast(`PO ${po.po_no} is now ${money(Number(now))}${po.exported_at ? '. Change it in Foundation too.' : ''}`, 'ok', 6000); openPo(po.id); } catch (e) { err(errMsg(e)); } return; }
     try {
       let id = po.id, newNo = '';
       if (!id) { row.po_no = newNo = must(await sb.rpc('po_next_no')); row.status = 'draft'; id = must(await sb.from('pos').insert(row).select('id').single()).id; if (issue) row.status = 'issued'; }
@@ -525,6 +539,8 @@ function viewEdit() {
   };
   const setStatus = async (st, msg) => { try { must(await sb.from('pos').update({ status: st }).eq('id', po.id)); await loadAll(); toast(msg, 'ok'); openPo(po.id); } catch (e) { err(errMsg(e)); } };
   if ($('#save')) { $('#save').onclick = () => save(false); $('#issue').onclick = () => save(true); }
+  if ($('#rev')) $('#rev').onclick = () => { E.unlock = true; if (!E.lines.length) E.lines.push(blankLine(null, vendor(po.vendor_id), false)); render(); }; if ($('#rev-x')) $('#rev-x').onclick = () => openPo(po.id); if ($('#rev-save')) $('#rev-save').onclick = () => save(true, true);
+  if ($('#fixed')) $('#fixed').onclick = async () => { if (await sentNow(po)) { await loadAll(); openPo(po.id); } };
   if ($('#reopen')) $('#reopen').onclick = () => setStatus('draft', 'Reopened as a draft');
   if ($('#close')) $('#close').onclick = () => setStatus('closed', 'PO closed');
   if ($('#unclose')) $('#unclose').onclick = () => setStatus('issued', 'PO opened again');
@@ -1178,7 +1194,7 @@ function viewReports() {
   const jobs = {};
   for (const p of live) {
     const apprCos = new Set(D.changes.filter(c => c.po_id === p.id && c.status === 'approved').map(c => c.co_no));
-    for (const l of allLines(p.id).filter(l => (l.co_no === 0 || apprCos.has(l.co_no)))) {
+    for (const l of allLines(p.id).filter(l => (l.co_no === 0 || apprCos.has(l.co_no))).concat(taxParts(p))) {
       const jid = l.job_id || p.job_id || 'none'; const J = jobs[jid] = jobs[jid] || { orig: 0, chg: 0, parts: {}, pos: new Set() };
       const k = (l.cost_code || '—') + ' / ' + (l.cost_class || '—'); const P = J.parts[k] = J.parts[k] || { orig: 0, chg: 0 };
       const a = Number(l.amount || 0); if (l.co_no === 0) { J.orig += a; P.orig += a; } else { J.chg += a; P.chg += a; } J.pos.add(p.id);
@@ -1190,7 +1206,7 @@ function viewReports() {
       ${Object.entries(J.parts).sort().map(([k, P]) => `<tr><td></td><td>${esc(k)}</td><td></td><td class="num">${money(P.orig)}</td><td class="num">${P.chg ? money(P.chg) : ''}</td><td class="num">${money(P.orig + P.chg)}</td></tr>`).join('')}`; }).join('')}
     <tr><td><b>Total</b></td><td></td><td class="num">${live.length}</td><td class="num"><b>${money(ids.reduce((a, id) => a + jobs[id].orig, 0))}</b></td><td class="num"><b>${money(ids.reduce((a, id) => a + jobs[id].chg, 0))}</b></td><td class="num"><b>${money(ids.reduce((a, id) => a + jobs[id].orig + jobs[id].chg, 0))}</b></td></tr></table>` : '<p class="muted">No issued POs yet.</p>';
   $('#view').innerHTML = `<div class="card"><div class="row" style="align-items:center"><h2 style="margin:0" class="grow">Committed cost by job</h2><label style="margin:0;font-weight:normal"><input type="checkbox" id="r-closed" ${A.repClosed ? 'checked' : ''}> Include closed POs</label><button type="button" class="sec" id="r-csv">Export</button><button type="button" id="r-print">Print</button></div>
-    <p class="small muted">Issued POs and subcontracts plus their approved change orders. Drafts, pending changes and void POs are left out. Sales tax is not included.</p><div class="tablewrap" id="r-out">${table}</div></div>`;
+    <p class="small muted">Issued POs and subcontracts plus their approved change orders. Drafts, pending changes and void POs are left out. Sales tax is included.</p><div class="tablewrap" id="r-out">${table}</div></div>`;
   $('#r-closed').onchange = () => { A.repClosed = $('#r-closed').checked; viewReports(); };
   $('#r-csv').onclick = () => { const rows = [['Job', 'Cost code / class', 'Original', 'Approved changes', 'Committed']]; for (const id of ids) for (const [k, P] of Object.entries(jobs[id].parts)) rows.push([id === 'none' ? 'No job' : jobLabel(id), k, r2(P.orig).toFixed(2), r2(P.chg).toFixed(2), r2(P.orig + P.chg).toFixed(2)]); download('REPORT-ONLY-committed-cost-' + today() + '.csv', csvText(rows)); };
   $('#r-print').onclick = () => { const w = window.open('', '_blank'); if (!w) return toast('Allow pop-ups to print', 'bad'); w.document.write(`<html><head><title>Committed cost</title><style>body{font-family:Arial;font-size:12px;margin:24px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #999;padding:4px 6px;text-align:left}.num{text-align:right}</style></head><body><h2>${esc(S().company.split('\n')[0])} · Committed cost by job</h2><p>Printed ${mdy(today())}</p>${table}<script>setTimeout(function(){print()},300)<\/script></body></html>`); w.document.close(); };
@@ -1210,14 +1226,15 @@ function foundationFiles(pos, cos) {
   const hrow = (p, coNo, date, desc, amt) => [p.po_no, coNo || '', mdy(date), vendor(p.vendor_id).vendor_no || '', p.kind === 'sub' ? s.typeSub : s.typePo, job(p.job_id).code || '', (desc || '').slice(0, 60), r2(amt).toFixed(2), coNo ? '' : mdy(p.delivery_date), p.kind === 'sub' ? Number(p.retainage_pct || 0) : ''].concat(S().glExport ? [(linesOf(p.id, coNo).find(l => l.gl_account) || {}).gl_account || vendor(p.vendor_id).gl_account || ''] : []);
   // Foundation's Item No only takes items set up in its own inventory, so it goes empty and the vendor's item number goes in front of the description (300 characters at most)
   const idesc = l => { const n = String(l.item_no || '').trim(), d = String(l.description || ''); return (n && !d.toLowerCase().includes(n.toLowerCase()) ? n + ' - ' + d : d).slice(0, 300); };
-  const irows = (p, coNo) => linesOf(p.id, coNo).map(l => [p.po_no, coNo || '', '', idesc(l), Number(l.qty), l.um || '', Number(l.unit_cost), r2(Number(l.amount)).toFixed(2), job(l.job_id || p.job_id).code || '', l.phase || '', l.cost_code || '', l.cost_class || ''].concat(S().glExport ? [l.gl_account || ''] : []));
-  for (const p of pos) { head.push(hrow(p, 0, p.po_date, p.description, sum(linesOf(p.id, 0)))); items.push(...irows(p, 0)); }
+  const irows = (p, coNo, list) => (list || linesOf(p.id, coNo)).map(l => [p.po_no, coNo || '', '', idesc(l), Number(l.qty), l.um || '', Number(l.unit_cost), r2(Number(l.amount)).toFixed(2), job(l.job_id || p.job_id).code || '', l.phase || '', l.cost_code || '', l.cost_class || ''].concat(S().glExport ? [l.gl_account || ''] : []));
+  for (const p of pos) { head.push(hrow(p, 0, p.po_date, p.description, poAmount(p))); items.push(...irows(p, 0, linesOf(p.id, 0).concat(taxParts(p)))); }
   for (const c of cos) { const p = D.pos.find(x => x.id === c.po_id); head.push(hrow(p, c.co_no, c.co_date, c.description, sum(linesOf(p.id, c.co_no)))); items.push(...irows(p, c.co_no)); }
   if (s.headerRow) { head.unshift(['PO/Sub No', 'CO No', 'Transaction Date', 'Vendor', 'Type - P/O or Sub', 'Job', 'Description', 'Amount', 'Delivery Date', 'Retainage Percent'].concat(S().glExport ? ['G/L Account'] : [])); items.unshift(['P/O Sub No', 'CO No', 'Item No', 'Description', 'Quantity', 'UM', 'Unit Cost', 'Extended Cost', 'Job No', 'Phase No', 'Cost Code No', 'Cost Class No'].concat(S().glExport ? ['G/L Account'] : [])); }
   return { head, items };
 }
+async function sentNow(po) { const x = await sb.from('pos').update({ sent_amount: poAmount(po) }).eq('id', po.id); if (x.error) { toast(errMsg(x.error), 'bad', 6000); return false; } toast(`PO ${po.po_no} matches Foundation now`, 'ok'); return true; }
 function viewExport() {
-  const { pos, cos } = exportReady();
+  const { pos, cos } = exportReady(), fix = D.pos.filter(sentOff);
   // A PO with no job goes to Foundation by G/L account. It can be set or changed here, right before sending.
   const glOf = (p, co) => { const g = [...new Set(linesOf(p.id, co).map(l => l.gl_account || ''))]; return g.length === 1 ? g[0] : g.every(x => x) ? 'mixed' : ''; };
   const glCell = (p, co) => p.job_id ? `<span class="small muted">${esc(glOf(p, co) === 'mixed' ? 'by line' : glOf(p, co))}</span>`
@@ -1225,13 +1242,15 @@ function viewExport() {
   const sent = [...D.pos.filter(p => p.exported_at && !p.imported).map(p => ({ t: p.exported_at, label: `PO ${p.po_no}`, id: p.id, table: 'pos', who: p.exported_by })), ...D.changes.filter(c => c.exported_at).map(c => ({ t: c.exported_at, label: `PO ${(D.pos.find(p => p.id === c.po_id) || {}).po_no} change order ${c.co_no}`, id: c.id, table: 'po_changes', who: c.exported_by }))].sort((a, b) => b.t.localeCompare(a.t)).slice(0, 60);
   $('#view').innerHTML = `<div class="card"><h2>Ready to send to Foundation</h2>
     ${pos.length + cos.length ? `<div class="tablewrap"><table><tr><th>What</th><th>Date</th><th>Vendor</th><th>Job</th><th>G/L account</th><th class="num">Amount</th></tr>
-      ${pos.map(p => `<tr><td><b>${p.kind === 'sub' ? 'Subcontract' : 'PO'} ${esc(p.po_no)}</b></td><td>${mdy(p.po_date)}</td><td>${esc(vendor(p.vendor_id).name || '')}</td><td>${esc(jobLabel(p.job_id)) || '<span class="muted">No job</span>'}</td><td>${glCell(p, 0)}</td><td class="num">${money(sum(linesOf(p.id, 0)))}</td></tr>`).join('')}
+      ${pos.map(p => `<tr><td><b>${p.kind === 'sub' ? 'Subcontract' : 'PO'} ${esc(p.po_no)}</b></td><td>${mdy(p.po_date)}</td><td>${esc(vendor(p.vendor_id).name || '')}</td><td>${esc(jobLabel(p.job_id)) || '<span class="muted">No job</span>'}</td><td>${glCell(p, 0)}</td><td class="num">${money(poAmount(p))}${poTax(p) ? `<div class="small muted">with ${money(poTax(p))} tax</div>` : ''}</td></tr>`).join('')}
       ${cos.map(c => { const p = D.pos.find(x => x.id === c.po_id); return `<tr><td><b>PO ${esc(p.po_no)} change order ${c.co_no}</b></td><td>${mdy(c.co_date)}</td><td>${esc(vendor(p.vendor_id).name || '')}</td><td>${esc(jobLabel(p.job_id)) || '<span class="muted">No job</span>'}</td><td>${glCell(p, c.co_no)}</td><td class="num">${money(sum(linesOf(p.id, c.co_no)))}</td></tr>`; }).join('')}</table></div><datalist id="dl-gl">${glList().map(([c, n]) => `<option value="${esc(c)}">${esc(n)}</option>`).join('')}</datalist>
       <div class="row" style="margin-top:12px"><button type="button" id="x-go">1. Download the two files</button><button type="button" class="ok" id="x-mark" disabled>2. Mark these as sent</button></div>
-      <p class="small muted">Download the header file and the item file, import them in Foundation (PO/Subcontract → Import PO/Subs), check they came in, then click <b>Mark these as sent</b>. After that they lock here and changes go through change orders.</p>`
+      <p class="small muted">Download the header file and the item file, import them in Foundation (PO/Subcontract → Import PO/Subs), check they came in, then click <b>Mark these as sent</b>. Sales tax goes over as its own line, so the PO amount in Foundation matches the total here.</p>`
       : '<p class="muted">Nothing waiting. Issued POs and approved change orders show up here until they are sent.</p>'}
     <div class="err" id="x-err"></div></div>
+    ${fix.length ? `<div class="card"><h2>Change these in Foundation (${fix.length})</h2><p class="small muted">The amount here is not what Foundation was sent. Change the PO in Foundation, then click the button. Any difference from sales tax is listed too.</p><div class="tablewrap"><table><tr><th>PO</th><th>Vendor</th><th class="num">Foundation has</th><th class="num">Change it to</th><th></th></tr>${fix.map(p => `<tr><td><a href="#" data-fixpo="${p.id}"><b>${esc(p.po_no)}</b></a></td><td>${esc(vendor(p.vendor_id).name || '')}</td><td class="num">${money(Number(p.sent_amount))}</td><td class="num"><b>${money(poAmount(p))}</b>${poTax(p) ? `<div class="small muted">with ${money(poTax(p))} tax</div>` : ''}</td><td class="num"><button type="button" class="sec sm" data-fixed="${p.id}">Done in Foundation</button></td></tr>`).join('')}</table></div></div>` : ''}
     <div class="card"><h2>Sent before</h2>${sent.length ? `<div class="tablewrap"><table><tr><th>What</th><th>Sent</th><th>By</th><th></th></tr>${sent.map(x => `<tr><td>${esc(x.label)}</td><td>${mdy(x.t)}</td><td>${esc(String(x.who || '').split('@')[0])}</td><td><button type="button" class="ghost sm" data-unsend="${x.table}|${x.id}">Send again</button></td></tr>`).join('')}</table></div>` : '<p class="muted">Nothing sent yet.</p>'}</div>`;
+  $$('[data-fixpo]').forEach(a => a.onclick = ev => { ev.preventDefault(); openPo(a.dataset.fixpo); }); $$('[data-fixed]').forEach(b => b.onclick = async () => { b.disabled = true; if (await sentNow(D.pos.find(p => p.id === b.dataset.fixed))) await refresh(); });
   const warn = [];
   for (const p of pos) if (!vendor(p.vendor_id).vendor_no) warn.push(`PO ${p.po_no} has no vendor number.`);
   const noGl = [...pos.map(p => [p, 0]), ...cos.map(c => [D.pos.find(x => x.id === c.po_id), c.co_no])].filter(([p, co]) => p && !p.job_id && linesOf(p.id, co).some(l => !l.gl_account));
@@ -1248,13 +1267,13 @@ function viewExport() {
   if ($('#x-mark')) $('#x-mark').onclick = async () => {
     if (!await confirmBox('Mark as sent', `Did all ${pos.length + cos.length} come into Foundation correctly? After this they lock here.`, 'Yes, mark as sent')) return;
     try { const now = new Date().toISOString();
-      for (const p of pos) must(await sb.from('pos').update({ exported_at: now }).eq('id', p.id));
+      for (const p of pos) must(await sb.from('pos').update({ exported_at: now, ...(D.dbv >= 58 ? { sent_amount: poAmount(p) } : {}) }).eq('id', p.id));
       for (const c of cos) must(await sb.from('po_changes').update({ exported_at: now }).eq('id', c.id));
       await refresh(); toast('Marked as sent', 'ok'); } catch (e) { $('#x-err').textContent = errMsg(e); }
   };
   $$('[data-unsend]').forEach(b => b.onclick = async () => { const [table, id] = b.dataset.unsend.split('|');
     if (!await confirmBox('Send again', 'Put this back in the "Ready to send" list? Only do this if it did not import, or you deleted it in Foundation. Otherwise Foundation gets it twice.', 'Put it back')) return;
-    const r = await sb.from(table).update({ exported_at: null }).eq('id', id); if (r.error) return toast(errMsg(r.error), 'bad'); await refresh(); });
+    const r = await sb.from(table).update({ exported_at: null, ...(table === 'pos' && D.dbv >= 58 ? { sent_amount: null } : {}) }).eq('id', id); if (r.error) return toast(errMsg(r.error), 'bad'); await refresh(); });
 }
 
 /* ---------- settings ---------- */
