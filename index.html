@@ -3727,8 +3727,55 @@ create unique index if not exists po_invoices_path on public.po_invoices (file_p
 alter table public.po_invoices drop constraint if exists po_invoices_po_id_fkey;
 alter table public.po_invoices add constraint po_invoices_po_id_fkey foreign key (po_id) references public.pos(id) on delete set null;
 
+-- ===== Version 3.12: search the words and numbers inside PO attachments =====
+-- One row per page. Packet pages carry their own PO; the others follow the invoice or document they came from.
+create table if not exists public.po_texts (
+  id uuid primary key default gen_random_uuid(),
+  kind text not null check (kind in ('packet', 'invoice', 'doc')),
+  po_id uuid references public.pos(id) on delete cascade,
+  inv_id uuid references public.po_invoices(id) on delete cascade,
+  file_id uuid references public.po_files(id) on delete cascade,
+  name text not null default '',
+  url text,
+  page_no int,
+  body text not null default '',
+  created_at timestamptz not null default now(),
+  check (po_id is not null or inv_id is not null or file_id is not null)
+);
+create index if not exists po_texts_po on public.po_texts (po_id);
+create index if not exists po_texts_inv on public.po_texts (inv_id);
+create index if not exists po_texts_file on public.po_texts (file_id);
+alter table public.po_texts enable row level security;
+drop policy if exists fc_admin_all on public.po_texts;
+create policy fc_admin_all on public.po_texts for all to authenticated using (public.fc_is_admin()) with check (public.fc_is_admin());
+revoke all on public.po_texts from anon;
+grant select, insert, update, delete on public.po_texts to authenticated;
+
+-- A number matches with or without the dashes, spaces and commas printed in it. The found part comes back between two marks.
+create or replace function public.po_text_find(p_q text) returns table (id uuid, po_id uuid, name text, page_no int, url text, file_path text, snip text)
+language plpgsql stable security definer set search_path = public as $$
+declare v_flat text; v_re text;
+begin
+  if not public.fc_is_admin() then raise exception 'Only admins can do this.'; end if;
+  v_flat := left(regexp_replace(lower(coalesce(p_q, '')), '[^a-z0-9]', '', 'g'), 60);
+  if length(v_flat) < 4 then return; end if;
+  if v_flat ~ '[0-9]' then v_re := regexp_replace(v_flat, '(.)(?=.)', '\1[^a-zA-Z0-9]{0,2}', 'g');
+  else v_re := regexp_replace(regexp_replace(trim(left(lower(p_q), 80)), '[^a-z0-9 ]', '.', 'g'), ' +', '\\s+', 'g'); end if;
+  return query
+  select h.id, h.po_id, h.name, h.page_no, h.url, h.file_path,
+         case when h.m[1] = '' then '' else '…' end || ltrim(h.m[1]) || chr(1) || h.m[2] || chr(2) || rtrim(h.m[3]) || '…'
+  from (select t.id, coalesce(t.po_id, i.po_id, f.po_id) as po_id, t.name, t.page_no, t.url, coalesce(i.file_path, f.path) as file_path,
+               regexp_match(t.body, '(.{0,40})(' || v_re || ')(.{0,30})', 'i') as m, t.created_at
+        from public.po_texts t left join public.po_invoices i on i.id = t.inv_id left join public.po_files f on f.id = t.file_id
+        where t.body ~* v_re) h
+  where h.po_id is not null
+  order by h.po_id, h.page_no nulls last limit 1000;
+end $$;
+revoke all on function public.po_text_find(text) from public, anon;
+grant execute on function public.po_text_find(text) to authenticated;
+
 -- Lets the app check this script has been run (bump when the script changes)
-create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 55 $$;
+create or replace function public.fc_schema_version() returns int language sql immutable as $$ select 56 $$;
 grant execute on function public.fc_schema_version() to authenticated;
 
 -- Done. Go back to FaceClock and connect.
@@ -3737,7 +3784,7 @@ grant execute on function public.fc_schema_version() to authenticated;
 <script>
 'use strict';
 /* ===================== FaceClock v2 — core ===================== */
-const APP_VERSION = '3.11';
+const APP_VERSION = '3.12';
 const FACE_API_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/dist/face-api.js';
 const FACE_MODEL_URL = 'https://cdn.jsdelivr.net/npm/@vladmandic/face-api@1.7.15/model/';
 const DEFAULT_SETTINGS = {
@@ -5693,7 +5740,7 @@ async function mobilePunch(emp, kind) {
 
 /* ===================== time-off requests ===================== */
 const LEAVE_KIND = { sick: 'Sick', vacation: 'Vacation', personal: 'Personal', other: 'Other', holiday: 'Holiday', smwdp: 'SMWDP' };   // employees can only ask for Sick; the office adds the others
-const SCHEMA_VERSION = 55;
+const SCHEMA_VERSION = 56;
 
 async function recentRequests(empId) {
   const r = await S.sb.from('leave_requests').select('*').eq('employee_id', empId).gte('end_date', ymd(addDays(new Date(), -30))).order('start_date', { ascending: false }).limit(5);
